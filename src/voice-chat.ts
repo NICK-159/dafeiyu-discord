@@ -191,11 +191,11 @@ export class VoiceChatPipeline {
 
         if (this.isStale(segment.guildId, gen, signal)) return;
 
-        // 預先合成下一句，減少句間空檔
+        // 預先合成下一句，減少句間空檔（若插話中止則靜默吸收，避免成為未處理拒絕）
         const upcoming = sentences[i + 1];
         if (upcoming) {
           nextPcmPromise = tts.synthesizeToPcm48k(upcoming, { signal }).catch((err) => {
-            if (isAbortError(err)) return Buffer.alloc(0);
+            if (signal.aborted || isAbortError(err)) return Buffer.alloc(0);
             throw err;
           });
         }
@@ -217,6 +217,9 @@ export class VoiceChatPipeline {
         this.options.onOverlayEvent?.({ state: "idle" });
         this.log(`語音合成或播放失敗：${error instanceof Error ? error.message : String(error)}`);
       }
+    } finally {
+      // 若提前中止離開迴圈，確保尚未取用的背景預合成不會觸發 unhandledRejection
+      nextPcmPromise?.catch(() => undefined);
     }
   }
 

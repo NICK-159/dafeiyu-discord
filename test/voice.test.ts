@@ -389,3 +389,81 @@ test("OpenAiAsrProvider 與 OpenAiTtsProvider 錯誤時遮蔽 API 金鑰", async
     (err: unknown) => err instanceof Error && !err.message.includes(secret) && err.message.includes("***"),
   );
 });
+
+test("VoiceChatPipeline 插話中止背景預合成 TTS 時，即使拋出非 AbortError 也不會觸發 unhandledRejection", async () => {
+  let unhandled: unknown = null;
+  const onUnhandled = (reason: unknown): void => {
+    unhandled = reason;
+  };
+  process.on("unhandledRejection", onUnhandled);
+
+  let releasePlay: ((ok: boolean) => void) | undefined;
+  let ttsCalls = 0;
+
+  const fakeVoice: VoicePlaybackTarget = {
+    stopPlayback() {
+      releasePlay?.(false);
+    },
+    playPcmAndWait(_guildId, _pcm, signal) {
+      return new Promise<boolean>((resolve) => {
+        releasePlay = resolve;
+        signal?.addEventListener("abort", () => resolve(false), { once: true });
+      });
+    },
+  };
+
+  const pipeline = new VoiceChatPipeline({
+    voice: fakeVoice,
+    replier: {
+      async reply() {
+        return "第一句正在播放。第二句背景預合成。";
+      },
+      resetChannel() {
+        // noop
+      },
+    },
+    asr: {
+      name: "fake-asr",
+      async transcribe() {
+        return "你好";
+      },
+    },
+    tts: {
+      name: "fake-edge-tts",
+      defaultVoice: "zh-TW-HsiaoYuNeural",
+      synthesizeToPcm48k(text, opts) {
+        ttsCalls += 1;
+        if (ttsCalls === 1) return Promise.resolve(Buffer.from(text, "utf8"));
+        // 模擬 msedge-tts 在 close() 時拋出普通 Error 而非 AbortError
+        return new Promise<Buffer>((_resolve, reject) => {
+          opts?.signal?.addEventListener(
+            "abort",
+            () => reject(new Error("Stream closed before the synthesis completed (no turn.end received).")),
+            { once: true },
+          );
+        });
+      },
+    },
+    onLog: () => undefined,
+  });
+
+  try {
+    const run = pipeline.handleSpeechSegment({
+      guildId: "g1",
+      channelId: "vc1",
+      userId: "u1",
+      speaker: "NICK",
+      pcm48kStereo: generateTestTonePcm(400, 0.2),
+      durationMs: 400,
+      startedAt: 0,
+      endedAt: 400,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    pipeline.cancelGuild("g1");
+    await run;
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(unhandled, null, "不應有任何未處理的 Promise 拒絕");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});

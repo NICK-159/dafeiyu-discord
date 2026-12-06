@@ -241,6 +241,14 @@ export class EdgeTtsProvider implements TtsProvider {
         throw new Error("Edge-TTS 未回傳音訊資料");
       }
       return await decodeAudioToPcm48k(mp3, combinedSignal);
+    } catch (error) {
+      if (opts.signal?.aborted) {
+        throw new DOMException("已中止語音合成", "AbortError");
+      }
+      if (timeoutSignal.aborted) {
+        throw new DOMException("語音合成逾時", "TimeoutError");
+      }
+      throw error;
     } finally {
       combinedSignal.removeEventListener("abort", onAbort);
       try {
