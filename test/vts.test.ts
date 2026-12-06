@@ -9,9 +9,13 @@ import { ConfigError, loadAppConfig } from "../src/config.js";
 import { handleSlashCommand, type SlashCommandInteraction } from "../src/discord.js";
 import { generateTestTonePcm } from "../src/voice.js";
 import {
+  BUILTIN_VTS_GESTURES,
   VtsAdapter,
+  computeGesturePose,
   computeMouthOpenFromPcm,
   createLive2dExpressionTool,
+  parseAndStripLive2dTags,
+  resolveBuiltinGesture,
   type VtsSocketLike,
 } from "../src/vts.js";
 
@@ -128,6 +132,12 @@ test("VtsAdapter 完成首次取 Token、重連免授權、PCM 嘴型驅動與�
           data: { expressions: [{ name: "開心", file: "smile.exp3.json", active: false }] },
         };
       }
+      if (msg.messageType === "HotkeysInCurrentModelRequest") {
+        return {
+          messageType: "HotkeysInCurrentModelResponse",
+          data: { availableHotkeys: [] },
+        };
+      }
       return { messageType: `${msg.messageType}Response`, data: {} };
     });
     sockets.push(sock);
@@ -143,6 +153,7 @@ test("VtsAdapter 完成首次取 Token、重連免授權、PCM 嘴型驅動與�
         tokenPath,
         idleMotion: false,
         lipSyncGain: 3.5,
+        expressionAutoResetMs: 0,
         expressions: { 開心: "smile.exp3.json" },
       },
       socketFactory: makeSocket,
@@ -192,6 +203,7 @@ test("VtsAdapter 完成首次取 Token、重連免授權、PCM 嘴型驅動與�
         tokenPath,
         idleMotion: false,
         lipSyncGain: 3.5,
+        expressionAutoResetMs: 0,
         expressions: {},
       },
       socketFactory: makeSocket,
@@ -270,6 +282,7 @@ test("loadAppConfig 驗證 VTube Studio 設定", () => {
   assert.equal(def.vts.wsUrl, "ws://127.0.0.1:8001");
   assert.equal(def.vts.idleMotion, true);
   assert.equal(def.vts.lipSyncGain, 7.5);
+  assert.equal(def.vts.expressionAutoResetMs, 18000);
   assert.deepEqual(def.vts.expressions, {});
 
   const custom = loadAppConfig({
@@ -278,14 +291,343 @@ test("loadAppConfig 驗證 VTube Studio 設定", () => {
     VTS_WS_URL: "ws://127.0.0.1:8002",
     VTS_IDLE_MOTION: "false",
     VTS_LIPSYNC_GAIN: "4.5",
+    VTS_EXPRESSION_AUTO_RESET_MS: "0",
     VTS_EXPRESSIONS: "開心=smile.exp3.json, 生氣=angry.exp3.json",
   });
   assert.equal(custom.vts.enabled, true);
   assert.equal(custom.vts.wsUrl, "ws://127.0.0.1:8002");
   assert.equal(custom.vts.idleMotion, false);
   assert.equal(custom.vts.lipSyncGain, 4.5);
+  assert.equal(custom.vts.expressionAutoResetMs, 0);
   assert.deepEqual(custom.vts.expressions, { 開心: "smile.exp3.json", 生氣: "angry.exp3.json" });
 
   assert.throws(() => loadAppConfig({ ...BASE_ENV, VTS_WS_URL: "http://127.0.0.1:8001" }), ConfigError);
   assert.throws(() => loadAppConfig({ ...BASE_ENV, VTS_EXPRESSIONS: "無等號" }), ConfigError);
+  assert.throws(() => loadAppConfig({ ...BASE_ENV, VTS_EXPRESSION_AUTO_RESET_MS: "-1" }), ConfigError);
+});
+
+test("parseAndStripLive2dTags 擷取並剝除半形與全形冒號標籤，保留乾淨正文", () => {
+  assert.deepEqual(parseAndStripLive2dTags("普通回覆不動"), { text: "普通回覆不動", directives: [] });
+  assert.deepEqual(parseAndStripLive2dTags("[live2d:臉紅] 哪有，才沒有！"), {
+    text: "哪有，才沒有！",
+    directives: ["臉紅"],
+  });
+  assert.deepEqual(parseAndStripLive2dTags("[LIVE2D：揮手]\n早安呀！[live2d:reset]"), {
+    text: "早安呀！",
+    directives: ["揮手", "reset"],
+  });
+  assert.deepEqual(parseAndStripLive2dTags("[live2d:生氣]"), { text: "", directives: ["生氣"] });
+  assert.deepEqual(parseAndStripLive2dTags("[live2d:臉紅,害羞] 才沒有！"), {
+    text: "才沒有！",
+    directives: ["臉紅", "害羞"],
+  });
+  assert.deepEqual(parseAndStripLive2dTags("[live2d：黑臉、搖頭] 最好是啦"), {
+    text: "最好是啦",
+    directives: ["黑臉", "搖頭"],
+  });
+});
+
+test("內建 6 種真人肢體動作支援繁簡與英文別名，並於時長結束後自然歸零", () => {
+  assert.equal(resolveBuiltinGesture("點頭"), "點頭");
+  assert.equal(resolveBuiltinGesture("点头"), "點頭");
+  assert.equal(resolveBuiltinGesture("shake"), "搖頭");
+  assert.equal(resolveBuiltinGesture("lean_in"), "湊近");
+  assert.equal(resolveBuiltinGesture("不存在動作"), null);
+
+  for (const gesture of BUILTIN_VTS_GESTURES) {
+    const mid = computeGesturePose(gesture, 0.35, 1);
+    assert.ok(mid, `${gesture} 動作進行中應有姿勢偏移`);
+    const magnitude =
+      Math.abs(mid.angleX) +
+      Math.abs(mid.angleY) +
+      Math.abs(mid.angleZ) +
+      Math.abs(mid.posX) +
+      Math.abs(mid.posY) +
+      Math.abs(mid.posZ);
+    assert.ok(magnitude > 0.5, `${gesture} 動作偏移幅度過小`);
+    assert.equal(computeGesturePose(gesture, 10, 1), null, `${gesture} 超時後應結束動作`);
+  }
+});
+
+test("VtsAdapter 30 FPS 虛擬鏡頭迴圈輸出完整追蹤軸，且白名單模式下仍允許組合內建肢體動作", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "dafeiyu-vts-motion-"));
+  const tokenPath = path.join(dir, "vts-token.txt");
+  const sockets: FakeVtsSocket[] = [];
+  const makeSocket = (): FakeVtsSocket => {
+    const sock = new FakeVtsSocket((msg) => {
+      if (msg.messageType === "AuthenticationTokenRequest") {
+        return { messageType: "AuthenticationTokenResponse", data: { authenticationToken: "tok" } };
+      }
+      if (msg.messageType === "AuthenticationRequest") {
+        return { messageType: "AuthenticationResponse", data: { authenticated: true } };
+      }
+      if (msg.messageType === "ExpressionStateRequest") {
+        return {
+          messageType: "ExpressionStateResponse",
+          data: { expressions: [{ name: "脸红", file: "脸红.exp3.json", active: false }] },
+        };
+      }
+      if (msg.messageType === "HotkeysInCurrentModelRequest") {
+        return { messageType: "HotkeysInCurrentModelResponse", data: { availableHotkeys: [] } };
+      }
+      return { messageType: `${msg.messageType}Response`, data: {} };
+    });
+    sockets.push(sock);
+    return sock;
+  };
+
+  try {
+    const vts = new VtsAdapter({
+      config: {
+        enabled: true,
+        wsUrl: "ws://127.0.0.1:8001",
+        tokenPath,
+        idleMotion: true,
+        lipSyncGain: 7.5,
+        expressionAutoResetMs: 0,
+        expressions: { 臉紅: "脸红.exp3.json" },
+      },
+      socketFactory: makeSocket,
+      onLog: () => undefined,
+    });
+    vts.start();
+    await new Promise((r) => setTimeout(r, 60));
+
+    // 白名單模式仍應將 6 種內建肢體動作、reset 與目前表情納入系統提示詞
+    const prompt = vts.getPromptCapabilitySection();
+    assert.ok(prompt);
+    assert.match(prompt, /可用表情：臉紅、reset（恢復預設）/);
+    assert.match(prompt, /可用動作：點頭、搖頭、歪頭、湊近、嚇一跳、害羞/);
+    assert.match(prompt, /目前表情：預設/);
+
+    // 切換思考狀態並同時執行「表情＋動作」複合指令
+    vts.setActivityState("thinking");
+    assert.equal(await vts.applyDirectives(["臉紅", "搖頭"]), true);
+    assert.match(vts.getPromptCapabilitySection() ?? "", /目前表情：臉紅/);
+    await new Promise((r) => setTimeout(r, 90));
+
+    const paramIds = new Set(
+      sockets[0]!.sent
+        .filter((m) => m.messageType === "InjectParameterDataRequest")
+        .flatMap((m) => ((m.data?.parameterValues as Array<{ id: string }>) ?? []).map((p) => p.id)),
+    );
+    for (const expectedId of [
+      "FaceAngleX",
+      "FaceAngleY",
+      "FaceAngleZ",
+      "FacePositionX",
+      "FacePositionY",
+      "FacePositionZ",
+      "EyeRightX",
+      "EyeRightY",
+      "Brows",
+      "MouthOpen",
+    ]) {
+      assert.ok(paramIds.has(expectedId), `30 FPS 影格應包含 ${expectedId}`);
+    }
+    assert.ok(
+      sockets[0]!.sent.some(
+        (m) => m.messageType === "ExpressionActivationRequest" && m.data?.expressionFile === "脸红.exp3.json",
+      ),
+    );
+    vts.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("resetExpressions 會清除 VTS 重啟殘留的白名單表情，但不動未列白名單的服裝配件", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "dafeiyu-vts-reset-"));
+  const tokenPath = path.join(dir, "vts-token.txt");
+  const sockets: FakeVtsSocket[] = [];
+  const makeSocket = (): FakeVtsSocket => {
+    const sock = new FakeVtsSocket((msg) => {
+      if (msg.messageType === "AuthenticationTokenRequest") {
+        return { messageType: "AuthenticationTokenResponse", data: { authenticationToken: "tok" } };
+      }
+      if (msg.messageType === "AuthenticationRequest") {
+        return { messageType: "AuthenticationResponse", data: { authenticated: true } };
+      }
+      if (msg.messageType === "ExpressionStateRequest") {
+        return {
+          messageType: "ExpressionStateResponse",
+          data: {
+            expressions: [
+              { name: "脸红", file: "脸红.exp3.json", active: true },
+              { name: "帽子", file: "帽子.exp3.json", active: true },
+            ],
+          },
+        };
+      }
+      if (msg.messageType === "HotkeysInCurrentModelRequest") {
+        return { messageType: "HotkeysInCurrentModelResponse", data: { availableHotkeys: [] } };
+      }
+      return { messageType: `${msg.messageType}Response`, data: {} };
+    });
+    sockets.push(sock);
+    return sock;
+  };
+
+  try {
+    const vts = new VtsAdapter({
+      config: {
+        enabled: true,
+        wsUrl: "ws://127.0.0.1:8001",
+        tokenPath,
+        idleMotion: false,
+        lipSyncGain: 7.5,
+        expressionAutoResetMs: 0,
+        expressions: { 臉紅: "脸红.exp3.json" },
+      },
+      socketFactory: makeSocket,
+      onLog: () => undefined,
+    });
+    vts.start();
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 連線完成時應自動清除 VTS 上前次異常殘留的白名單表情「脸红」，但保留非白名單配件「帽子」
+    const deactivated = sockets[0]!.sent
+      .filter((m) => m.messageType === "ExpressionActivationRequest" && m.data?.active === false)
+      .map((m) => m.data?.expressionFile);
+    assert.deepEqual(deactivated, ["脸红.exp3.json"]);
+
+    // 切換表情後執行 shutdown()，關閉前應主動先重設表情再斷線
+    await vts.setExpression("臉紅", true);
+    await vts.shutdown();
+    const afterShutdownOff = sockets[0]!.sent.filter(
+      (m) =>
+        m.messageType === "ExpressionActivationRequest" &&
+        m.data?.expressionFile === "脸红.exp3.json" &&
+        m.data?.active === false,
+    );
+    assert.ok(afterShutdownOff.length >= 2, "shutdown() 應在關閉連線前主動關閉啟用中表情");
+    assert.equal(vts.getStatus().connected, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("VtsAdapter 自動同步表情與快捷鍵動作、支援繁簡對應、白名單隔離與自動恢復", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "dafeiyu-vts-cap-"));
+  const tokenPath = path.join(dir, "vts-token.txt");
+  const sockets: FakeVtsSocket[] = [];
+  const makeSocket = (): FakeVtsSocket => {
+    const sock = new FakeVtsSocket((msg) => {
+      if (msg.messageType === "AuthenticationTokenRequest") {
+        return { messageType: "AuthenticationTokenResponse", data: { authenticationToken: "tok" } };
+      }
+      if (msg.messageType === "AuthenticationRequest") {
+        return { messageType: "AuthenticationResponse", data: { authenticated: true } };
+      }
+      if (msg.messageType === "ExpressionStateRequest") {
+        return {
+          messageType: "ExpressionStateResponse",
+          data: {
+            expressions: [
+              { name: "脸红", file: "脸红.exp3.json", active: false },
+              { name: "黑脸", file: "黑脸.exp3.json", active: false },
+            ],
+          },
+        };
+      }
+      if (msg.messageType === "HotkeysInCurrentModelRequest") {
+        return {
+          messageType: "HotkeysInCurrentModelResponse",
+          data: {
+            availableHotkeys: [
+              { hotkeyID: "hk_dup", name: "脸红", type: "ToggleExpression", file: "脸红.exp3.json" },
+              { hotkeyID: "hk_wave", name: "挥手", type: "TriggerAnimation", file: "wave.motion3.json" },
+            ],
+          },
+        };
+      }
+      return { messageType: `${msg.messageType}Response`, data: {} };
+    });
+    sockets.push(sock);
+    return sock;
+  };
+
+  try {
+    // 1. 自動探索模式（無白名單）＋ 40ms 自動恢復
+    const autoVts = new VtsAdapter({
+      config: {
+        enabled: true,
+        wsUrl: "ws://127.0.0.1:8001",
+        tokenPath,
+        idleMotion: false,
+        lipSyncGain: 7.5,
+        expressionAutoResetMs: 40,
+        expressions: {},
+      },
+      socketFactory: makeSocket,
+      onLog: () => undefined,
+    });
+    assert.equal(autoVts.getPromptCapabilitySection(), undefined, "未連線時不應注入提示詞");
+    autoVts.start();
+    await new Promise((r) => setTimeout(r, 40));
+
+    const promptSection = autoVts.getPromptCapabilitySection();
+    assert.ok(promptSection);
+    assert.match(promptSection, /可用表情：臉紅、黑臉/);
+    assert.match(promptSection, /可用動作：揮手/);
+
+    // 以繁體名稱觸發簡體檔名表情，並於 40ms 後自動恢復預設
+    assert.equal(await autoVts.applyDirective("臉紅"), true);
+    assert.ok(
+      sockets[0]!.sent.some(
+        (m) =>
+          m.messageType === "ExpressionActivationRequest" &&
+          m.data?.expressionFile === "脸红.exp3.json" &&
+          m.data?.active === true,
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 70));
+    assert.ok(
+      sockets[0]!.sent.some(
+        (m) =>
+          m.messageType === "ExpressionActivationRequest" &&
+          m.data?.expressionFile === "脸红.exp3.json" &&
+          m.data?.active === false,
+      ),
+      "表情應於設定時間後自動淡出恢復預設",
+    );
+
+    // 以繁體名稱觸發簡體動作快捷鍵
+    assert.equal(await autoVts.applyDirective("揮手"), true);
+    assert.ok(
+      sockets[0]!.sent.some(
+        (m) => m.messageType === "HotkeyTriggerRequest" && m.data?.hotkeyID === "hk_wave",
+      ),
+    );
+
+    autoVts.close();
+    assert.equal(autoVts.getPromptCapabilitySection(), undefined, "關閉後不應再注入提示詞");
+
+    // 2. 白名單模式：只暴露白名單表情、不暴露快捷鍵且拒絕未列白名單指令
+    const wlVts = new VtsAdapter({
+      config: {
+        enabled: true,
+        wsUrl: "ws://127.0.0.1:8001",
+        tokenPath,
+        idleMotion: false,
+        lipSyncGain: 7.5,
+        expressionAutoResetMs: 0,
+        expressions: { 害羞: "脸红.exp3.json" },
+      },
+      socketFactory: makeSocket,
+      onLog: () => undefined,
+    });
+    wlVts.start();
+    await new Promise((r) => setTimeout(r, 40));
+    const wlSection = wlVts.getPromptCapabilitySection();
+    assert.ok(wlSection);
+    assert.match(wlSection, /可用表情：害羞/);
+    assert.ok(!wlSection.includes("黑臉"));
+    assert.ok(!wlSection.includes("揮手"));
+    assert.equal(await wlVts.applyDirective("揮手"), false, "白名單模式不得觸發未授權動作");
+    assert.equal(await wlVts.applyDirective("害羞"), true);
+    wlVts.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

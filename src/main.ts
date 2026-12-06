@@ -26,15 +26,14 @@ async function main(): Promise<void> {
     },
   });
 
-  // Discord 分支若啟用 VTube Studio，先準備轉接層並依設定註冊表情工具（驗證設定後才啟動連線）。
+  // Discord 分支若啟用 VTube Studio，先準備轉接層（驗證設定後才啟動連線）。
+  // 表情與動作改以動態 system prompt 注入＋內聯 [live2d:名稱] 標籤零延遲觸發，不增加額外工具呼叫往返。
   let vts: import("./vts.js").VtsAdapter | null = null;
+  let parseLive2dTags: typeof import("./vts.js").parseAndStripLive2dTags | null = null;
   if (!cliMode && config.vts.enabled) {
-    const { VtsAdapter, createLive2dExpressionTool } = await import("./vts.js");
-    vts = new VtsAdapter({ config: config.vts });
-    if (tools) {
-      const exprTool = createLive2dExpressionTool(vts, config.vts.expressions);
-      if (exprTool) tools.register(exprTool);
-    }
+    const vtsMod = await import("./vts.js");
+    vts = new vtsMod.VtsAdapter({ config: config.vts });
+    parseLive2dTags = vtsMod.parseAndStripLive2dTags;
   }
 
   const engine = new ChatEngine({
@@ -45,6 +44,19 @@ async function main(): Promise<void> {
     historyMaxMessages: config.historyMaxMessages,
     queueMaxPending: config.queueMaxPending,
     budgetPercentages: config.budgetPercentages,
+    ...(vts
+      ? {
+          getSystemPromptAddon: () => vts.getPromptCapabilitySection(),
+          transformReply: (raw: string) => {
+            if (!parseLive2dTags) return raw;
+            const parsed = parseLive2dTags(raw);
+            if (parsed.directives.length > 0) {
+              void vts.applyDirectives(parsed.directives);
+            }
+            return parsed.text;
+          },
+        }
+      : {}),
     ...(formatText ? { formatReply: formatText } : {}),
     ...(tools ? { tools } : {}),
     ...(!cliMode && tools
@@ -144,7 +156,13 @@ async function main(): Promise<void> {
       overlay = null;
     }
   }
-  const onOverlayEvent = overlay ? (event: import("./overlay.js").OverlayUpdate) => overlay!.update(event) : undefined;
+  const onOverlayEvent =
+    overlay || vts
+      ? (event: import("./overlay.js").OverlayUpdate) => {
+          overlay?.update(event);
+          vts?.setActivityState(event.state);
+        }
+      : undefined;
 
   const voice = config.voice.enabled
     ? new (await import("./voice.js")).DiscordVoiceManager({
@@ -187,8 +205,14 @@ async function main(): Promise<void> {
   if (vts) {
     vts.start();
     const exprNames = Object.keys(config.vts.expressions);
+    const resetLabel =
+      config.vts.expressionAutoResetMs > 0
+        ? `${Math.round(config.vts.expressionAutoResetMs / 1000)} 秒自動恢復`
+        : "不自動恢復";
+    const modeLabel =
+      exprNames.length > 0 ? `白名單表情：${exprNames.join("、")}` : "自動同步模型表情與動作";
     console.log(
-      `[vts] Live2D 已啟用（${config.vts.wsUrl}｜待機動作：${config.vts.idleMotion ? "開" : "關"}${exprNames.length > 0 ? `｜表情對應：${exprNames.join("、")}` : ""}）`,
+      `[vts] Live2D 已啟用（${config.vts.wsUrl}｜待機動作：${config.vts.idleMotion ? "開" : "關"}｜${modeLabel}｜${resetLabel}）`,
     );
   }
 
@@ -239,15 +263,16 @@ async function main(): Promise<void> {
     throw error;
   }
 
+  let shuttingDown = false;
   const shutdown = (signal: string): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`[main] 收到 ${signal}，正在關閉…`);
     void overlay?.close();
-    vts?.close();
     voice?.destroyAll();
     autoMemory?.stop();
-    client
-      .destroy()
-      .catch(() => undefined)
+    const vtsCleanup = vts ? vts.shutdown().catch(() => vts.close()) : Promise.resolve();
+    Promise.allSettled([vtsCleanup, client.destroy()])
       .finally(() => {
         db?.close();
         process.exit(0);

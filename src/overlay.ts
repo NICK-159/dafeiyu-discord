@@ -43,6 +43,14 @@ export function renderOverlayHtml(fadeMs: number): string {
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>大肥魚 OBS 即時字幕</title>
 <style>
+  :root {
+    --scale: 1;
+    --reply-size: calc(40px * var(--scale));
+    --heard-size: calc(22px * var(--scale));
+    --header-size: calc(22px * var(--scale));
+    --badge-size: calc(18px * var(--scale));
+    --card-max-width: 1800px;
+  }
   html, body {
     margin: 0;
     padding: 0;
@@ -51,24 +59,25 @@ export function renderOverlayHtml(fadeMs: number): string {
     overflow: hidden;
     background: transparent;
     font-family: "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", sans-serif;
+    -webkit-font-smoothing: antialiased;
   }
   .stage {
     position: fixed;
-    left: 28px;
-    right: 28px;
+    left: 24px;
+    right: 24px;
     bottom: 24px;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
     pointer-events: none;
   }
   .card {
-    max-width: 960px;
+    max-width: var(--card-max-width);
     width: 100%;
     box-sizing: border-box;
-    padding: 16px 22px;
-    border-radius: 18px;
+    padding: calc(20px * var(--scale)) calc(28px * var(--scale));
+    border-radius: calc(20px * var(--scale));
     background: rgba(15, 31, 56, 0.84);
     border: 2px solid rgba(125, 211, 252, 0.72);
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
@@ -84,17 +93,17 @@ export function renderOverlayHtml(fadeMs: number): string {
   .header {
     display: flex;
     align-items: center;
-    gap: 10px;
-    margin-bottom: 6px;
-    font-size: 16px;
+    gap: calc(12px * var(--scale));
+    margin-bottom: calc(8px * var(--scale));
+    font-size: var(--header-size);
     font-weight: 700;
     letter-spacing: 0.5px;
   }
   .badge {
     display: inline-block;
-    padding: 2px 10px;
+    padding: calc(3px * var(--scale)) calc(12px * var(--scale));
     border-radius: 999px;
-    font-size: 13px;
+    font-size: var(--badge-size);
     background: #38bdf8;
     color: #082f49;
   }
@@ -102,13 +111,13 @@ export function renderOverlayHtml(fadeMs: number): string {
   .badge[data-state="listening"] { background: #4ade80; color: #052e16; }
   .badge[data-state="idle"] { background: #94a3b8; color: #0f172a; }
   .heard {
-    font-size: 15px;
+    font-size: var(--heard-size);
     color: #bae6fd;
-    margin-bottom: 6px;
+    margin-bottom: calc(8px * var(--scale));
     line-height: 1.4;
   }
   .reply {
-    font-size: 28px;
+    font-size: var(--reply-size);
     font-weight: 700;
     line-height: 1.45;
     color: #ffffff;
@@ -130,6 +139,26 @@ export function renderOverlayHtml(fadeMs: number): string {
   </div>
   <script>
     const FADE_MS = ${safeFadeMs};
+    // 支援網址參數調整尺寸，免重啟 Bot：?scale=1.5（0.5～3）、?font=56（16～120）、?width=1600（320～3840）
+    (function applyDisplayQueryParams() {
+      const root = document.documentElement;
+      const params = new URLSearchParams(window.location.search);
+      const rawScale = Number(params.get("scale"));
+      if (Number.isFinite(rawScale) && rawScale >= 0.5 && rawScale <= 3) {
+        root.style.setProperty("--scale", String(rawScale));
+      }
+      const rawFont = Number(params.get("font"));
+      if (Number.isFinite(rawFont) && rawFont >= 16 && rawFont <= 120) {
+        root.style.setProperty("--reply-size", rawFont + "px");
+        root.style.setProperty("--heard-size", Math.round(rawFont * 0.55) + "px");
+        root.style.setProperty("--header-size", Math.round(rawFont * 0.55) + "px");
+        root.style.setProperty("--badge-size", Math.round(rawFont * 0.45) + "px");
+      }
+      const rawWidth = Number(params.get("width"));
+      if (Number.isFinite(rawWidth) && rawWidth >= 320 && rawWidth <= 3840) {
+        root.style.setProperty("--card-max-width", rawWidth + "px");
+      }
+    })();
     const STATE_LABELS = {
       idle: "待機",
       listening: "聆聽中",

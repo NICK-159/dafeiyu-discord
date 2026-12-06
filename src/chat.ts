@@ -115,6 +115,10 @@ export interface ChatEngineOptions {
   safetyTokens?: number;
   maxChannels?: number;
   budgetPercentages?: BudgetPercentages;
+  /** 每次組裝 prompt 時動態附加於 system prompt 尾端的補充段落（例如 Live2D 可用表情）。 */
+  getSystemPromptAddon?: () => string | undefined;
+  /** 在寫入歷史與繁體轉換前處理模型原始回覆（例如剝除內聯 Live2D 標籤並觸發動作）。 */
+  transformReply?: (rawReply: string) => string;
   formatReply?: (text: string) => string;
   tools?: ToolRegistry;
   maxToolRounds?: number;
@@ -135,6 +139,8 @@ export class ChatEngine implements Replier {
   private readonly systemTokens: number;
   private readonly toolOverheadTokens: number;
   private readonly budgetPercentages: BudgetPercentages;
+  private readonly getSystemPromptAddon: (() => string | undefined) | undefined;
+  private readonly transformReply: ((rawReply: string) => string) | undefined;
   private readonly formatReply: ((text: string) => string) | undefined;
   private readonly tools: ToolRegistry | undefined;
   private readonly maxToolRounds: number;
@@ -153,6 +159,8 @@ export class ChatEngine implements Replier {
     if (sum !== 100 || this.budgetPercentages.userMax < 10 || this.budgetPercentages.userMax > 80) {
       throw new RangeError("記憶／RAG／近期對話預算比例總和必須為 100，且本次訊息上限須介於 10%～80%");
     }
+    this.getSystemPromptAddon = options.getSystemPromptAddon;
+    this.transformReply = options.transformReply;
     this.formatReply = options.formatReply;
     this.tools = options.tools && options.tools.size > 0 ? options.tools : undefined;
     this.maxToolRounds = options.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS;
@@ -179,7 +187,9 @@ export class ChatEngine implements Replier {
     return this.queue.enqueue(async () => {
       const { messages, historyUserMessage } = this.buildPrompt(channelId, userContent, context);
       const rawAnswer = await this.completeTurn(messages);
-      const answer = this.formatReply ? this.formatReply(rawAnswer) : rawAnswer;
+      const transformed = this.transformReply ? this.transformReply(rawAnswer) : rawAnswer;
+      const safeText = transformed.trim() || "……";
+      const answer = this.formatReply ? this.formatReply(safeText) : safeText;
       this.histories.append(channelId, historyUserMessage);
       this.histories.append(channelId, { role: "assistant", content: answer });
       return answer;
@@ -253,7 +263,18 @@ export class ChatEngine implements Replier {
     context?: ReplyContext,
   ): { messages: LlmMessage[]; historyUserMessage: ChatMessage } {
     const images = context?.images ?? [];
-    const baseDynamicBudget = this.promptBudget - this.systemTokens - this.toolOverheadTokens;
+    const addon = this.getSystemPromptAddon?.()?.trim();
+    let systemContent = this.persona;
+    let systemTokens = this.systemTokens;
+    if (addon) {
+      const candidate = `${this.persona}\n\n${addon}`;
+      const candidateTokens = estimateMessageTokens(candidate);
+      if (this.promptBudget - candidateTokens - this.toolOverheadTokens >= MIN_DYNAMIC_TOKENS) {
+        systemContent = candidate;
+        systemTokens = candidateTokens;
+      }
+    }
+    const baseDynamicBudget = this.promptBudget - systemTokens - this.toolOverheadTokens;
     const imageReserve =
       images.length > 0
         ? Math.min(
@@ -330,10 +351,10 @@ export class ChatEngine implements Replier {
       content: images.length > 0 ? `${content}（附圖 ${images.length} 張）` : content,
     };
 
-    // 順序 1：system prompt → 提問者個人記憶 → RAG 結果 → 近期頻道對話 → 使用者這次的訊息
+    // 順序 1：system prompt（含動態補充段）→ 提問者個人記憶 → RAG 結果 → 近期頻道對話 → 使用者這次的訊息
     return {
       messages: [
-        { role: "system", content: this.persona },
+        { role: "system", content: systemContent },
         ...memoryMessages,
         ...archiveMessages,
         ...selected,

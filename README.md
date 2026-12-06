@@ -96,8 +96,9 @@ cp .env.example .env
 | `VTS_TOKEN_PATH` | 外掛認證權杖存檔路徑（放本機，不提交） | `data/vts-token.txt` |
 | `VTS_IDLE_MOTION` | 是否啟用待機自然呼吸微動與眨眼 | `true` |
 | `VTS_LIPSYNC_GAIN` | 語音驅動嘴型的靈敏度（0.5～15） | `7.5` |
-| `VTS_EXPRESSIONS` | 選填，表情名稱與 `.exp3.json` 對應表（逗號分隔）；設定後模型可主動切換表情 | 留空 |
-| `OVERLAY_ENABLED` | 是否啟用 OBS 透明即時字幕與狀態疊加頁（本機 HTTP＋SSE） | `false` |
+| `VTS_EXPRESSION_AUTO_RESET_MS` | 切換表情後自動淡出恢復預設的毫秒數（`0` 為停用自動恢復） | `18000` |
+| `VTS_EXPRESSIONS` | 選填，表情白名單與 `.exp3.json` 對應表（逗號分隔）；留空時自動同步模型全部表情與快捷鍵動作 | 留空（自動同步） |
+| `OVERLAY_ENABLED` | 是否啟用 OBS 透明即時字幕與狀態疊加頁（本機 HTTP＋SSE，網址可附 `?scale=1.5`、`?font=56`、`?width=1600` 調整尺寸） | `false` |
 | `OVERLAY_HOST` | 疊加頁監聽位址（預設僅限本機存取） | `127.0.0.1` |
 | `OVERLAY_PORT` | 疊加頁監聽埠號（1024～65535） | `3030` |
 | `OVERLAY_FADE_MS` | 說完後字幕自動淡出毫秒數（1000～60000） | `6000` |

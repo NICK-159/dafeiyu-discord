@@ -461,3 +461,29 @@ test("ChatEngine：formatReply 同時套用於回覆與寫入短期歷史的內�
   const assistantHistory = secondCall.find((m) => m.role === "assistant");
   assert.equal(assistantHistory?.content, "這個軟體沒問題");
 });
+
+test("ChatEngine：getSystemPromptAddon 動態附加系統提示，transformReply 剝除標籤不寫入歷史", async () => {
+  const triggered: string[] = [];
+  let live2dOnline = true;
+  const completer = new FakeCompleter(() => "[live2d:臉紅] 哪有這回事");
+  const engine = makeEngine(completer, {
+    getSystemPromptAddon: () => (live2dOnline ? "## Live2D\n可用表情：臉紅" : undefined),
+    transformReply: (raw) => {
+      const m = raw.match(/^\[live2d:([^\]]+)\]\s*/);
+      if (m) triggered.push(m[1]!);
+      return raw.replace(/^\[live2d:[^\]]+\]\s*/, "");
+    },
+  });
+
+  const reply1 = await engine.reply("ch", "你在害羞嗎");
+  assert.equal(reply1, "哪有這回事");
+  assert.deepEqual(triggered, ["臉紅"]);
+  assert.match(completer.calls[0]![0]!.content, /可用表情：臉紅/);
+
+  live2dOnline = false;
+  await engine.reply("ch", "第二輪");
+  const secondCall = completer.calls[1]!;
+  assert.ok(!secondCall[0]!.content.includes("可用表情：臉紅"), "離線後不應再注入 Live2D 提示");
+  const assistantHistory = secondCall.find((m) => m.role === "assistant");
+  assert.equal(assistantHistory?.content, "哪有這回事", "歷史中不應殘留內聯標籤");
+});

@@ -110,6 +110,8 @@ export interface VtsConfig {
   tokenPath: string;
   idleMotion: boolean;
   lipSyncGain: number;
+  /** 切換表情後自動淡出恢復預設的毫秒數（0 為不自動恢復）。 */
+  expressionAutoResetMs: number;
   expressions: Record<string, string>;
 }
 
@@ -324,6 +326,7 @@ function loadVtsConfig(env: Env): VtsConfig {
   const tokenPath = resolvePersonaPath(env.VTS_TOKEN_PATH?.trim() || "data/vts-token.txt");
   const idleMotion = readBool(env, "VTS_IDLE_MOTION", true);
   const lipSyncGain = readFloat(env, "VTS_LIPSYNC_GAIN", 7.5, 0.5, 15);
+  const expressionAutoResetMs = readInt(env, "VTS_EXPRESSION_AUTO_RESET_MS", 18000, 0, 300000);
   const expressions: Record<string, string> = {};
   for (const entry of (env.VTS_EXPRESSIONS ?? "").split(/[,，\n]+/)) {
     const trimmed = entry.trim();
@@ -339,7 +342,7 @@ function loadVtsConfig(env: Env): VtsConfig {
     }
     expressions[alias] = file;
   }
-  return { enabled, wsUrl, tokenPath, idleMotion, lipSyncGain, expressions };
+  return { enabled, wsUrl, tokenPath, idleMotion, lipSyncGain, expressionAutoResetMs, expressions };
 }
 
 export function loadAppConfig(env: Env = process.env): AppConfig {

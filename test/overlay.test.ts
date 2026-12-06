@@ -8,12 +8,15 @@ const BASE_ENV = {
   LLM_MODEL: "test-model",
 };
 
-test("renderOverlayHtml 使用透明背景與 textContent（不使用 innerHTML 防 XSS）", () => {
+test("renderOverlayHtml 使用透明背景、支援 scale/font/width 網址縮放且僅用 textContent 防 XSS", () => {
   const html = renderOverlayHtml(5000);
   assert.match(html, /background:\s*transparent/);
   assert.match(html, /textContent/);
   assert.equal(html.includes("innerHTML"), false);
   assert.match(html, /FADE_MS = 5000/);
+  assert.match(html, /params\.get\("scale"\)/);
+  assert.match(html, /params\.get\("font"\)/);
+  assert.match(html, /params\.get\("width"\)/);
 });
 
 test("OverlayServer 提供 /、/health 與 SSE /events 即時字幕推播", async () => {
