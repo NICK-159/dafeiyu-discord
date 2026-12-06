@@ -205,6 +205,39 @@ test("runChatLoop：處理一般輸入、/reset、/exit，並忽略空行", asyn
   assert.match(output.join(""), /echo:你好/);
 });
 
+test("runChatLoop：/help 顯示完整指令且不呼叫模型，停用記憶時隱藏記憶指令", async () => {
+  let called = 0;
+  const replier: Replier = {
+    async reply() {
+      called += 1;
+      return "不應呼叫";
+    },
+    resetChannel() {},
+  };
+  async function* helpOnly(): AsyncGenerator<string> {
+    yield "/help";
+    yield "/exit";
+  }
+
+  const enabledOut: string[] = [];
+  await runChatLoop(replier, helpOnly(), { write: (text) => void enabledOut.push(text) }, { memoryEnabled: true });
+  assert.equal(called, 0);
+  const enabledText = enabledOut.join("");
+  assert.match(enabledText, /\/reset/);
+  assert.match(enabledText, /\/exit/);
+  assert.match(enabledText, /\/remember/);
+  assert.match(enabledText, /\/forget-all/);
+
+  const disabledOut: string[] = [];
+  await runChatLoop(replier, helpOnly(), { write: (text) => void disabledOut.push(text) }, { memoryEnabled: false });
+  assert.equal(called, 0);
+  const disabledText = disabledOut.join("");
+  assert.match(disabledText, /\/reset/);
+  assert.match(disabledText, /\/exit/);
+  assert.match(disabledText, /停用/);
+  assert.ok(!disabledText.includes("/remember"));
+});
+
 test("runChatLoop：回覆失敗時顯示友善錯誤並繼續", async () => {
   let count = 0;
   const replier: Replier = {

@@ -74,6 +74,12 @@ npm run chat:dist
 自動建置後啟動終端機聊天，不需要另外執行 build。
 
 ```text
+/help
+```
+
+查看所有可用的終端機指令。
+
+```text
 /reset
 ```
 

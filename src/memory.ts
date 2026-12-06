@@ -47,17 +47,23 @@ export class MemoryStore {
   }
 
   set(scope: string, owner: string, key: string, value: string): void {
-    if (!/^[\p{L}\p{N}_-]+$/u.test(key) || Buffer.byteLength(key) > 40) {
-      throw new MemoryError("名稱限文字、數字、底線或連字號，最多 40 個 UTF-8 bytes。");
+    if (!/^[\p{L}\p{N}_-]+$/u.test(key)) {
+      throw new MemoryError("名稱只能包含文字、數字、底線或連字號，且不可留空。");
     }
-    if (!value.trim() || Buffer.byteLength(value) > 240 || /[\x00-\x1f\x7f]/.test(value)) {
-      throw new MemoryError("內容不可空白或含控制字元，最多 240 個 UTF-8 bytes。");
+    if (Buffer.byteLength(key) > 40) {
+      throw new MemoryError("名稱太長（約限 13 個中文字或 40 個英數字），請縮短一點。");
+    }
+    if (!value.trim() || /[\x00-\x1f\x7f]/.test(value)) {
+      throw new MemoryError("內容不可空白，也不可包含換行或控制字元。");
+    }
+    if (Buffer.byteLength(value) > 240) {
+      throw new MemoryError("內容太長（約限 80 個中文字或 240 個英數字），請精簡一點。");
     }
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const existing = this.list(scope, owner);
       if (!existing.some((fact) => fact.key === key) && existing.length >= 12) {
-        throw new MemoryError("這個範圍最多保存 12 項；請先忘記舊項目。");
+        throw new MemoryError("最多保存 12 項記憶，請先刪除舊項目。");
       }
       this.db.prepare(`INSERT INTO facts (scope, owner, key, value, expires_at) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT (scope, owner, key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`)

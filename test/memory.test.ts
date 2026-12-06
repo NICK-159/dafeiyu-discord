@@ -62,9 +62,17 @@ test("過期記憶清除，更新同名項目會延長保存期限", () => {
 test("長度、控制字元與筆數有上限，拒絕後交易仍可使用", () => {
   const db = new MemoryStore(":memory:");
   try {
-    assert.throws(() => db.set("a", "u", "x x", "值"), MemoryError);
-    assert.throws(() => db.set("a", "u", "長".repeat(14), "值"), MemoryError);
-    assert.throws(() => db.set("a", "u", "x", "長".repeat(81)), MemoryError);
+    assert.throws(() => db.set("a", "u", "x x", "值"), /只能包含文字/);
+    assert.throws(() => db.set("a", "u", "長".repeat(14), "值"), (error: unknown) => {
+      assert.ok(error instanceof MemoryError);
+      assert.ok(!/UTF-8|bytes/i.test(error.message));
+      return true;
+    });
+    assert.throws(() => db.set("a", "u", "x", "長".repeat(81)), (error: unknown) => {
+      assert.ok(error instanceof MemoryError);
+      assert.ok(!/UTF-8|bytes/i.test(error.message));
+      return true;
+    });
     assert.throws(() => db.set("a", "u", "x", "一\n二"), MemoryError);
     for (let i = 0; i < 12; i++) db.set("a", "u", `key${i}`, "值");
     assert.throws(() => db.set("a", "u", "extra", "值"), MemoryError);

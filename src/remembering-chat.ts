@@ -3,7 +3,7 @@ import { MemoryError } from "./memory-errors.js";
 import type { MemoryStore } from "./memory.js";
 import { estimateTokens } from "./text.js";
 
-const HELP = "記憶指令：/remember 名稱=內容、/memories、/forget 名稱、/forget-all。/reset 只清除短期對話。";
+const HELP = "記憶指令格式：/remember 名稱=內容、/memories、/forget 名稱、/forget-all。輸入 /help 查看全部指令。";
 
 /** 終端機聊天的明確記憶操作；不讓模型決定寫入或刪除資料。 */
 export class RememberingChat implements Replier {
@@ -43,7 +43,7 @@ export class RememberingChat implements Replier {
   }
 
   private command(scope: string, text: string): string {
-    if (!this.store) return "持久記憶目前已停用。";
+    if (!this.store) return "持久記憶目前已停用。輸入 /help 查看可用指令。";
     const match = /^\/(remember|memories|forget|forget-all)(?:\s+([\s\S]*))?$/.exec(text.trim());
     if (!match) return HELP;
     const command = match[1];

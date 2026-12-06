@@ -39,14 +39,19 @@ async function main(): Promise<void> {
     try {
       const retention = config.memory.ttlDays === 0 ? "永久保存，直到更新或刪除" : `保存 ${config.memory.ttlDays} 天`;
       console.log(store ? `明確記憶已啟用，${retention}。/memories 查看；/remember 名稱=內容 儲存。` : "持久記憶已停用。");
-      await runChatLoop(replier, rl, {
-        write: (text) => {
-          process.stdout.write(text);
+      await runChatLoop(
+        replier,
+        rl,
+        {
+          write: (text) => {
+            process.stdout.write(text);
+          },
+          prompt: () => {
+            if (!closed && process.stdin.isTTY) rl.prompt();
+          },
         },
-        prompt: () => {
-          if (!closed && process.stdin.isTTY) rl.prompt();
-        },
-      });
+        { memoryEnabled: store !== null },
+      );
     } finally {
       rl.close();
       store?.close();
