@@ -66,6 +66,40 @@ export interface VisionConfig {
   downloadTimeoutMs: number;
 }
 
+export type AsrProviderKind = "sherpa" | "openai" | "none";
+export type TtsProviderKind = "edge" | "openai" | "none";
+
+export interface AsrConfig {
+  provider: AsrProviderKind;
+  modelDir: string;
+  language: string;
+  threads: number;
+  apiUrl: string | undefined;
+  model: string | undefined;
+  apiKey: string | undefined;
+  timeoutMs: number;
+}
+
+export interface TtsConfig {
+  provider: TtsProviderKind;
+  voice: string;
+  rate: string;
+  pitch: string;
+  apiUrl: string | undefined;
+  model: string | undefined;
+  apiKey: string | undefined;
+  timeoutMs: number;
+}
+
+export interface VoiceConfig {
+  enabled: boolean;
+  silenceMs: number;
+  maxSegmentSec: number;
+  wakeWords: string[];
+  asr: AsrConfig;
+  tts: TtsConfig;
+}
+
 export interface AppConfig {
   llm: LlmConfig;
   personaPath: string;
@@ -78,6 +112,7 @@ export interface AppConfig {
   archive: { enabled: boolean; maxBackfill: number };
   tools: ToolsConfig;
   vision: VisionConfig;
+  voice: VoiceConfig;
 }
 
 export interface DiscordConfig {
@@ -187,6 +222,67 @@ function loadToolsConfig(env: Env): ToolsConfig {
   };
 }
 
+function loadVoiceConfig(env: Env): VoiceConfig {
+  const enabled = readBool(env, "VOICE_ENABLED", false);
+  const silenceMs = readInt(env, "VOICE_SILENCE_MS", 1000, 300, 5000);
+  const maxSegmentSec = readInt(env, "VOICE_MAX_SEGMENT_SEC", 30, 5, 120);
+  const wakeWords = (env.VOICE_WAKE_WORDS ?? "")
+    .split(/[,，\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const rawAsr = (env.ASR_PROVIDER?.trim().toLowerCase() || "sherpa") as string;
+  if (rawAsr !== "sherpa" && rawAsr !== "openai" && rawAsr !== "none") {
+    throw new ConfigError("ASR_PROVIDER 只支援 sherpa、openai 或 none");
+  }
+  const asrApiUrlRaw = env.ASR_API_URL?.trim();
+  const asrModel = env.ASR_MODEL?.trim();
+  if (enabled && rawAsr === "openai") {
+    if (!asrApiUrlRaw) throw new ConfigError("ASR_PROVIDER=openai 時必須設定 ASR_API_URL");
+    if (!asrModel) throw new ConfigError("ASR_PROVIDER=openai 時必須設定 ASR_MODEL");
+  }
+  const asrApiUrl = asrApiUrlRaw ? parseHttpUrl(asrApiUrlRaw, "ASR_API_URL") : undefined;
+
+  const rawTts = (env.TTS_PROVIDER?.trim().toLowerCase() || "edge") as string;
+  if (rawTts !== "edge" && rawTts !== "openai" && rawTts !== "none") {
+    throw new ConfigError("TTS_PROVIDER 只支援 edge、openai 或 none");
+  }
+  const ttsApiUrlRaw = env.TTS_API_URL?.trim();
+  const ttsModel = env.TTS_MODEL?.trim();
+  if (enabled && rawTts === "openai") {
+    if (!ttsApiUrlRaw) throw new ConfigError("TTS_PROVIDER=openai 時必須設定 TTS_API_URL");
+    if (!ttsModel) throw new ConfigError("TTS_PROVIDER=openai 時必須設定 TTS_MODEL");
+  }
+  const ttsApiUrl = ttsApiUrlRaw ? parseHttpUrl(ttsApiUrlRaw, "TTS_API_URL") : undefined;
+
+  return {
+    enabled,
+    silenceMs,
+    maxSegmentSec,
+    wakeWords,
+    asr: {
+      provider: rawAsr,
+      modelDir: resolvePersonaPath(env.ASR_MODEL_DIR?.trim() || "data/models/sense-voice"),
+      language: env.ASR_LANGUAGE?.trim() || "zh",
+      threads: readInt(env, "ASR_THREADS", 4, 1, 16),
+      apiUrl: asrApiUrl,
+      model: asrModel || undefined,
+      apiKey: env.ASR_API_KEY?.trim() || undefined,
+      timeoutMs: readInt(env, "ASR_TIMEOUT_MS", 15000, 1000, 60000),
+    },
+    tts: {
+      provider: rawTts,
+      voice: env.TTS_VOICE?.trim() || "zh-TW-HsiaoYuNeural",
+      rate: env.TTS_RATE?.trim() || "+0%",
+      pitch: env.TTS_PITCH?.trim() || "+0Hz",
+      apiUrl: ttsApiUrl,
+      model: ttsModel || undefined,
+      apiKey: env.TTS_API_KEY?.trim() || undefined,
+      timeoutMs: readInt(env, "TTS_TIMEOUT_MS", 15000, 1000, 60000),
+    },
+  };
+}
+
 export function loadAppConfig(env: Env = process.env): AppConfig {
   const memoryEnabled = readBool(env, "MEMORY_ENABLED", true);
   const autoMemoryEnabled = readBool(env, "AUTO_MEMORY_ENABLED", true);
@@ -230,6 +326,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     maxImageBytes: readInt(env, "VISION_MAX_IMAGE_MB", 5, 1, 20) * 1024 * 1024,
     downloadTimeoutMs: readInt(env, "VISION_DOWNLOAD_TIMEOUT_MS", 15000, 1000, 60000),
   };
+  const voice = loadVoiceConfig(env);
 
   return {
     llm: {
@@ -258,6 +355,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     },
     tools,
     vision,
+    voice,
   };
 }
 

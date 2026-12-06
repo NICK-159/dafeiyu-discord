@@ -11,6 +11,7 @@
 - 支援個人記憶（終端機聊天與 Discord 斜線指令皆可使用），除了手動新增、查看與刪除，也會在啟動同步頻道歷史及每次回覆後於背景自動整理個人記憶；Discord 個人記憶依伺服器與個人隔離，指令回覆僅本人可見。
 - 支援工具呼叫（預設啟用目前台灣日期時間查詢），可依設定切換 Tavily 或自架 SearXNG 進行即時聯網搜尋。
 - 支援 Discord 圖片理解（共用同一組模型服務；可由設定開關，並限制圖片格式、張數、大小與下載逾時）。
+- 支援 Discord 語音頻道連線與中文雙向語音對話（支援 DAVE 端對端加密、本機 CPU 語音辨識與可切換語音合成，支援喚醒詞、按句播放、插話中止與聲線試聽；收音僅於記憶體處理，預設不保存原始錄音）。
 - 長回覆會自動分成多則訊息傳送。
 - 呼叫模型逾時或發生錯誤時，回覆友善的繁體中文提示。
 - 所有回覆關閉標記通知（不會觸發 @everyone、@here、使用者或身分組通知）。
@@ -75,6 +76,19 @@ cp .env.example .env
 | `VISION_MAX_IMAGES` | 每次提問最多同時讀取幾張圖（1～4） | `2` |
 | `VISION_MAX_IMAGE_MB` | 單張圖片大小上限（MB，1～20） | `5` |
 | `VISION_DOWNLOAD_TIMEOUT_MS` | 下載 Discord 圖片附件的逾時（毫秒） | `15000` |
+| `VOICE_ENABLED` | 是否啟用 Discord 語音連線與收放音指令（支援 DAVE 加密） | `false` |
+| `VOICE_SILENCE_MS` | 語音停頓多久判定為一句話結束（毫秒，300～5000） | `1000` |
+| `VOICE_MAX_SEGMENT_SEC` | 單段收音最長秒數（5～120，僅記憶體處理不存檔） | `30` |
+| `VOICE_WAKE_WORDS` | 語音喚醒詞，逗號分隔（留空為開口直聊，例如 `大肥魚,肥魚`） | 留空（直聊） |
+| `ASR_PROVIDER` | 語音辨識來源：`sherpa`（本機 CPU，需執行 `npm run download:asr`）、`openai` 或 `none` | `sherpa` |
+| `ASR_MODEL_DIR` | 本機 SenseVoice 模型目錄 | `data/models/sense-voice` |
+| `ASR_LANGUAGE` | 辨識主要語言 | `zh` |
+| `ASR_THREADS` | 本機 CPU 辨識執行緒數（1～16） | `4` |
+| `ASR_API_URL` / `ASR_MODEL` / `ASR_API_KEY` | `ASR_PROVIDER=openai` 時的轉錄端點、模型與選填金鑰 | 無 |
+| `TTS_PROVIDER` | 語音合成來源：`edge`、`openai` 或 `none` | `edge` |
+| `TTS_VOICE` | 語音聲線（預設 `zh-TW-HsiaoYuNeural`，另可選 `zh-TW-HsiaoChenNeural`、`zh-CN-YunxiNeural`、`zh-CN-YunjianNeural` 或自訂） | `zh-TW-HsiaoYuNeural` |
+| `TTS_RATE` / `TTS_PITCH` | Edge-TTS 語速與音調微調 | `+0%` / `+0Hz` |
+| `TTS_API_URL` / `TTS_MODEL` / `TTS_API_KEY` | `TTS_PROVIDER=openai` 時的語音合成端點、模型與選填金鑰 | 無 |
 
 環境變數優先於 `.env`。`.env` 固定從專案根目錄讀取，不受目前工作目錄影響。
 
@@ -150,7 +164,7 @@ npm run chat:dist
 
 1. 到 Discord Developer Portal 建立應用程式與官方 Bot 帳號。
 2. 在 Bot 設定中啟用 **Message Content Intent**（特權 Intent）。
-3. 以 OAuth2 邀請機器人進伺服器，勾選 `bot` 與 `applications.commands`，權限至少需要：檢視頻道、傳送訊息、讀取訊息歷史。
+3. 以 OAuth2 邀請機器人進伺服器，勾選 `bot` 與 `applications.commands`，權限至少需要：檢視頻道、傳送訊息、讀取訊息歷史（若啟用語音功能，另需勾選「連線」與「說話」）。
 4. 開啟 Discord 開發者模式，複製要開放的頻道 ID，填入 `.env` 的 `ALLOWED_CHANNELS`，並填入 `DISCORD_TOKEN`。
 5. 啟動：
 
@@ -171,6 +185,11 @@ npm run chat:dist
 - `/memories`：私密查看你已儲存的個人記憶。
 - `/forget`：刪除指定名稱的個人記憶。
 - `/forget-all`：刪除你在這個伺服器的全部個人記憶。
+- `/join`：讓大肥魚加入你目前的語音頻道並播放測試提示音（啟用 `VOICE_ENABLED` 時可用）。
+- `/leave`：讓大肥魚離開目前語音頻道並釋放資源（啟用 `VOICE_ENABLED` 時可用）。
+- `/stop`：立刻停止目前的語音播放（啟用 `VOICE_ENABLED` 時可用）。
+- `/voice-test`：在目前語音頻道播放測試提示音並顯示連線與收音狀態（啟用 `VOICE_ENABLED` 時可用）。
+- `/voice-preview`：在目前語音頻道試聽三組台灣中文聲線或指定單一聲線（啟用 `VOICE_ENABLED` 時可用）。
 
 ## 測試與建置
 
@@ -191,6 +210,12 @@ npm run build
 ```
 
 將程式建置到 `dist/` 目錄。
+
+```sh
+npm run download:asr
+```
+
+下載本機 CPU 語音辨識模型（SenseVoice INT8，約 226 MB）到 `ASR_MODEL_DIR`。使用預設 `ASR_PROVIDER=sherpa` 時需執行一次。
 
 ```sh
 npm run reset:extract

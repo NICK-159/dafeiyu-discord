@@ -114,6 +114,37 @@ async function main(): Promise<void> {
       ? new (await import("./archive.js")).ChannelArchiveStore(db)
       : null;
 
+  const voice = config.voice.enabled
+    ? new (await import("./voice.js")).DiscordVoiceManager({
+        silenceMs: config.voice.silenceMs,
+        maxSegmentSec: config.voice.maxSegmentSec,
+      })
+    : null;
+
+  let voiceChat: import("./voice-chat.js").VoiceChatPipeline | null = null;
+  if (voice) {
+    const [{ createAsrProvider }, { createTtsProvider }, { VoiceChatPipeline }] = await Promise.all([
+      import("./asr.js"),
+      import("./tts.js"),
+      import("./voice-chat.js"),
+    ]);
+    const asr = createAsrProvider(config.voice.asr, formatText);
+    const tts = createTtsProvider(config.voice.tts);
+    if (asr || tts) {
+      voiceChat = new VoiceChatPipeline({
+        voice,
+        replier: engine,
+        asr,
+        tts,
+        wakeWords: config.voice.wakeWords,
+      });
+      voice.setHooks({
+        onSpeechSegment: (segment) => voiceChat!.handleSpeechSegment(segment),
+        onStopRequested: (guildId) => voiceChat!.cancelGuild(guildId),
+      });
+    }
+  }
+
   if (tools) {
     const searchLabel = config.tools.search ? `（聯網搜尋：${config.tools.search.provider}）` : "（未啟用聯網搜尋）";
     console.log(`[tool] 已啟用工具：${tools.names.join("、")}${searchLabel}`);
@@ -121,6 +152,15 @@ async function main(): Promise<void> {
   if (config.vision.enabled) {
     const maxMb = Math.round((config.vision.maxImageBytes / (1024 * 1024)) * 10) / 10;
     console.log(`[vision] 圖片理解已啟用（最多 ${config.vision.maxImages} 張、單張上限 ${maxMb} MB，共用主模型）`);
+  }
+  if (voice) {
+    const modeLabel =
+      config.voice.wakeWords.length > 0
+        ? `喚醒詞：${config.voice.wakeWords.join("／")}`
+        : "直聊模式";
+    console.log(
+      `[voice] 語音已啟用（DAVE 加密｜ASR：${config.voice.asr.provider}｜TTS：${config.voice.tts.provider}（${config.voice.tts.voice}）｜${modeLabel}｜不保存原始錄音）`,
+    );
   }
 
   let client: Awaited<ReturnType<typeof startDiscordBot>>;
@@ -137,9 +177,12 @@ async function main(): Promise<void> {
       planRag: (speaker, userText, recentHistory) =>
         planRagLookup(completer, speaker, userText, recentHistory, (task) => engine.enqueue(task)),
       vision: config.vision,
+      voice,
+      voiceChat,
       replier: engine,
     });
   } catch (error) {
+    voice?.destroyAll();
     autoMemory?.stop();
     db?.close();
     throw error;
@@ -147,6 +190,7 @@ async function main(): Promise<void> {
 
   const shutdown = (signal: string): void => {
     console.log(`[main] 收到 ${signal}，正在關閉…`);
+    voice?.destroyAll();
     autoMemory?.stop();
     client
       .destroy()

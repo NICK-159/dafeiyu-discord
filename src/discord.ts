@@ -7,6 +7,7 @@ import {
   cleanContent,
   type Message,
   type MessageMentionOptions,
+  type VoiceBasedChannel,
 } from "discord.js";
 import {
   type ArchiveSnippet,
@@ -28,6 +29,8 @@ import {
   type AttachmentCandidate,
   type ImageInput,
 } from "./vision.js";
+import type { VoiceChatPipeline } from "./voice-chat.js";
+import type { VoiceController } from "./voice.js";
 
 const TYPING_REFRESH_MS = 8000;
 const DEFAULT_USER_COOLDOWN_MS = 3000;
@@ -72,6 +75,41 @@ const MEMORY_COMMANDS = [
   new SlashCommandBuilder()
     .setName("forget-all")
     .setDescription("刪除你在這個伺服器的全部個人記憶（僅本人可見）")
+    .toJSON(),
+];
+
+const VOICE_COMMANDS = [
+  new SlashCommandBuilder()
+    .setName("join")
+    .setDescription("讓大肥魚加入你目前的語音頻道並播放測試音（僅本人可見回覆）")
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName("leave")
+    .setDescription("讓大肥魚離開目前語音頻道（僅本人可見回覆）")
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName("stop")
+    .setDescription("立刻停止大肥魚目前的語音播放（僅本人可見回覆）")
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName("voice-test")
+    .setDescription("在目前語音頻道播放測試提示音並檢視收音狀態（僅本人可見回覆）")
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName("voice-preview")
+    .setDescription("在目前語音頻道試聽中文聲線（僅本人可見回覆）")
+    .addStringOption((opt) =>
+      opt
+        .setName("聲線")
+        .setDescription("選擇要試聽的聲線；留空會依序輪播全部預設聲線")
+        .setRequired(false)
+        .addChoices(
+          { name: "曉雨（輕快台灣女聲）", value: "zh-TW-HsiaoYuNeural" },
+          { name: "曉臻（柔和台灣女聲）", value: "zh-TW-HsiaoChenNeural" },
+          { name: "雲希（清爽中文男聲）", value: "zh-CN-YunxiNeural" },
+          { name: "雲健（沉穩磁性男聲）", value: "zh-CN-YunjianNeural" },
+        ),
+    )
     .toJSON(),
 ];
 
@@ -228,6 +266,9 @@ export interface SlashCommandInteraction {
   userId: string;
   speaker?: string;
   getStringOption(name: string): string | null;
+  getMemberVoiceChannel?: () => Promise<VoiceBasedChannel | null>;
+  deferReply?: (options: { flags: MessageFlags.Ephemeral }) => Promise<unknown>;
+  editReply?: (options: { content: string }) => Promise<unknown>;
   reply(options: { content: string; flags: MessageFlags.Ephemeral }): Promise<unknown>;
 }
 
@@ -238,12 +279,25 @@ export async function handleSlashCommand(
   replier: Replier,
   options: {
     memoryStore?: MemoryStore | null;
+    voice?: VoiceController | null;
+    voiceChat?: Pick<VoiceChatPipeline, "cancelGuild" | "previewVoices"> | null;
     resetTimestamps?: Map<string, number>;
     now?: () => number;
   } = {},
 ): Promise<void> {
   const { commandName } = interaction;
-  const supported = new Set(["reset", "remember", "memories", "forget", "forget-all"]);
+  const supported = new Set([
+    "reset",
+    "remember",
+    "memories",
+    "forget",
+    "forget-all",
+    "join",
+    "leave",
+    "stop",
+    "voice-test",
+    "voice-preview",
+  ]);
   if (!supported.has(commandName)) return;
 
   if (!interaction.guildId || !allowedChannels.has(interaction.channelId)) {
@@ -259,6 +313,134 @@ export async function handleSlashCommand(
     await replier.resetChannel(interaction.channelId);
     await interaction.reply({
       content: "已清除這個頻道的近期對話。",
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (
+    commandName === "join" ||
+    commandName === "leave" ||
+    commandName === "stop" ||
+    commandName === "voice-test" ||
+    commandName === "voice-preview"
+  ) {
+    const voice = options.voice ?? null;
+    if (!voice) {
+      await interaction.reply({
+        content: "語音功能目前已停用。",
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (commandName === "join") {
+      const voiceChannel = interaction.getMemberVoiceChannel
+        ? await interaction.getMemberVoiceChannel()
+        : null;
+      if (!voiceChannel) {
+        await interaction.reply({
+          content: "你目前不在任何語音頻道裡，請先進語音頻道再使用 `/join`。",
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      const deferred = Boolean(interaction.deferReply && interaction.editReply);
+      if (deferred) {
+        await interaction.deferReply!({ flags: MessageFlags.Ephemeral });
+      }
+      const send = (content: string): Promise<unknown> =>
+        deferred
+          ? interaction.editReply!({ content })
+          : interaction.reply({ content, flags: MessageFlags.Ephemeral });
+      try {
+        const joined = await voice.join(voiceChannel);
+        const toneNote = joined.testTonePlayed ? "並已播放測試提示音" : "（測試音未播放）";
+        await send(
+          `已加入語音頻道「${joined.channelName}」${toneNote}。目前狀態：DAVE 端對端加密連線中、收音中（預設不保存原始錄音）。輸入 \`/stop\` 可中止播放、\`/leave\` 可離開。`,
+        );
+      } catch (error) {
+        await send(
+          `加入語音頻道失敗：${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      return;
+    }
+
+    if (commandName === "leave") {
+      const left = voice.leave(interaction.guildId);
+      await interaction.reply({
+        content: left ? "大肥魚已離開語音頻道並釋放資源。" : "大肥魚目前不在這個伺服器的語音頻道裡。",
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (commandName === "stop") {
+      if (options.voiceChat) {
+        options.voiceChat.cancelGuild(interaction.guildId);
+      }
+      const stopped = voice.stopPlayback(interaction.guildId);
+      await interaction.reply({
+        content: stopped || options.voiceChat ? "已停止目前的語音播放與進行中的生成。" : "大肥魚目前不在語音頻道裡。",
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (commandName === "voice-preview") {
+      if (!options.voiceChat) {
+        await interaction.reply({
+          content: "語音合成（TTS）目前已停用。",
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      const selectedVoice = interaction.getStringOption("聲線")?.trim() || undefined;
+      const deferred = Boolean(interaction.deferReply && interaction.editReply);
+      if (deferred) {
+        await interaction.deferReply!({ flags: MessageFlags.Ephemeral });
+      }
+      const send = (content: string): Promise<unknown> =>
+        deferred
+          ? interaction.editReply!({ content })
+          : interaction.reply({ content, flags: MessageFlags.Ephemeral });
+      try {
+        const { played, failed } = await options.voiceChat.previewVoices(
+          interaction.guildId,
+          selectedVoice,
+        );
+        if (played.length === 0 && failed.length === 0) {
+          await send("試聽已中止。");
+        } else {
+          const parts: string[] = [];
+          if (played.length > 0) {
+            parts.push(
+              `已試聽完成：${played.join("、")}。喜歡哪個就把括號裡的代碼填到 \`.env\` 的 \`TTS_VOICE\` 即可。`,
+            );
+          }
+          if (failed.length > 0) {
+            parts.push(`以下聲線暫時無法合成：${failed.join("、")}。`);
+          }
+          await send(parts.join("\n"));
+        }
+      } catch (error) {
+        await send(`無法試聽聲線：${error instanceof Error ? error.message : String(error)}`);
+      }
+      return;
+    }
+
+    const status = voice.getStatus(interaction.guildId);
+    if (!status) {
+      await interaction.reply({
+        content: "大肥魚目前不在語音頻道裡，請先使用 `/join`。",
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    const played = voice.playTestTone(interaction.guildId);
+    await interaction.reply({
+      content: `語音頻道「${status.channelName}」狀態：${status.connected ? "已連線" : "重連中"}｜DAVE 加密：${status.daveEnabled ? "啟用" : "停用"}｜收音：${status.listening ? "收音中（不保存原始錄音）" : "待機"}｜${played ? "已送出測試提示音" : "無法播放測試音"}。`,
       flags: MessageFlags.Ephemeral,
     });
     return;
@@ -339,6 +521,10 @@ export interface DiscordBotOptions {
   ) => Promise<RagQueryPlan>;
   /** 圖片理解設定（共用同一文字模型；未設定或 enabled=false 時不讀取圖片）。 */
   vision?: VisionConfig;
+  /** 正式 Bot 語音控制器（未設定時不啟用語音指令與語音事件）。 */
+  voice?: VoiceController | null;
+  /** 雙向語音對話閉環管線（選填；提供 /stop 中止與 /voice-preview 試聽）。 */
+  voiceChat?: Pick<VoiceChatPipeline, "cancelGuild" | "previewVoices"> | null;
 }
 
 function extractAttachments(msg: Message | null | undefined): AttachmentCandidate[] {
@@ -712,14 +898,21 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
   const recentIds = new RecentIdSet();
   const cooldown = new UserCooldown(options.userCooldownMs ?? DEFAULT_USER_COOLDOWN_MS);
   const resetTimestamps = new Map<string, number>();
-  const slashCommands = options.memoryStore ? [RESET_COMMAND, ...MEMORY_COMMANDS] : [RESET_COMMAND];
+  const slashCommands = [
+    RESET_COMMAND,
+    ...(options.memoryStore ? MEMORY_COMMANDS : []),
+    ...(options.voice ? VOICE_COMMANDS : []),
+  ];
+
+  const intents = [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    ...(options.voice ? [GatewayIntentBits.GuildVoiceStates] : []),
+  ];
 
   const client = new Client({
-    intents: [
-      GatewayIntentBits.Guilds,
-      GatewayIntentBits.GuildMessages,
-      GatewayIntentBits.MessageContent,
-    ],
+    intents,
     allowedMentions: NO_PINGS,
     failIfNotExists: false,
   });
@@ -800,6 +993,14 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
       console.error("[discord] 處理訊息失敗：", error instanceof Error ? error.message : error);
     });
   });
+  if (options.voice) {
+    const voice = options.voice;
+    client.on(Events.VoiceStateUpdate, (oldState, newState) => {
+      const botId = client.user?.id;
+      if (!botId || newState.id !== botId) return;
+      voice.handleBotVoiceStateUpdate(oldState, newState);
+    });
+  }
   client.on(Events.InteractionCreate, (interaction) => {
     if (!interaction.isChatInputCommand()) return;
     handleSlashCommand(
@@ -813,11 +1014,29 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
             ? interaction.member.displayName
             : interaction.user.displayName,
         getStringOption: (name) => interaction.options.getString(name),
+        getMemberVoiceChannel: async () => {
+          if (!interaction.guild) return null;
+          const cached = interaction.guild.members.cache.get(interaction.user.id);
+          if (cached?.voice.channel) return cached.voice.channel;
+          try {
+            const member = await interaction.guild.members.fetch(interaction.user.id);
+            return member.voice.channel;
+          } catch {
+            return null;
+          }
+        },
+        deferReply: (opts) => interaction.deferReply(opts),
+        editReply: (opts) => interaction.editReply(opts),
         reply: (opts) => interaction.reply(opts),
       },
       options.allowedChannels,
       options.replier,
-      { memoryStore: options.memoryStore ?? null, resetTimestamps },
+      {
+        memoryStore: options.memoryStore ?? null,
+        voice: options.voice ?? null,
+        voiceChat: options.voiceChat ?? null,
+        resetTimestamps,
+      },
     ).catch((error: unknown) => {
       console.error("[discord] 處理斜線指令失敗：", error instanceof Error ? error.message : error);
     });
