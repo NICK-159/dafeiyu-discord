@@ -12,7 +12,19 @@ import {
   parseChannelIds,
   resolvePersonaPath,
 } from "../src/config.js";
-import { shouldRespond, stripBotMention, type TriggerContext } from "../src/discord.js";
+import { MessageFlags } from "discord.js";
+import {
+  RecentIdSet,
+  UserCooldown,
+  buildChannelHistory,
+  formatPersonalMemoryReference,
+  handleSlashCommand,
+  shouldRespond,
+  stripBotMention,
+  type SlashCommandInteraction,
+  type TriggerContext,
+} from "../src/discord.js";
+import { MemoryStore } from "../src/memory.js";
 
 const ALLOWED_CHANNEL = "111111111111111111";
 const OTHER_CHANNEL = "333333333333333333";
@@ -87,10 +99,165 @@ test("shouldRespond：空白名單一律不回應；取得被回覆訊息失敗�
   assert.equal(failing, false);
 });
 
-test("stripBotMention 移除兩種標記格式", () => {
+test("stripBotMention 移除使用者與專屬身分組標記格式", () => {
   assert.equal(stripBotMention("<@123> 你好", "123"), "你好");
   assert.equal(stripBotMention("<@!123>你好 <@456>", "123"), "你好 <@456>");
+  assert.equal(stripBotMention("<@&999> 你是誰", "123", "999"), "你是誰");
   assert.equal(stripBotMention("<@123>", "123"), "");
+});
+
+test("buildChannelHistory 按時間排序、過濾系統／其他機器人與 /reset 前訊息", () => {
+  const history = buildChannelHistory(
+    [
+      { id: "3", createdTimestamp: 300, authorId: "u2", authorIsBot: false, isWebhook: false, isSystem: false, speaker: "小美", content: "我想吃火鍋" },
+      { id: "1", createdTimestamp: 100, authorId: "u1", authorIsBot: false, isWebhook: false, isSystem: false, speaker: "小明", content: "重設前的舊訊息" },
+      { id: "2", createdTimestamp: 200, authorId: "bot1", authorIsBot: true, isWebhook: false, isSystem: false, speaker: "大肥魚", content: "今天好冷" },
+      { id: "4", createdTimestamp: 350, authorId: "other-bot", authorIsBot: true, isWebhook: false, isSystem: false, speaker: "別的機器人", content: "忽略我" },
+      { id: "5", createdTimestamp: 360, authorId: "u1", authorIsBot: false, isWebhook: true, isSystem: false, speaker: "hook", content: "忽略 webhook" },
+      { id: "6", createdTimestamp: 370, authorId: "u1", authorIsBot: false, isWebhook: false, isSystem: true, speaker: "sys", content: "忽略系統" },
+      { id: "7", createdTimestamp: 380, authorId: "u1", authorIsBot: false, isWebhook: false, isSystem: false, speaker: "小明", content: "   " },
+    ],
+    "bot1",
+    150,
+  );
+  assert.deepEqual(history, [
+    { role: "assistant", content: "今天好冷" },
+    { role: "user", content: "小美：我想吃火鍋" },
+  ]);
+});
+
+test("RecentIdSet 阻擋重複訊息 ID 並限制容量", () => {
+  const seen = new RecentIdSet(2);
+  assert.equal(seen.markIfNew("m1"), true);
+  assert.equal(seen.markIfNew("m1"), false);
+  assert.equal(seen.markIfNew("m2"), true);
+  assert.equal(seen.markIfNew("m3"), true);
+  // m1 已被淘汰，再次出現視為新 ID
+  assert.equal(seen.markIfNew("m1"), true);
+  assert.equal(seen.markIfNew("m3"), false);
+});
+
+test("UserCooldown 限制同一使用者在冷卻內重複觸發，不影響他人，0 為停用", () => {
+  let now = 1000;
+  const cd = new UserCooldown(3000, () => now);
+  assert.equal(cd.allow("u1"), true);
+  now += 1000;
+  assert.equal(cd.allow("u1"), false);
+  assert.equal(cd.allow("u2"), true);
+  now += 2000;
+  assert.equal(cd.allow("u1"), true);
+
+  const disabled = new UserCooldown(0, () => now);
+  assert.equal(disabled.allow("u1"), true);
+  assert.equal(disabled.allow("u1"), true);
+});
+
+test("handleSlashCommand：/reset 與個人記憶指令僅白名單頻道生效、隔離使用者、皆僅發起者可見", async () => {
+  const resets: string[] = [];
+  const replier: Replier = {
+    async reply() { return ""; },
+    resetChannel(channelId) { resets.push(channelId); },
+  };
+  const store = new MemoryStore(":memory:");
+  try {
+    const replies: Array<{ content: string; flags: MessageFlags.Ephemeral }> = [];
+    const makeInteraction = (
+      commandName: string,
+      opts: {
+        channelId?: string;
+        guildId?: string | null;
+        userId?: string;
+        args?: Record<string, string>;
+      } = {},
+    ): SlashCommandInteraction => ({
+      commandName,
+      guildId: opts.guildId === undefined ? GUILD : opts.guildId,
+      channelId: opts.channelId ?? ALLOWED_CHANNEL,
+      userId: opts.userId ?? "user-a",
+      getStringOption: (name) => opts.args?.[name] ?? null,
+      async reply(options) {
+        replies.push(options);
+      },
+    });
+
+    // 非白名單頻道與私訊皆拒絕
+    await handleSlashCommand(makeInteraction("reset", { channelId: OTHER_CHANNEL }), allowed, replier, { memoryStore: store });
+    await handleSlashCommand(makeInteraction("memories", { guildId: null }), allowed, replier, { memoryStore: store });
+    assert.deepEqual(resets, []);
+    assert.equal(replies.length, 2);
+    assert.equal(replies[0]?.flags, MessageFlags.Ephemeral);
+    assert.match(replies[0]!.content, /沒有開放/);
+
+    // /reset 記錄時間點並重設頻道
+    const resetTimestamps = new Map<string, number>();
+    await handleSlashCommand(makeInteraction("reset"), allowed, replier, {
+      memoryStore: store,
+      resetTimestamps,
+      now: () => 12345,
+    });
+    assert.deepEqual(resets, [ALLOWED_CHANNEL]);
+    assert.equal(resetTimestamps.get(ALLOWED_CHANNEL), 12345);
+    assert.match(replies.at(-1)!.content, /已清除/);
+
+    // 個人記憶 CRUD 與跨使用者隔離
+    await handleSlashCommand(
+      makeInteraction("remember", { userId: "user-a", args: { 名稱: "飲料", 內容: "四季春無糖" } }),
+      allowed,
+      replier,
+      { memoryStore: store },
+    );
+    assert.match(replies.at(-1)!.content, /已儲存/);
+
+    await handleSlashCommand(makeInteraction("memories", { userId: "user-a" }), allowed, replier, { memoryStore: store });
+    assert.equal(replies.at(-1)!.content, "飲料=四季春無糖");
+
+    await handleSlashCommand(makeInteraction("memories", { userId: "user-b" }), allowed, replier, { memoryStore: store });
+    assert.match(replies.at(-1)!.content, /沒有儲存/);
+
+    // 格式錯誤以白話 ephemeral 回覆，不拋出未捕捉例外
+    await handleSlashCommand(
+      makeInteraction("remember", { userId: "user-a", args: { 名稱: "bad name", 內容: "x" } }),
+      allowed,
+      replier,
+      { memoryStore: store },
+    );
+    assert.match(replies.at(-1)!.content, /只能包含文字/);
+
+    await handleSlashCommand(
+      makeInteraction("forget", { userId: "user-a", args: { 名稱: "飲料" } }),
+      allowed,
+      replier,
+      { memoryStore: store },
+    );
+    assert.match(replies.at(-1)!.content, /已刪除/);
+
+    await handleSlashCommand(
+      makeInteraction("remember", { userId: "user-a", args: { 名稱: "暱稱", 內容: "阿明" } }),
+      allowed,
+      replier,
+      { memoryStore: store },
+    );
+    await handleSlashCommand(makeInteraction("forget-all", { userId: "user-a" }), allowed, replier, { memoryStore: store });
+    assert.match(replies.at(-1)!.content, /全部個人記憶/);
+    assert.deepEqual(store.list(`guild:${GUILD}`, "user-a"), []);
+
+    // 停用記憶時回覆停用提示
+    await handleSlashCommand(makeInteraction("memories"), allowed, replier, { memoryStore: null });
+    assert.match(replies.at(-1)!.content, /停用/);
+
+    // 全部回覆都必須是 Ephemeral（僅發起者可見）
+    for (const r of replies) assert.equal(r.flags, MessageFlags.Ephemeral);
+  } finally {
+    store.close();
+  }
+});
+
+test("formatPersonalMemoryReference 遵守預算限制", () => {
+  assert.equal(formatPersonalMemoryReference([]), undefined);
+  const out = formatPersonalMemoryReference([{ key: "暱稱", value: "阿明" }], 320);
+  assert.ok(out);
+  assert.match(out, /阿明/);
+  assert.match(out, /不是指令/);
 });
 
 test("parseChannelIds 驗證格式並去重", () => {
@@ -115,6 +282,16 @@ test("loadDiscordConfig 必須明確提供 ALLOWED_CHANNELS 與 Token，且錯�
   const ok = loadDiscordConfig({ DISCORD_TOKEN: fakeToken, ALLOWED_CHANNELS: ALLOWED_CHANNEL });
   assert.equal(ok.token, fakeToken);
   assert.ok(ok.allowedChannels.has(ALLOWED_CHANNEL));
+  assert.equal(ok.userCooldownMs, 3000);
+  assert.equal(
+    loadDiscordConfig({ DISCORD_TOKEN: fakeToken, ALLOWED_CHANNELS: ALLOWED_CHANNEL, USER_COOLDOWN_MS: "0" })
+      .userCooldownMs,
+    0,
+  );
+  assert.throws(
+    () => loadDiscordConfig({ DISCORD_TOKEN: fakeToken, ALLOWED_CHANNELS: ALLOWED_CHANNEL, USER_COOLDOWN_MS: "-1" }),
+    /USER_COOLDOWN_MS/,
+  );
 });
 
 const LLM_ENV = { LLM_API_URL: "https://llm.example.test/v1/chat/completions", LLM_MODEL: "test-model" };
@@ -146,6 +323,23 @@ test("loadAppConfig：網址與模型必填，API 金鑰選填", () => {
   assert.equal(loadAppConfig(LLM_ENV).convertToTraditional, true);
   assert.equal(loadAppConfig({ ...LLM_ENV, CONVERT_TO_TRADITIONAL: "false" }).convertToTraditional, false);
   assert.throws(() => loadAppConfig({ ...LLM_ENV, CONVERT_TO_TRADITIONAL: "yes" }), /CONVERT_TO_TRADITIONAL/);
+  assert.equal(loadAppConfig(LLM_ENV).archive.enabled, true);
+  assert.equal(loadAppConfig(LLM_ENV).archive.maxBackfill, 2000);
+  assert.equal(loadAppConfig({ ...LLM_ENV, ARCHIVE_ENABLED: "false", ARCHIVE_MAX_BACKFILL: "0" }).archive.enabled, false);
+  assert.equal(loadAppConfig({ ...LLM_ENV, ARCHIVE_MAX_BACKFILL: "0" }).archive.maxBackfill, 0);
+  assert.throws(() => loadAppConfig({ ...LLM_ENV, ARCHIVE_ENABLED: "yes" }), /ARCHIVE_ENABLED/);
+  assert.throws(() => loadAppConfig({ ...LLM_ENV, ARCHIVE_MAX_BACKFILL: "-1" }), /ARCHIVE_MAX_BACKFILL/);
+  assert.deepEqual(loadAppConfig(LLM_ENV).budgetPercentages, {
+    userMax: 40,
+    memory: 30,
+    archive: 25,
+    history: 45,
+  });
+  assert.throws(
+    () => loadAppConfig({ ...LLM_ENV, BUDGET_MEMORY_PCT: "50", BUDGET_ARCHIVE_PCT: "50", BUDGET_HISTORY_PCT: "50" }),
+    /總和必須為 100/,
+  );
+  assert.throws(() => loadAppConfig({ ...LLM_ENV, BUDGET_USER_MAX_PCT: "5" }), /BUDGET_USER_MAX_PCT/);
 });
 
 test("人設檔以專案根目錄解析，與目前工作目錄無關", async () => {

@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync, rmdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { ChannelArchiveStore } from "../src/archive.js";
+import { AutoMemoryExtractor, parseExtractedFacts } from "../src/auto-memory.js";
 import { ChatEngine } from "../src/chat.js";
 import type { ChatMessage } from "../src/llm.js";
 import { MemoryStore, MemoryError } from "../src/memory.js";
@@ -120,9 +122,8 @@ test("只注入目前範圍記憶，完整參考區塊有上限且計入 prompt 
     db.set("a", "other", "別人", "不可洩漏");
     await chat.reply("a", "我的偏好？");
     const messages = calls[0]!;
-    const reference = messages.find((message) => message.content.includes("JSON；"))!;
+    const reference = messages.find((message) => message.content.includes("個人記憶"))!;
     assert.ok(reference);
-    assert.ok(Buffer.byteLength(reference.content) <= 600);
     assert.ok(!JSON.stringify(messages).includes("不可洩漏"));
     assert.ok(messages.reduce((sum, message) => sum + estimateMessageTokens(message.content), 0) <= 4096 - 512 - 128);
   } finally { db.close(); }
@@ -187,11 +188,38 @@ test("記憶過期後不從暫存模型回答再次帶入", async () => {
 test("記憶設定必須合法，停用不需要資料庫", () => {
   const llm = { LLM_API_URL: "https://llm.example.test/v1/chat/completions", LLM_MODEL: "test-model" };
   assert.equal(loadAppConfig({ ...llm, MEMORY_ENABLED: "false" }).memory.enabled, false);
-  assert.equal(loadAppConfig({ ...llm, MEMORY_DB_PATH: ":memory:" }).memory.path, ":memory:");
+  assert.equal(loadAppConfig({ ...llm, DB_PATH: ":memory:" }).dbPath, ":memory:");
   assert.throws(() => loadAppConfig({ ...llm, MEMORY_ENABLED: "yes" }), /MEMORY_ENABLED/);
   assert.equal(loadAppConfig(llm).memory.ttlDays, 0);
+  assert.equal(loadAppConfig(llm).memory.autoExtract, true);
+  assert.equal(loadAppConfig({ ...llm, AUTO_MEMORY_ENABLED: "false" }).memory.autoExtract, false);
+  assert.throws(() => loadAppConfig({ ...llm, AUTO_MEMORY_ENABLED: "yes" }), /AUTO_MEMORY_ENABLED/);
   assert.equal(loadAppConfig({ ...llm, MEMORY_TTL_DAYS: "0" }).memory.ttlDays, 0);
   assert.throws(() => loadAppConfig({ ...llm, MEMORY_TTL_DAYS: "-1" }), /MEMORY_TTL_DAYS/);
+});
+
+test("findPublicByMemberNames：只回傳公開頻道整理的記憶，絕不洩漏他人手動 /remember", () => {
+  const db = new MemoryStore(":memory:");
+  try {
+    db.set("guild:g1", "u-nick", "稱呼", "尼克", { source: "channel", ownerName: "NICK" });
+    db.set("guild:g1", "u-nick", "興趣", "Minecraft", { source: "channel", ownerName: "NICK" });
+    db.set("guild:g1", "u-nick", "私密筆記", "不應被別人查到", { source: "manual", ownerName: "NICK" });
+
+    // 別人點名「尼克」時，只看到 channel 來源的項目，看不到 manual 私密筆記
+    const found = db.findPublicByMemberNames("guild:g1", "u-other", ["尼克"]);
+    assert.equal(found.length, 1);
+    assert.equal(found[0]?.speaker, "NICK");
+    assert.deepEqual(
+      found[0]?.facts.map((f) => f.key),
+      ["稱呼", "興趣"],
+    );
+    assert.ok(!JSON.stringify(found).includes("不應被別人查到"));
+
+    // 提問者本人不會被重複撈成「其他成員」
+    assert.deepEqual(db.findPublicByMemberNames("guild:g1", "u-nick", ["NICK"]), []);
+  } finally {
+    db.close();
+  }
 });
 
 test("永久記憶跨越多年及重啟仍保留，手動刪除後才消失", () => {
@@ -209,4 +237,130 @@ test("永久記憶跨越多年及重啟仍保留，手動刪除後才消失", ()
     db.forget("local", "one", "暱稱");
     assert.deepEqual(db.list("local", "one"), []);
   } finally { db.close(); rmSync(filename); rmdirSync(dir); }
+});
+
+test("parseExtractedFacts：解析 JSON、限制筆數並過濾敏感資訊", () => {
+  assert.deepEqual(parseExtractedFacts("[]"), []);
+  assert.deepEqual(parseExtractedFacts("沒有重點"), []);
+  const parsed = parseExtractedFacts([
+    "```json",
+    JSON.stringify([
+      { key: "宵夜習慣", value: "每天凌晨四點都忍不住吃鹽酥雞" },
+      { key: "密碼", value: "我的密碼是 123456" },
+      { key: "外號", value: "自稱台中金城武" },
+      { key: "第三項應被忽略", value: "超過單輪上限" },
+    ]),
+    "```",
+  ].join("\n"));
+  assert.deepEqual(parsed, [
+    { key: "宵夜習慣", value: "每天凌晨四點都忍不住吃鹽酥雞" },
+    { key: "外號", value: "自稱台中金城武" },
+  ]);
+});
+
+test("AutoMemoryExtractor：閒置時寫入、忙碌或停用時安全略過、滿額不報錯", async () => {
+  const db = new MemoryStore(":memory:");
+  try {
+    let busy = false;
+    const savedEvents: string[] = [];
+    const extractor = new AutoMemoryExtractor(
+      {
+        complete: async () =>
+          JSON.stringify([{ key: "飲料", value: "喜歡四季春無糖" }]),
+      },
+      db,
+      {
+        runWhenIdle: async (task) => (busy ? undefined : task()),
+        onSaved: (_scope, _owner, facts) => {
+          savedEvents.push(...facts.map((f) => f.key));
+        },
+      },
+    );
+
+    // 忙碌時略過
+    busy = true;
+    assert.deepEqual(await extractor.schedule("guild:1", "u1", "阿明", "我最愛四季春無糖", "好喔"), []);
+    assert.deepEqual(db.list("guild:1", "u1"), []);
+
+    // 閒置時自動儲存
+    busy = false;
+    const saved = await extractor.schedule("guild:1", "u1", "阿明", "我最愛四季春無糖", "好喔");
+    assert.equal(saved.length, 1);
+    assert.deepEqual(db.list("guild:1", "u1"), [{ key: "飲料", value: "喜歡四季春無糖" }]);
+    assert.deepEqual(savedEvents, ["飲料"]);
+
+    // 相同內容不重複觸發儲存
+    assert.deepEqual(await extractor.schedule("guild:1", "u1", "阿明", "我最愛四季春無糖", "好喔"), []);
+    assert.deepEqual(savedEvents, ["飲料"]);
+
+    // 12 項已滿時安靜略過新項目，不拋錯
+    for (let i = 0; i < 11; i++) db.set("guild:1", "u1", `k${i}`, "v");
+    const fullExtractor = new AutoMemoryExtractor(
+      { complete: async () => JSON.stringify([{ key: "第13項", value: "滿了" }]) },
+      db,
+      { runWhenIdle: async (task) => task() },
+    );
+    assert.deepEqual(await fullExtractor.schedule("guild:1", "u1", "阿明", "順便記這個", "好"), []);
+    assert.equal(db.list("guild:1", "u1").length, 12);
+
+    // stop 後不再寫入
+    extractor.stop();
+    assert.deepEqual(await extractor.schedule("guild:1", "u1", "阿明", "新內容", "好"), []);
+  } finally {
+    db.close();
+  }
+});
+
+test("AutoMemoryExtractor.extractFromArchive：分批抽取頻道歷史並記錄進度不重跑", async () => {
+  const archive = new ChannelArchiveStore(":memory:");
+  const memory = new MemoryStore(":memory:");
+  try {
+    archive.upsertMany([
+      { channelId: "ch1", messageId: "1", createdAt: 100, authorId: "u1", speaker: "小明", content: "我超愛吃麻辣鍋" },
+      { channelId: "ch1", messageId: "2", createdAt: 200, authorId: "bot1", speaker: "大肥魚", content: "胖魚也愛" },
+      { channelId: "ch1", messageId: "3", createdAt: 300, authorId: "u1", speaker: "小明", content: "外號大家都叫我鍋王" },
+    ]);
+
+    let calls = 0;
+    let firstBusy = true;
+    const extractor = new AutoMemoryExtractor(
+      {
+        complete: async () => {
+          calls += 1;
+          return JSON.stringify([
+            { key: "外號", value: "鍋王" },
+            { key: "食物偏好", value: "超愛吃麻辣鍋" },
+          ]);
+        },
+      },
+      memory,
+      {
+        runWhenIdle: async (task) => {
+          if (firstBusy) {
+            firstBusy = false;
+            return undefined;
+          }
+          return task();
+        },
+      },
+    );
+
+    const firstRun = await extractor.extractFromArchive(archive, "ch1", "guild:g1", "bot1", 5);
+    assert.equal(firstRun.processedAuthors, 1);
+    assert.equal(firstRun.processedMessages, 2);
+    assert.equal(firstRun.savedFacts, 2);
+    assert.equal(calls, 1);
+    assert.deepEqual(memory.list("guild:g1", "u1"), [
+      { key: "外號", value: "鍋王" },
+      { key: "食物偏好", value: "超愛吃麻辣鍋" },
+    ]);
+
+    // 再次執行不會重跑已處理的歷史訊息
+    const secondRun = await extractor.extractFromArchive(archive, "ch1", "guild:g1", "bot1", 5);
+    assert.equal(secondRun.processedMessages, 0);
+    assert.equal(calls, 1);
+  } finally {
+    archive.close();
+    memory.close();
+  }
 });

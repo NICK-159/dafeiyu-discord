@@ -1,9 +1,9 @@
+import { DEFAULT_BUDGET_PERCENTAGES, type BudgetPercentages } from "./config.js";
 import { LlmError, type ChatCompleter, type ChatMessage } from "./llm.js";
 import { MESSAGE_OVERHEAD_TOKENS, estimateMessageTokens, truncateToTokens } from "./text.js";
 
 const DEFAULT_SAFETY_TOKENS = 128;
-const DEFAULT_MAX_INPUT_TOKENS = 1000;
-const MIN_USER_TOKENS = 256;
+const MIN_DYNAMIC_TOKENS = 256;
 const MAX_SPEAKER_LENGTH = 32;
 
 export class QueueFullError extends Error {
@@ -83,8 +83,16 @@ export class ChannelHistories {
   }
 }
 
+export interface ReplyContext {
+  /** 依百分比分配到的內容 token 上限動態組裝個人記憶區塊。 */
+  formatMemory?: (maxContentTokens: number) => string | undefined;
+  /** 依百分比分配到的內容 token 上限動態組裝 RAG 檢索區塊。 */
+  formatArchive?: (maxContentTokens: number) => string | undefined;
+  historyOverride?: ChatMessage[];
+}
+
 export interface Replier {
-  reply(channelId: string, text: string, speaker?: string): Promise<string>;
+  reply(channelId: string, text: string, speaker?: string, context?: ReplyContext): Promise<string>;
   resetChannel(channelId: string): void | Promise<void>;
 }
 
@@ -96,8 +104,8 @@ export interface ChatEngineOptions {
   historyMaxMessages: number;
   queueMaxPending: number;
   safetyTokens?: number;
-  maxInputTokens?: number;
   maxChannels?: number;
+  budgetPercentages?: BudgetPercentages;
   formatReply?: (text: string) => string;
 }
 
@@ -113,7 +121,7 @@ export class ChatEngine implements Replier {
   private readonly histories: ChannelHistories;
   private readonly promptBudget: number;
   private readonly systemTokens: number;
-  private readonly maxInputTokens: number;
+  private readonly budgetPercentages: BudgetPercentages;
   private readonly formatReply: ((text: string) => string) | undefined;
 
   constructor(options: ChatEngineOptions) {
@@ -121,22 +129,29 @@ export class ChatEngine implements Replier {
     this.completer = options.completer;
     this.queue = new SerialQueue(options.queueMaxPending);
     this.histories = new ChannelHistories(options.historyMaxMessages, options.maxChannels);
-    this.maxInputTokens = options.maxInputTokens ?? DEFAULT_MAX_INPUT_TOKENS;
+    this.budgetPercentages = options.budgetPercentages ?? DEFAULT_BUDGET_PERCENTAGES;
+    const sum =
+      this.budgetPercentages.memory +
+      this.budgetPercentages.archive +
+      this.budgetPercentages.history;
+    if (sum !== 100 || this.budgetPercentages.userMax < 10 || this.budgetPercentages.userMax > 80) {
+      throw new RangeError("記憶／RAG／近期對話預算比例總和必須為 100，且本次訊息上限須介於 10%～80%");
+    }
     this.formatReply = options.formatReply;
     this.promptBudget =
       options.contextTokens - options.maxOutputTokens - (options.safetyTokens ?? DEFAULT_SAFETY_TOKENS);
     this.systemTokens = estimateMessageTokens(options.persona);
-    if (this.promptBudget - this.systemTokens < MIN_USER_TOKENS) {
+    if (this.promptBudget - this.systemTokens < MIN_DYNAMIC_TOKENS) {
       throw new RangeError("人設檔過長或輸出 token 設定過大，無法在上下文預算內容納對話");
     }
   }
 
   /** 所有請求（不分頻道）都經由同一個序列佇列；失敗時不寫入歷史。 */
-  reply(channelId: string, text: string, speaker?: string, referenceData?: string): Promise<string> {
+  reply(channelId: string, text: string, speaker?: string, context?: ReplyContext): Promise<string> {
     const label = speaker ? sanitizeSpeaker(speaker) : "";
     const userContent = label ? `${label}：${text}` : text;
     return this.queue.enqueue(async () => {
-      const messages = this.buildPrompt(channelId, userContent, referenceData);
+      const messages = this.buildPrompt(channelId, userContent, context);
       const rawAnswer = await this.completer.complete(messages);
       const answer = this.formatReply ? this.formatReply(rawAnswer) : rawAnswer;
       const sentUser = messages[messages.length - 1];
@@ -150,33 +165,74 @@ export class ChatEngine implements Replier {
     this.histories.clear(channelId);
   }
 
-  private buildPrompt(channelId: string, userContent: string, referenceData?: string): ChatMessage[] {
-    const room = this.promptBudget - this.systemTokens;
-    const maxUserTokens = Math.min(this.maxInputTokens, room - MESSAGE_OVERHEAD_TOKENS);
-    const content = truncateToTokens(userContent, maxUserTokens);
-    let remaining = room - estimateMessageTokens(content);
-    const referenceMessages: ChatMessage[] = [];
-    if (referenceData && estimateMessageTokens(referenceData) <= remaining) {
-      referenceMessages.push({ role: "user", content: referenceData });
-      remaining -= estimateMessageTokens(referenceData);
-    }
+  /** 將任務排入共用序列佇列（例如 LLM RAG 查詢判斷）。 */
+  enqueue<T>(task: () => Promise<T>): Promise<T> {
+    return this.queue.enqueue(task);
+  }
 
-    const history = this.histories.get(channelId);
+  /** 若目前佇列閒置，將背景任務排入共用序列佇列執行；若已有對話等待則直接略過。 */
+  runWhenIdle<T>(task: () => Promise<T>): Promise<T | undefined> {
+    if (this.queue.size > 0) return Promise.resolve(undefined);
+    return this.queue.enqueue(task);
+  }
+
+  private buildPrompt(channelId: string, userContent: string, context?: ReplyContext): ChatMessage[] {
+    const dynamicBudget = this.promptBudget - this.systemTokens;
+
+    // 方案 B 第一步：本次提問採彈性上限（預設 40%），短問句只扣實際用量，長貼文不易被截斷。
+    const userMaxTokens = Math.floor((dynamicBudget * this.budgetPercentages.userMax) / 100);
+    const maxUserContentTokens = Math.max(1, userMaxTokens - MESSAGE_OVERHEAD_TOKENS);
+    const content = truncateToTokens(userContent, maxUserContentTokens);
+    const userUsed = estimateMessageTokens(content);
+
+    // 方案 B 第二步：剩餘空間按 記憶 / RAG / 近期對話 百分比分配，未用完自動流給下一塊。
+    const rest = Math.max(0, dynamicBudget - userUsed);
+    const memoryBase = Math.floor((rest * this.budgetPercentages.memory) / 100);
+    const archiveBase = Math.floor((rest * this.budgetPercentages.archive) / 100);
+    const historyBase = rest - memoryBase - archiveBase;
+
+    const memoryMessages: ChatMessage[] = [];
+    let memoryUsed = 0;
+    if (context?.formatMemory && memoryBase > MESSAGE_OVERHEAD_TOKENS) {
+      const memText = context.formatMemory(memoryBase - MESSAGE_OVERHEAD_TOKENS);
+      if (memText && estimateMessageTokens(memText) <= memoryBase) {
+        memoryMessages.push({ role: "user", content: memText });
+        memoryUsed = estimateMessageTokens(memText);
+      }
+    }
+    let rollover = Math.max(0, memoryBase - memoryUsed);
+
+    const archiveBudget = archiveBase + rollover;
+    const archiveMessages: ChatMessage[] = [];
+    let archiveUsed = 0;
+    if (context?.formatArchive && archiveBudget > MESSAGE_OVERHEAD_TOKENS) {
+      const archiveText = context.formatArchive(archiveBudget - MESSAGE_OVERHEAD_TOKENS);
+      if (archiveText && estimateMessageTokens(archiveText) <= archiveBudget) {
+        archiveMessages.push({ role: "user", content: archiveText });
+        archiveUsed = estimateMessageTokens(archiveText);
+      }
+    }
+    rollover = Math.max(0, archiveBudget - archiveUsed);
+
+    let historyRemaining = historyBase + rollover;
+    const history = context?.historyOverride ?? this.histories.get(channelId);
     const selected: ChatMessage[] = [];
     for (let i = history.length - 1; i >= 0; i--) {
       const message = history[i];
       if (!message) continue;
       const cost = estimateMessageTokens(message.content);
-      if (cost > remaining) break;
-      remaining -= cost;
+      if (cost > historyRemaining) break;
+      historyRemaining -= cost;
       selected.unshift(message);
     }
     while (selected[0]?.role === "assistant") selected.shift();
 
+    // 順序 1：system prompt → 提問者個人記憶 → RAG 結果 → 近期頻道對話 → 使用者這次的訊息
     return [
       { role: "system", content: this.persona },
+      ...memoryMessages,
+      ...archiveMessages,
       ...selected,
-      ...referenceMessages,
       { role: "user", content },
     ];
   }

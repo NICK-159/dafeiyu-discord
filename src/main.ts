@@ -17,28 +17,37 @@ async function main(): Promise<void> {
 
   const config = loadAppConfig();
   const persona = await loadPersona(config.personaPath);
+  const completer = new ChatCompletionsClient(config.llm);
+  const formatText = config.convertToTraditional ? toTraditionalTaiwan : undefined;
   const engine = new ChatEngine({
     persona,
-    completer: new ChatCompletionsClient(config.llm),
+    completer,
     contextTokens: config.llm.contextTokens,
     maxOutputTokens: config.llm.maxOutputTokens,
     historyMaxMessages: config.historyMaxMessages,
     queueMaxPending: config.queueMaxPending,
-    ...(config.convertToTraditional ? { formatReply: toTraditionalTaiwan } : {}),
+    budgetPercentages: config.budgetPercentages,
+    ...(formatText ? { formatReply: formatText } : {}),
   });
 
   if (cliMode) {
     const { RememberingChat } = await import("./remembering-chat.js");
-    const store = config.memory.enabled
-      ? new (await import("./memory.js")).MemoryStore(config.memory.path, config.memory.ttlDays)
-      : null;
-    const replier = new RememberingChat(engine, store, config.queueMaxPending);
+    const db = config.memory.enabled ? (await import("./db.js")).openDatabase(config.dbPath) : null;
+    const store = db ? new (await import("./memory.js")).MemoryStore(db, config.memory.ttlDays) : null;
+    const autoMemory =
+      store && config.memory.autoExtract
+        ? new (await import("./auto-memory.js")).AutoMemoryExtractor(completer, store, {
+            runWhenIdle: (task) => engine.runWhenIdle(task),
+            ...(formatText ? { formatText } : {}),
+          })
+        : null;
+    const replier = new RememberingChat(engine, store, config.queueMaxPending, undefined, autoMemory);
     const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "你> " });
     let closed = false;
     rl.once("close", () => { closed = true; });
     try {
       const retention = config.memory.ttlDays === 0 ? "永久保存，直到更新或刪除" : `保存 ${config.memory.ttlDays} 天`;
-      console.log(store ? `明確記憶已啟用，${retention}。/memories 查看；/remember 名稱=內容 儲存。` : "持久記憶已停用。");
+      console.log(store ? `個人記憶已啟用，${retention}。/memories 查看；/remember 名稱=內容 儲存。` : "持久記憶已停用。");
       await runChatLoop(
         replier,
         rl,
@@ -53,8 +62,9 @@ async function main(): Promise<void> {
         { memoryEnabled: store !== null },
       );
     } finally {
+      autoMemory?.stop();
       rl.close();
-      store?.close();
+      db?.close();
     }
     return;
   }
@@ -62,18 +72,61 @@ async function main(): Promise<void> {
   // Discord 設定與 discord.js 只在此分支才讀取／載入；缺少白名單或 Token 會直接中止。
   const discordConfig = loadDiscordConfig();
   const { startDiscordBot } = await import("./discord.js");
-  const client = await startDiscordBot({
-    token: discordConfig.token,
-    allowedChannels: discordConfig.allowedChannels,
-    replier: engine,
-  });
+  const { planRagLookup } = await import("./rag.js");
+  const db =
+    config.memory.enabled || config.archive.enabled
+      ? (await import("./db.js")).openDatabase(config.dbPath)
+      : null;
+  const memoryStore =
+    db && config.memory.enabled
+      ? new (await import("./memory.js")).MemoryStore(db, config.memory.ttlDays)
+      : null;
+  const autoMemory =
+    memoryStore && config.memory.autoExtract
+      ? new (await import("./auto-memory.js")).AutoMemoryExtractor(completer, memoryStore, {
+          runWhenIdle: (task) => engine.runWhenIdle(task),
+          ...(formatText ? { formatText } : {}),
+          onSaved: (_scope, _owner, facts) => {
+            console.log(`[memory] 背景已自動記錄：${facts.map((f) => f.key).join("、")}`);
+          },
+        })
+      : null;
+  const archiveStore =
+    db && config.archive.enabled
+      ? new (await import("./archive.js")).ChannelArchiveStore(db)
+      : null;
+
+  let client: Awaited<ReturnType<typeof startDiscordBot>>;
+  try {
+    client = await startDiscordBot({
+      token: discordConfig.token,
+      allowedChannels: discordConfig.allowedChannels,
+      userCooldownMs: discordConfig.userCooldownMs,
+      historyMaxMessages: config.historyMaxMessages,
+      memoryStore,
+      autoMemory,
+      archiveStore,
+      archiveMaxBackfill: config.archive.maxBackfill,
+      planRag: (speaker, userText, recentHistory) =>
+        planRagLookup(completer, speaker, userText, recentHistory, (task) => engine.enqueue(task)),
+      replier: engine,
+    });
+  } catch (error) {
+    autoMemory?.stop();
+    db?.close();
+    throw error;
+  }
 
   const shutdown = (signal: string): void => {
     console.log(`[main] 收到 ${signal}，正在關閉…`);
+    autoMemory?.stop();
     client
       .destroy()
       .catch(() => undefined)
-      .finally(() => process.exit(0));
+      .finally(() => {
+        db?.close();
+        process.exit(0);
+      });
   };
   process.once("SIGINT", () => shutdown("SIGINT"));
   process.once("SIGTERM", () => shutdown("SIGTERM"));

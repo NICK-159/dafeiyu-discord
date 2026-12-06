@@ -28,18 +28,38 @@ export interface LlmConfig {
   contextTokens: number;
 }
 
+export interface BudgetPercentages {
+  /** 本次提問的彈性上限比例（10～80%，短問句只消耗實際字數）。 */
+  userMax: number;
+  /** 扣完本次提問後，剩餘空間分配給個人記憶、RAG、近期對話的比例（三者總和為 100）。 */
+  memory: number;
+  archive: number;
+  history: number;
+}
+
+export const DEFAULT_BUDGET_PERCENTAGES: BudgetPercentages = {
+  userMax: 40,
+  memory: 30,
+  archive: 25,
+  history: 45,
+};
+
 export interface AppConfig {
   llm: LlmConfig;
   personaPath: string;
   historyMaxMessages: number;
   queueMaxPending: number;
   convertToTraditional: boolean;
-  memory: { enabled: boolean; path: string; ttlDays: number };
+  budgetPercentages: BudgetPercentages;
+  dbPath: string;
+  memory: { enabled: boolean; autoExtract: boolean; ttlDays: number };
+  archive: { enabled: boolean; maxBackfill: number };
 }
 
 export interface DiscordConfig {
   token: string;
   allowedChannels: ReadonlySet<string>;
+  userCooldownMs: number;
 }
 
 /** 從專案根目錄載入 .env；既有的環境變數優先，不會被覆蓋。 */
@@ -83,6 +103,8 @@ export function resolvePersonaPath(personaPath: string, root: string = PROJECT_R
 
 export function loadAppConfig(env: Env = process.env): AppConfig {
   const memoryEnabled = readBool(env, "MEMORY_ENABLED", true);
+  const autoMemoryEnabled = readBool(env, "AUTO_MEMORY_ENABLED", true);
+  const archiveEnabled = readBool(env, "ARCHIVE_ENABLED", true);
   const convertToTraditional = readBool(env, "CONVERT_TO_TRADITIONAL", true);
   const apiUrl = env.LLM_API_URL?.trim();
   if (!apiUrl) {
@@ -108,6 +130,22 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     throw new ConfigError("LLM_MAX_OUTPUT_TOKENS 不可超過 LLM_CONTEXT_TOKENS 的一半");
   }
 
+  const budgetPercentages: BudgetPercentages = {
+    userMax: readInt(env, "BUDGET_USER_MAX_PCT", DEFAULT_BUDGET_PERCENTAGES.userMax, 10, 80),
+    memory: readInt(env, "BUDGET_MEMORY_PCT", DEFAULT_BUDGET_PERCENTAGES.memory, 0, 100),
+    archive: readInt(env, "BUDGET_ARCHIVE_PCT", DEFAULT_BUDGET_PERCENTAGES.archive, 0, 100),
+    history: readInt(env, "BUDGET_HISTORY_PCT", DEFAULT_BUDGET_PERCENTAGES.history, 0, 100),
+  };
+  const pctSum = budgetPercentages.memory + budgetPercentages.archive + budgetPercentages.history;
+  if (pctSum !== 100) {
+    throw new ConfigError(
+      `BUDGET_MEMORY_PCT、BUDGET_ARCHIVE_PCT、BUDGET_HISTORY_PCT 總和必須為 100（目前為 ${pctSum}）`,
+    );
+  }
+
+  const rawDbPath = env.DB_PATH?.trim() || "data/dafeiyu.sqlite";
+  const dbPath = rawDbPath === ":memory:" ? ":memory:" : resolvePersonaPath(rawDbPath);
+
   return {
     llm: {
       apiUrl,
@@ -122,10 +160,16 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     historyMaxMessages: readInt(env, "HISTORY_MAX_MESSAGES", 16, 1, 100),
     queueMaxPending: readInt(env, "QUEUE_MAX_PENDING", 8, 1, 100),
     convertToTraditional,
+    budgetPercentages,
+    dbPath,
     memory: {
       enabled: memoryEnabled,
-      path: env.MEMORY_DB_PATH === ":memory:" ? ":memory:" : resolvePersonaPath(env.MEMORY_DB_PATH?.trim() || "data/memories.sqlite"),
+      autoExtract: autoMemoryEnabled,
       ttlDays: readInt(env, "MEMORY_TTL_DAYS", 0, 0, 3650),
+    },
+    archive: {
+      enabled: archiveEnabled,
+      maxBackfill: readInt(env, "ARCHIVE_MAX_BACKFILL", 2000, 0, 50000),
     },
   };
 }
@@ -152,7 +196,11 @@ export function loadDiscordConfig(env: Env = process.env): DiscordConfig {
   if (!token) {
     throw new ConfigError("缺少 DISCORD_TOKEN（請在 .env 設定；終端機聊天不需要）");
   }
-  return { token, allowedChannels };
+  return {
+    token,
+    allowedChannels,
+    userCooldownMs: readInt(env, "USER_COOLDOWN_MS", 3000, 0, 60000),
+  };
 }
 
 export async function loadPersona(personaPath: string): Promise<string> {

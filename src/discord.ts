@@ -2,18 +2,126 @@ import {
   Client,
   Events,
   GatewayIntentBits,
+  MessageFlags,
+  SlashCommandBuilder,
   cleanContent,
   type Message,
   type MessageMentionOptions,
 } from "discord.js";
+import {
+  type ArchiveSnippet,
+  type ArchivedMessage,
+  type ChannelArchiveStore,
+  formatRagReference,
+} from "./archive.js";
+import type { AutoMemoryExtractor } from "./auto-memory.js";
 import { describeError, type Replier } from "./chat.js";
-import { sanitizeMentions, splitMessage } from "./text.js";
+import type { ChatMessage } from "./llm.js";
+import { MemoryError } from "./memory-errors.js";
+import type { MemberPublicFacts, MemoryFact, MemoryStore } from "./memory.js";
+import type { RagQueryPlan } from "./rag.js";
+import { formatPersonalMemoryReference, sanitizeMentions, splitMessage } from "./text.js";
 
 const TYPING_REFRESH_MS = 8000;
+const DEFAULT_USER_COOLDOWN_MS = 3000;
+const DEFAULT_HISTORY_FETCH_LIMIT = 16;
+const DEFAULT_ARCHIVE_BACKFILL_LIMIT = 2000;
+const BACKFILL_PAGE_SIZE = 100;
+const BACKFILL_DELAY_MS = 300;
+const MAX_REFERENCED_SNIPPET = 120;
 const EMPTY_MENTION_TEXT = "（對方只標記了你，沒有說任何內容）";
 
 /** 任何情況下都不允許機器人回覆造成標記通知。 */
 export const NO_PINGS: MessageMentionOptions = { parse: [], repliedUser: false };
+
+const RESET_COMMAND = new SlashCommandBuilder()
+  .setName("reset")
+  .setDescription("清除這個頻道的近期對話")
+  .toJSON();
+
+const MEMORY_COMMANDS = [
+  new SlashCommandBuilder()
+    .setName("remember")
+    .setDescription("儲存或更新你的個人記憶（僅本人可見）")
+    .addStringOption((opt) =>
+      opt.setName("名稱").setDescription("記憶名稱（例如：暱稱、飲料）").setRequired(true),
+    )
+    .addStringOption((opt) =>
+      opt.setName("內容").setDescription("要記住的內容").setRequired(true),
+    )
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName("memories")
+    .setDescription("查看你已儲存的個人記憶（僅本人可見）")
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName("forget")
+    .setDescription("刪除指定名稱的個人記憶（僅本人可見）")
+    .addStringOption((opt) =>
+      opt.setName("名稱").setDescription("要刪除的記憶名稱").setRequired(true),
+    )
+    .toJSON(),
+  new SlashCommandBuilder()
+    .setName("forget-all")
+    .setDescription("刪除你在這個伺服器的全部個人記憶（僅本人可見）")
+    .toJSON(),
+];
+
+/** 記錄近期處理過的訊息 ID，避免重連重播導致重複回覆。 */
+export class RecentIdSet {
+  private readonly ids = new Set<string>();
+
+  constructor(private readonly maxSize: number = 500) {
+    if (!Number.isInteger(maxSize) || maxSize < 1) {
+      throw new RangeError("maxSize 必須是大於等於 1 的整數");
+    }
+  }
+
+  /** 若尚未處理過則記錄並回傳 true；重複則回傳 false。 */
+  markIfNew(id: string): boolean {
+    if (this.ids.has(id)) return false;
+    this.ids.add(id);
+    while (this.ids.size > this.maxSize) {
+      const oldest = this.ids.keys().next().value;
+      if (oldest === undefined) break;
+      this.ids.delete(oldest);
+    }
+    return true;
+  }
+}
+
+/** 限制同一使用者在冷卻時間內重複觸發，防止洗頻塞滿佇列。 */
+export class UserCooldown {
+  private readonly lastSeen = new Map<string, number>();
+
+  constructor(
+    private readonly cooldownMs: number,
+    private readonly now: () => number = Date.now,
+    private readonly maxUsers: number = 1000,
+  ) {
+    if (!Number.isInteger(cooldownMs) || cooldownMs < 0) {
+      throw new RangeError("cooldownMs 必須是大於等於 0 的整數");
+    }
+  }
+
+  /** 允許觸發時記錄時間並回傳 true；尚在冷卻中則回傳 false。 */
+  allow(userId: string): boolean {
+    if (this.cooldownMs === 0) return true;
+    const current = this.now();
+    const previous = this.lastSeen.get(userId);
+    if (previous !== undefined && current - previous < this.cooldownMs) {
+      return false;
+    }
+    this.lastSeen.delete(userId);
+    this.lastSeen.set(userId, current);
+    while (this.lastSeen.size > this.maxUsers) {
+      const oldest = this.lastSeen.keys().next().value;
+      if (oldest === undefined) break;
+      this.lastSeen.delete(oldest);
+    }
+    return true;
+  }
+}
 
 export interface TriggerContext {
   authorIsBot: boolean;
@@ -42,17 +150,343 @@ export async function shouldRespond(
   }
 }
 
-export function stripBotMention(content: string, botId: string): string {
-  return content.replace(new RegExp(`<@!?${botId}>`, "g"), "").trim();
+/** 移除對機器人本人（或機器人專屬管理身分組）的標記。 */
+export function stripBotMention(content: string, botId: string, botRoleId?: string): string {
+  let out = content.replace(new RegExp(`<@!?${botId}>`, "g"), "");
+  if (botRoleId) {
+    out = out.replace(new RegExp(`<@&${botRoleId}>`, "g"), "");
+  }
+  return out.trim();
+}
+
+export interface HistoryMessageInput {
+  id: string;
+  createdTimestamp: number;
+  authorId: string;
+  authorIsBot: boolean;
+  isWebhook: boolean;
+  isSystem: boolean;
+  speaker: string;
+  content: string;
+}
+
+function compareSnowflake(a: string, b: string): number {
+  if (a.length !== b.length) return a.length - b.length;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function cleanSpeakerName(speaker: string): string {
+  return Array.from(speaker.replace(/[\r\n\t：:]+/g, " ").trim()).slice(0, 32).join("");
+}
+
+/**
+ * 將從 Discord 頻道抓回的既有訊息整理成模型對話歷史（由舊到新）。
+ * 跳過系統訊息、Webhook、其他機器人、空白內容，以及 /reset 之前的訊息。
+ */
+export function buildChannelHistory(
+  messages: readonly HistoryMessageInput[],
+  botId: string,
+  resetAfterTimestamp: number = 0,
+): ChatMessage[] {
+  const sorted = [...messages]
+    .filter((msg) => {
+      if (msg.createdTimestamp <= resetAfterTimestamp) return false;
+      if (msg.isSystem || msg.isWebhook) return false;
+      if (msg.authorIsBot && msg.authorId !== botId) return false;
+      return msg.content.trim().length > 0;
+    })
+    .sort((a, b) => a.createdTimestamp - b.createdTimestamp || compareSnowflake(a.id, b.id));
+
+  return sorted.map((msg) => {
+    const content = msg.content.trim();
+    if (msg.authorId === botId) {
+      return { role: "assistant", content };
+    }
+    const label = cleanSpeakerName(msg.speaker);
+    return { role: "user", content: label ? `${label}：${content}` : content };
+  });
+}
+
+export { formatPersonalMemoryReference };
+
+export function guildMemoryScope(guildId: string): string {
+  return `guild:${guildId}`;
+}
+
+export interface SlashCommandInteraction {
+  commandName: string;
+  guildId: string | null;
+  channelId: string;
+  userId: string;
+  speaker?: string;
+  getStringOption(name: string): string | null;
+  reply(options: { content: string; flags: MessageFlags.Ephemeral }): Promise<unknown>;
+}
+
+/** 處理 Discord 斜線指令；僅白名單伺服器頻道生效，所有回覆強制僅發起者可見。 */
+export async function handleSlashCommand(
+  interaction: SlashCommandInteraction,
+  allowedChannels: ReadonlySet<string>,
+  replier: Replier,
+  options: {
+    memoryStore?: MemoryStore | null;
+    resetTimestamps?: Map<string, number>;
+    now?: () => number;
+  } = {},
+): Promise<void> {
+  const { commandName } = interaction;
+  const supported = new Set(["reset", "remember", "memories", "forget", "forget-all"]);
+  if (!supported.has(commandName)) return;
+
+  if (!interaction.guildId || !allowedChannels.has(interaction.channelId)) {
+    await interaction.reply({
+      content: "這個頻道沒有開放大肥魚運作。",
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (commandName === "reset") {
+    options.resetTimestamps?.set(interaction.channelId, (options.now ?? Date.now)());
+    await replier.resetChannel(interaction.channelId);
+    await interaction.reply({
+      content: "已清除這個頻道的近期對話。",
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  const store = options.memoryStore ?? null;
+  if (!store) {
+    await interaction.reply({
+      content: "持久記憶目前已停用。",
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  const scope = guildMemoryScope(interaction.guildId);
+  try {
+    if (commandName === "remember") {
+      const key = (interaction.getStringOption("名稱") ?? "").trim();
+      const value = (interaction.getStringOption("內容") ?? "").trim();
+      store.set(scope, interaction.userId, key, value, {
+        source: "manual",
+        ...(interaction.speaker ? { ownerName: interaction.speaker } : {}),
+      });
+      await interaction.reply({
+        content: `已儲存你的個人記憶「${key}」（同名項目會更新，僅你自己能查看列表）。`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    if (commandName === "memories") {
+      const facts = store.list(scope, interaction.userId);
+      const content = facts.length
+        ? facts.map((fact) => `${fact.key}=${fact.value}`).join("\n")
+        : "你在這個伺服器目前沒有儲存個人記憶。";
+      await interaction.reply({ content, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    if (commandName === "forget") {
+      const key = (interaction.getStringOption("名稱") ?? "").trim();
+      const removed = store.forget(scope, interaction.userId, key);
+      await interaction.reply({
+        content: removed ? `已刪除你的個人記憶「${key}」。` : `找不到名為「${key}」的個人記憶。`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    if (commandName === "forget-all") {
+      store.clear(scope, interaction.userId);
+      await interaction.reply({
+        content: "已刪除你在這個伺服器的全部個人記憶。",
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+  } catch (error) {
+    if (error instanceof MemoryError) {
+      await interaction.reply({ content: error.message, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    throw error;
+  }
 }
 
 export interface DiscordBotOptions {
   token: string;
   allowedChannels: ReadonlySet<string>;
   replier: Replier;
+  userCooldownMs?: number;
+  historyMaxMessages?: number;
+  memoryStore?: MemoryStore | null;
+  autoMemory?: AutoMemoryExtractor | null;
+  archiveStore?: ChannelArchiveStore | null;
+  archiveMaxBackfill?: number;
+  /** 由 LLM 決定是否查詢頻道歷史與點名成員的公開記憶。 */
+  planRag?: (
+    speaker: string,
+    userText: string,
+    recentHistory: readonly ChatMessage[],
+  ) => Promise<RagQueryPlan>;
 }
 
-async function handleMessage(message: Message, botId: string, options: DiscordBotOptions): Promise<void> {
+function toArchivedMessage(
+  item: Message,
+  botId: string,
+  botRoleId?: string,
+): ArchivedMessage | null {
+  if (item.system || item.webhookId !== null) return null;
+  if (item.author.bot && item.author.id !== botId) return null;
+  const content = cleanContent(stripBotMention(item.content, botId, botRoleId), item.channel).trim();
+  if (!content) return null;
+  return {
+    channelId: item.channelId,
+    messageId: item.id,
+    createdAt: item.createdTimestamp,
+    authorId: item.author.id,
+    speaker: item.member?.displayName ?? item.author.displayName,
+    content,
+  };
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function backfillChannel(
+  client: Client,
+  channelId: string,
+  botId: string,
+  store: ChannelArchiveStore,
+  maxBackfill: number,
+): Promise<{ guildId: string | null; channelName: string }> {
+  const channel = await client.channels.fetch(channelId).catch(() => null);
+  if (!channel || !channel.isTextBased() || !("messages" in channel)) {
+    return { guildId: null, channelName: channelId };
+  }
+  const guild = "guild" in channel ? channel.guild : null;
+  const botRoleId = guild?.members.me?.roles.botRole?.id;
+  const channelName = "name" in channel && channel.name ? `#${channel.name}` : channelId;
+
+  // 階段 A：若有既有紀錄，先補齊上次關機後到現在之間的新訊息，避免離線期間漏記。
+  let caughtUp = 0;
+  let after = store.getLatestMessageId(channelId) ?? undefined;
+  if (after) {
+    while (maxBackfill === 0 || caughtUp < maxBackfill) {
+      const remaining =
+        maxBackfill === 0 ? BACKFILL_PAGE_SIZE : Math.min(BACKFILL_PAGE_SIZE, maxBackfill - caughtUp);
+      const batch = await channel.messages.fetch({ limit: remaining, after });
+      if (batch.size === 0) break;
+
+      const records: ArchivedMessage[] = [];
+      let newestInBatch: string | undefined;
+      for (const item of batch.values()) {
+        if (!newestInBatch || compareSnowflake(item.id, newestInBatch) > 0) {
+          newestInBatch = item.id;
+        }
+        const record = toArchivedMessage(item, botId, botRoleId);
+        if (record) records.push(record);
+      }
+
+      caughtUp += store.upsertMany(records);
+      if (!newestInBatch || newestInBatch === after) break;
+      after = newestInBatch;
+      if (batch.size < remaining) break;
+      await sleep(BACKFILL_DELAY_MS);
+    }
+  }
+
+  // 階段 B：若尚未回溯到頻道開頭，繼續從最舊紀錄往前回填。
+  const state = store.getSyncState(channelId);
+  let imported = 0;
+  let reachedBeginning = state.backfillDone;
+  if (!state.backfillDone) {
+    let before = state.oldestMessageId ?? undefined;
+    while (maxBackfill === 0 || imported < maxBackfill) {
+      const remaining =
+        maxBackfill === 0 ? BACKFILL_PAGE_SIZE : Math.min(BACKFILL_PAGE_SIZE, maxBackfill - imported);
+      const batch = await channel.messages.fetch({
+        limit: remaining,
+        ...(before ? { before } : {}),
+      });
+      if (batch.size === 0) {
+        reachedBeginning = true;
+        break;
+      }
+
+      const records: ArchivedMessage[] = [];
+      let oldestInBatch: string | undefined;
+      for (const item of batch.values()) {
+        if (!oldestInBatch || compareSnowflake(item.id, oldestInBatch) < 0) {
+          oldestInBatch = item.id;
+        }
+        const record = toArchivedMessage(item, botId, botRoleId);
+        if (record) records.push(record);
+      }
+
+      imported += store.upsertMany(records);
+      if (oldestInBatch) {
+        before = oldestInBatch;
+        store.setSyncState(channelId, { oldestMessageId: before, backfillDone: false });
+      }
+      if (batch.size < remaining) {
+        reachedBeginning = true;
+        break;
+      }
+      await sleep(BACKFILL_DELAY_MS);
+    }
+
+    if (reachedBeginning) {
+      store.setSyncState(channelId, { oldestMessageId: before ?? null, backfillDone: true });
+    }
+  }
+
+  console.log(
+    `[discord] 頻道 ${channelName} 歷史同步完成（補新 ${caughtUp} 則、回填 ${imported} 則，資料庫共 ${store.count(channelId)} 則${reachedBeginning ? "，已達頻道開頭" : ""}）`,
+  );
+  return { guildId: guild?.id ?? null, channelName };
+}
+
+async function handleMessage(
+  message: Message,
+  botId: string,
+  options: DiscordBotOptions,
+  recentIds: RecentIdSet,
+  cooldown: UserCooldown,
+  resetTimestamps: Map<string, number>,
+): Promise<void> {
+  const botRoleId = message.guild?.members.me?.roles.botRole?.id;
+
+  // 白名單頻道內的新訊息即時寫入歷史資料庫（包含未標記大肥魚的聊天與大肥魚自己的回覆）。
+  if (options.archiveStore && message.guildId && options.allowedChannels.has(message.channelId)) {
+    const archived = toArchivedMessage(message, botId, botRoleId);
+    if (archived) {
+      try {
+        options.archiveStore.upsertMany([archived]);
+      } catch (error) {
+        console.warn("[discord] 寫入頻道歷史失敗：", error instanceof Error ? error.message : error);
+      }
+    }
+  }
+
+  const mentionsBot =
+    message.mentions.users.has(botId) ||
+    (botRoleId !== undefined && message.mentions.roles.has(botRoleId));
+
+  let cachedReference: Message | null | undefined;
+  const getReference = async (): Promise<Message | null> => {
+    if (cachedReference !== undefined) return cachedReference;
+    if (!message.reference?.messageId) {
+      cachedReference = null;
+      return null;
+    }
+    try {
+      cachedReference = await message.fetchReference();
+    } catch {
+      cachedReference = null;
+    }
+    return cachedReference;
+  };
+
   const allowed = await shouldRespond(
     {
       authorIsBot: message.author.bot,
@@ -60,22 +494,21 @@ async function handleMessage(message: Message, botId: string, options: DiscordBo
       isSystem: message.system,
       guildId: message.guildId,
       channelId: message.channelId,
-      mentionsBot: message.mentions.users.has(botId),
-      isReplyToBot: async () => {
-        if (!message.reference?.messageId) return false;
-        const referenced = await message.fetchReference();
-        return referenced.author.id === botId;
-      },
+      mentionsBot,
+      isReplyToBot: async () => (await getReference())?.author.id === botId,
     },
     options.allowedChannels,
   );
   if (!allowed) return;
+  if (!recentIds.markIfNew(message.id)) return;
+  if (!cooldown.allow(message.author.id)) return;
 
   const channel = message.channel;
   if (!channel.isSendable()) return;
 
-  // 先移除對機器人的標記，再把其他 <@ID> 等標記轉成可讀名稱，讓模型看得懂在提誰。
-  const text = cleanContent(stripBotMention(message.content, botId), channel).trim() || EMPTY_MENTION_TEXT;
+  const baseText =
+    cleanContent(stripBotMention(message.content, botId, botRoleId), channel).trim() ||
+    EMPTY_MENTION_TEXT;
   const speaker = message.member?.displayName ?? message.author.displayName;
 
   const sendTyping = (): void => {
@@ -84,9 +517,103 @@ async function handleMessage(message: Message, botId: string, options: DiscordBo
   sendTyping();
   const typingTimer = setInterval(sendTyping, TYPING_REFRESH_MS);
 
-  let answer: string;
+  // 1. 即時讀取頻道近期既有訊息，確保當下對話脈絡絕不漏接。
+  let historyOverride: ChatMessage[] | undefined;
+  let fetchedIds: Set<string> | undefined;
+  const fetchLimit = Math.min(100, Math.max(1, options.historyMaxMessages ?? DEFAULT_HISTORY_FETCH_LIMIT));
   try {
-    answer = await options.replier.reply(message.channelId, text, speaker);
+    const fetched = await channel.messages.fetch({ before: message.id, limit: fetchLimit });
+    fetchedIds = new Set(fetched.keys());
+    const resetAfter = resetTimestamps.get(message.channelId) ?? 0;
+    historyOverride = buildChannelHistory(
+      [...fetched.values()].map((item) => ({
+        id: item.id,
+        createdTimestamp: item.createdTimestamp,
+        authorId: item.author.id,
+        authorIsBot: item.author.bot,
+        isWebhook: item.webhookId !== null,
+        isSystem: item.system,
+        speaker: item.member?.displayName ?? item.author.displayName,
+        content: cleanContent(stripBotMention(item.content, botId, botRoleId), channel),
+      })),
+      botId,
+      resetAfter,
+    );
+  } catch (error) {
+    console.warn(
+      "[discord] 無法讀取頻道既有訊息，改用本次啟動後的暫存對話：",
+      error instanceof Error ? error.message : error,
+    );
+  }
+
+  // 若回覆的是較早的訊息（不在剛抓的近期清單中），補上被回覆內容摘要。
+  let text = baseText;
+  const referenced = await getReference();
+  if (referenced && (!fetchedIds || !fetchedIds.has(referenced.id))) {
+    const refContent = cleanContent(stripBotMention(referenced.content, botId, botRoleId), channel)
+      .replace(/\s+/g, " ")
+      .trim();
+    if (refContent) {
+      const refSpeaker = referenced.member?.displayName ?? referenced.author.displayName;
+      const snippet = Array.from(refContent).slice(0, MAX_REFERENCED_SNIPPET).join("");
+      text = `（回覆 ${cleanSpeakerName(refSpeaker)}：「${snippet}」）\n${baseText}`;
+    }
+  }
+
+  // 2. 取得提問者個人記憶，並由 LLM 控制是否進行 RAG（±2 對話片段＋點名成員的公開頻道記憶）。
+  let personalFacts: MemoryFact[] = [];
+  if (options.memoryStore && message.guildId) {
+    try {
+      personalFacts = options.memoryStore.list(guildMemoryScope(message.guildId), message.author.id);
+    } catch (error) {
+      console.warn("[discord] 讀取個人記憶失敗：", error instanceof Error ? error.message : error);
+    }
+  }
+
+  let archiveSnippets: ArchiveSnippet[] = [];
+  let memberMemories: MemberPublicFacts[] = [];
+  if (options.planRag && (options.archiveStore || options.memoryStore)) {
+    const plan = await options.planRag(speaker, baseText, historyOverride ?? []);
+    if (options.archiveStore && plan.queries.length > 0) {
+      try {
+        const excludeIds = new Set<string>(fetchedIds ?? []);
+        excludeIds.add(message.id);
+        if (referenced) excludeIds.add(referenced.id);
+        archiveSnippets = options.archiveStore.searchWithContext(message.channelId, plan.queries, {
+          excludeIds,
+          windowSize: 2,
+          maxSnippets: 3,
+        });
+      } catch (error) {
+        console.warn("[discord] 檢索頻道歷史失敗：", error instanceof Error ? error.message : error);
+      }
+    }
+    if (options.memoryStore && message.guildId && plan.members.length > 0) {
+      try {
+        memberMemories = options.memoryStore.findPublicByMemberNames(
+          guildMemoryScope(message.guildId),
+          message.author.id,
+          plan.members,
+        );
+      } catch (error) {
+        console.warn("[discord] 讀取提及成員公開記憶失敗：", error instanceof Error ? error.message : error);
+      }
+    }
+  }
+
+  let answer: string;
+  let repliedOk = false;
+  try {
+    answer = await options.replier.reply(message.channelId, text, speaker, {
+      ...(historyOverride !== undefined ? { historyOverride } : {}),
+      ...(personalFacts.length > 0
+        ? { formatMemory: (maxTokens) => formatPersonalMemoryReference(personalFacts, maxTokens) }
+        : {}),
+      ...(archiveSnippets.length > 0 || memberMemories.length > 0
+        ? { formatArchive: (maxTokens) => formatRagReference(archiveSnippets, memberMemories, maxTokens) }
+        : {}),
+    });
+    repliedOk = true;
   } catch (error) {
     console.error("[discord] 產生回覆失敗：", error instanceof Error ? error.message : error);
     answer = describeError(error);
@@ -101,12 +628,28 @@ async function handleMessage(message: Message, botId: string, options: DiscordBo
   for (const chunk of rest) {
     await channel.send({ content: chunk, allowedMentions: NO_PINGS });
   }
+
+  // 回覆已送出後才在背景嘗試自動抽取記憶，不拖慢對話回應。
+  if (repliedOk && options.autoMemory && message.guildId) {
+    void options.autoMemory.schedule(
+      guildMemoryScope(message.guildId),
+      message.author.id,
+      speaker,
+      baseText,
+      answer,
+    );
+  }
 }
 
 /** 只有明確呼叫此函式才會登入；單純 import 本模組不會連線。 */
 export async function startDiscordBot(options: DiscordBotOptions): Promise<Client> {
   if (!options.token) throw new Error("缺少 Discord Token");
   if (options.allowedChannels.size === 0) throw new Error("allowedChannels 不可為空");
+
+  const recentIds = new RecentIdSet();
+  const cooldown = new UserCooldown(options.userCooldownMs ?? DEFAULT_USER_COOLDOWN_MS);
+  const resetTimestamps = new Map<string, number>();
+  const slashCommands = options.memoryStore ? [RESET_COMMAND, ...MEMORY_COMMANDS] : [RESET_COMMAND];
 
   const client = new Client({
     intents: [
@@ -122,6 +665,67 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
     console.log(
       `[discord] 已登入為 ${ready.user.tag}，允許頻道數：${options.allowedChannels.size}`,
     );
+    void Promise.all(
+      ready.guilds.cache.map(async (guild) => {
+        try {
+          await guild.commands.set(slashCommands);
+          const names = slashCommands.map((c) => `/${c.name}`).join("、");
+          console.log(`[discord] 已在伺服器 ${guild.name} 註冊指令：${names}`);
+        } catch (error) {
+          console.warn(
+            `[discord] 無法在伺服器 ${guild.name} 註冊斜線指令（邀請連結需勾選 applications.commands）：`,
+            error instanceof Error ? error.message : error,
+          );
+        }
+      }),
+    );
+
+    if (options.archiveStore) {
+      const store = options.archiveStore;
+      const autoMemory = options.autoMemory ?? null;
+      const limit = options.archiveMaxBackfill ?? DEFAULT_ARCHIVE_BACKFILL_LIMIT;
+      void (async () => {
+        for (const channelId of options.allowedChannels) {
+          try {
+            const info = await backfillChannel(client, channelId, ready.user.id, store, limit);
+            if (autoMemory && info.guildId) {
+              const pendingAuthors = store.listAuthorsPendingExtraction(channelId, ready.user.id);
+              if (pendingAuthors.length > 0) {
+                console.log(
+                  `[memory] 開始從頻道 ${info.channelName} 的歷史紀錄背景整理個人記憶（待處理成員 ${pendingAuthors.length} 位）…`,
+                );
+                const summary = await autoMemory.extractFromArchive(
+                  store,
+                  channelId,
+                  guildMemoryScope(info.guildId),
+                  ready.user.id,
+                );
+                console.log(
+                  `[memory] 頻道 ${info.channelName} 歷史記憶整理完成（處理 ${summary.processedMessages} 則訊息，新增／更新 ${summary.savedFacts} 項記憶）`,
+                );
+              }
+            }
+          } catch (error) {
+            console.warn(
+              `[discord] 同步頻道 ${channelId} 歷史失敗（請確認大肥魚有該頻道的讀取訊息歷史記錄權限）：`,
+              error instanceof Error ? error.message : error,
+            );
+          }
+        }
+      })();
+    }
+  });
+  client.on(Events.ShardDisconnect, (event, shardId) => {
+    console.warn(`[discord] 連線中斷（shard ${shardId}，代碼 ${event.code}）`);
+  });
+  client.on(Events.ShardReconnecting, (shardId) => {
+    console.log(`[discord] 正在重新連線（shard ${shardId}）…`);
+  });
+  client.on(Events.ShardResume, (shardId, replayedEvents) => {
+    console.log(`[discord] 已恢復連線（shard ${shardId}，重播事件 ${replayedEvents}）`);
+  });
+  client.on(Events.Warn, (message) => {
+    console.warn("[discord] 警告：", message);
   });
   client.on(Events.Error, (error) => {
     console.error("[discord] 用戶端錯誤：", error.message);
@@ -129,8 +733,30 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
   client.on(Events.MessageCreate, (message) => {
     const botId = client.user?.id;
     if (!botId) return;
-    handleMessage(message, botId, options).catch((error: unknown) => {
+    handleMessage(message, botId, options, recentIds, cooldown, resetTimestamps).catch((error: unknown) => {
       console.error("[discord] 處理訊息失敗：", error instanceof Error ? error.message : error);
+    });
+  });
+  client.on(Events.InteractionCreate, (interaction) => {
+    if (!interaction.isChatInputCommand()) return;
+    handleSlashCommand(
+      {
+        commandName: interaction.commandName,
+        guildId: interaction.guildId,
+        channelId: interaction.channelId,
+        userId: interaction.user.id,
+        speaker:
+          interaction.member && "displayName" in interaction.member && typeof interaction.member.displayName === "string"
+            ? interaction.member.displayName
+            : interaction.user.displayName,
+        getStringOption: (name) => interaction.options.getString(name),
+        reply: (opts) => interaction.reply(opts),
+      },
+      options.allowedChannels,
+      options.replier,
+      { memoryStore: options.memoryStore ?? null, resetTimestamps },
+    ).catch((error: unknown) => {
+      console.error("[discord] 處理斜線指令失敗：", error instanceof Error ? error.message : error);
     });
   });
 

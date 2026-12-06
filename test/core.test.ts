@@ -19,14 +19,14 @@ import { toTraditionalTaiwan } from "../src/traditional.js";
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-test("estimateTokens 以 UTF-8 位元組保守估計", () => {
+test("estimateTokens 以每 2 個 UTF-8 位元組保守估計", () => {
   assert.equal(estimateTokens(""), 0);
-  assert.equal(estimateTokens("abcd"), 4);
-  assert.equal(estimateTokens("你好"), 6);
+  assert.equal(estimateTokens("abcd"), 2);
+  assert.equal(estimateTokens("你好"), 3);
 });
 
 test("truncateToTokens 不會切開代理對", () => {
-  const out = truncateToTokens("😀".repeat(10), 4);
+  const out = truncateToTokens("😀".repeat(10), 2);
   assert.equal(out, "😀");
   assert.ok(out.isWellFormed());
   assert.equal(truncateToTokens("短字串", 100), "短字串");
@@ -403,6 +403,38 @@ test("toTraditionalTaiwan：簡體與慣用語轉台灣繁體，並跳過程式�
   ].join("\n");
   assert.equal(toTraditionalTaiwan(withFence), expectedFence);
   assert.equal(toTraditionalTaiwan("这里有一个未闭合的 ` 这段软件仍应转换"), "這裡有一個未閉合的 ` 這段軟體仍應轉換");
+});
+
+test("ChatEngine：順序為 system → 個人記憶 → RAG → 近期對話 → 本次提問，且依方案 B 彈性流用空間", async () => {
+  const completer = new FakeCompleter(() => "吃麻辣鍋");
+  const engine = makeEngine(completer);
+  const receivedCaps: { mem?: number; rag?: number } = {};
+  await engine.reply("ch", "推薦吃什麼", "小明", {
+    formatMemory: (maxTokens) => {
+      receivedCaps.mem = maxTokens;
+      return "關於目前提問者的個人記憶：\n稱呼=小明";
+    },
+    formatArchive: (maxTokens) => {
+      receivedCaps.rag = maxTokens;
+      return "相關歷史片段：\n小美：上次吃麻辣鍋超讚";
+    },
+    historyOverride: [
+      { role: "assistant", content: "孤立的開頭回覆應被移除" },
+      { role: "user", content: "小美：今天好冷喔" },
+      { role: "assistant", content: "確實超冷" },
+      { role: "user", content: "阿華：想喝熱湯" },
+    ],
+  });
+  const sent = completer.calls[0]!;
+  assert.equal(sent[0]!.role, "system");
+  assert.match(sent[1]!.content, /個人記憶/);
+  assert.match(sent[2]!.content, /相關歷史片段/);
+  assert.match(sent[3]!.content, /小美：今天好冷喔/);
+  assert.ok(!sent.some((m) => m.content.includes("孤立的開頭回覆")));
+  assert.equal(sent.at(-1)!.content, "小明：推薦吃什麼");
+  // 個人記憶沒用完的空間會流給 RAG，所以 RAG 拿到的上限大於記憶原本的 30%
+  assert.ok(receivedCaps.mem! > 0);
+  assert.ok(receivedCaps.rag! > receivedCaps.mem!);
 });
 
 test("ChatEngine：formatReply 同時套用於回覆與寫入短期歷史的內容", async () => {
