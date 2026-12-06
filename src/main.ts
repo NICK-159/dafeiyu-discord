@@ -25,6 +25,18 @@ async function main(): Promise<void> {
       console.warn(`[search] ${message}`);
     },
   });
+
+  // Discord 分支若啟用 VTube Studio，先準備轉接層並依設定註冊表情工具（驗證設定後才啟動連線）。
+  let vts: import("./vts.js").VtsAdapter | null = null;
+  if (!cliMode && config.vts.enabled) {
+    const { VtsAdapter, createLive2dExpressionTool } = await import("./vts.js");
+    vts = new VtsAdapter({ config: config.vts });
+    if (tools) {
+      const exprTool = createLive2dExpressionTool(vts, config.vts.expressions);
+      if (exprTool) tools.register(exprTool);
+    }
+  }
+
   const engine = new ChatEngine({
     persona,
     completer,
@@ -114,6 +126,26 @@ async function main(): Promise<void> {
       ? new (await import("./archive.js")).ChannelArchiveStore(db)
       : null;
 
+  let overlay: import("./overlay.js").OverlayServer | null = null;
+  if (config.overlay.enabled) {
+    const { OverlayServer } = await import("./overlay.js");
+    overlay = new OverlayServer({
+      host: config.overlay.host,
+      port: config.overlay.port,
+      fadeMs: config.overlay.fadeMs,
+    });
+    try {
+      await overlay.start();
+    } catch (error) {
+      console.warn(
+        `[overlay] 無法啟動 OBS 字幕頁（${config.overlay.host}:${config.overlay.port}）：`,
+        error instanceof Error ? error.message : error,
+      );
+      overlay = null;
+    }
+  }
+  const onOverlayEvent = overlay ? (event: import("./overlay.js").OverlayUpdate) => overlay!.update(event) : undefined;
+
   const voice = config.voice.enabled
     ? new (await import("./voice.js")).DiscordVoiceManager({
         silenceMs: config.voice.silenceMs,
@@ -137,12 +169,27 @@ async function main(): Promise<void> {
         asr,
         tts,
         wakeWords: config.voice.wakeWords,
+        ...(onOverlayEvent ? { onOverlayEvent } : {}),
       });
       voice.setHooks({
         onSpeechSegment: (segment) => voiceChat!.handleSpeechSegment(segment),
         onStopRequested: (guildId) => voiceChat!.cancelGuild(guildId),
       });
     }
+  }
+
+  if (voice && vts) {
+    voice.setHooks({
+      onPlaybackAudioStart: (_guildId, pcm) => vts.startLipSyncForPcm(pcm),
+      onPlaybackAudioEnd: () => vts.stopLipSync(),
+    });
+  }
+  if (vts) {
+    vts.start();
+    const exprNames = Object.keys(config.vts.expressions);
+    console.log(
+      `[vts] Live2D 已啟用（${config.vts.wsUrl}｜待機動作：${config.vts.idleMotion ? "開" : "關"}${exprNames.length > 0 ? `｜表情對應：${exprNames.join("、")}` : ""}）`,
+    );
   }
 
   if (tools) {
@@ -179,9 +226,13 @@ async function main(): Promise<void> {
       vision: config.vision,
       voice,
       voiceChat,
+      vts,
+      ...(onOverlayEvent ? { onOverlayEvent } : {}),
       replier: engine,
     });
   } catch (error) {
+    void overlay?.close();
+    vts?.close();
     voice?.destroyAll();
     autoMemory?.stop();
     db?.close();
@@ -190,6 +241,8 @@ async function main(): Promise<void> {
 
   const shutdown = (signal: string): void => {
     console.log(`[main] 收到 ${signal}，正在關閉…`);
+    void overlay?.close();
+    vts?.close();
     voice?.destroyAll();
     autoMemory?.stop();
     client

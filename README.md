@@ -12,6 +12,7 @@
 - 支援工具呼叫（預設啟用目前台灣日期時間查詢），可依設定切換 Tavily 或自架 SearXNG 進行即時聯網搜尋。
 - 支援 Discord 圖片理解（共用同一組模型服務；可由設定開關，並限制圖片格式、張數、大小與下載逾時）。
 - 支援 Discord 語音頻道連線與中文雙向語音對話（支援 DAVE 端對端加密、本機 CPU 語音辨識與可切換語音合成，支援喚醒詞、按句播放、插話中止與聲線試聽；收音僅於記憶體處理，預設不保存原始錄音）。
+- 支援 Live2D（VTube Studio 本機 API 轉接層），可依實際播放語音驅動嘴型、於停止或斷線時歸零閉合，並支援待機眨眼微動與表情切換；另可啟用 OBS 透明即時字幕與狀態疊加頁。
 - 長回覆會自動分成多則訊息傳送。
 - 呼叫模型逾時或發生錯誤時，回覆友善的繁體中文提示。
 - 所有回覆關閉標記通知（不會觸發 @everyone、@here、使用者或身分組通知）。
@@ -89,6 +90,16 @@ cp .env.example .env
 | `TTS_VOICE` | 語音聲線（預設 `zh-TW-HsiaoYuNeural`，另可選 `zh-TW-HsiaoChenNeural`、`zh-CN-YunxiNeural`、`zh-CN-YunjianNeural` 或自訂） | `zh-TW-HsiaoYuNeural` |
 | `TTS_RATE` / `TTS_PITCH` | Edge-TTS 語速與音調微調 | `+0%` / `+0Hz` |
 | `TTS_API_URL` / `TTS_MODEL` / `TTS_API_KEY` | `TTS_PROVIDER=openai` 時的語音合成端點、模型與選填金鑰 | 無 |
+| `VTS_ENABLED` | 是否啟用 VTube Studio Live2D 轉接層（註冊 `/live2d` 指令並連動語音嘴型） | `false` |
+| `VTS_WS_URL` | VTube Studio 本機 WebSocket API 位址 | `ws://127.0.0.1:8001` |
+| `VTS_TOKEN_PATH` | 外掛認證權杖存檔路徑（放本機，不提交） | `data/vts-token.txt` |
+| `VTS_IDLE_MOTION` | 是否啟用待機自然呼吸微動與眨眼 | `true` |
+| `VTS_LIPSYNC_GAIN` | 語音驅動嘴型的靈敏度（0.5～15） | `7.5` |
+| `VTS_EXPRESSIONS` | 選填，表情名稱與 `.exp3.json` 對應表（逗號分隔）；設定後模型可主動切換表情 | 留空 |
+| `OVERLAY_ENABLED` | 是否啟用 OBS 透明即時字幕與狀態疊加頁（本機 HTTP＋SSE） | `false` |
+| `OVERLAY_HOST` | 疊加頁監聽位址（預設僅限本機存取） | `127.0.0.1` |
+| `OVERLAY_PORT` | 疊加頁監聽埠號（1024～65535） | `3030` |
+| `OVERLAY_FADE_MS` | 說完後字幕自動淡出毫秒數（1000～60000） | `6000` |
 
 環境變數優先於 `.env`。`.env` 固定從專案根目錄讀取，不受目前工作目錄影響。
 
@@ -190,6 +201,7 @@ npm run chat:dist
 - `/stop`：立刻停止目前的語音播放（啟用 `VOICE_ENABLED` 時可用）。
 - `/voice-test`：在目前語音頻道播放測試提示音並顯示連線與收音狀態（啟用 `VOICE_ENABLED` 時可用）。
 - `/voice-preview`：在目前語音頻道試聽三組台灣中文聲線或指定單一聲線（啟用 `VOICE_ENABLED` 時可用）。
+- `/live2d`：查看 VTube Studio 連線與模型表情清單、測試嘴型動畫、切換或重設表情（啟用 `VTS_ENABLED` 時可用）。
 
 ## 測試與建置
 

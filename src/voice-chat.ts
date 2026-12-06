@@ -1,5 +1,6 @@
 import type { AsrProvider } from "./asr.js";
 import type { Replier } from "./chat.js";
+import type { OverlayUpdate } from "./overlay.js";
 import { TAIWAN_PREVIEW_VOICES, splitSpeechSentences, type TtsProvider } from "./tts.js";
 import type { VoiceController, VoiceSegment } from "./voice.js";
 
@@ -36,6 +37,7 @@ export interface VoiceChatPipelineOptions {
   asr: AsrProvider | null;
   tts: TtsProvider | null;
   wakeWords?: readonly string[];
+  onOverlayEvent?: (event: OverlayUpdate) => void;
   onLog?: (message: string) => void;
 }
 
@@ -83,6 +85,7 @@ export class VoiceChatPipeline {
       state.abortController = null;
     }
     this.options.voice.stopPlayback(guildId);
+    this.options.onOverlayEvent?.({ state: "idle" });
   }
 
   private startNewGeneration(guildId: string): { gen: number; signal: AbortSignal } {
@@ -122,6 +125,12 @@ export class VoiceChatPipeline {
 
     // 確認為有效語音提問：立即中止舊播放與舊生成，改回應最新問題
     const { gen, signal } = this.startNewGeneration(segment.guildId);
+    this.options.onOverlayEvent?.({
+      state: "thinking",
+      speaker: segment.speaker,
+      userText: wake.text,
+      replyText: "",
+    });
     const llmStart = Date.now();
     let answer: string;
     try {
@@ -132,6 +141,7 @@ export class VoiceChatPipeline {
       );
     } catch (error) {
       if (!this.isStale(segment.guildId, gen, signal)) {
+        this.options.onOverlayEvent?.({ state: "idle" });
         this.log(`語音回覆生成失敗：${error instanceof Error ? error.message : String(error)}`);
       }
       return;
@@ -145,6 +155,12 @@ export class VoiceChatPipeline {
 
     const sentences = splitSpeechSentences(answer).slice(0, MAX_SPOKEN_SENTENCES);
     if (!tts || sentences.length === 0) {
+      this.options.onOverlayEvent?.({
+        state: "idle",
+        speaker: segment.speaker,
+        userText: wake.text,
+        replyText: answer,
+      });
       this.log(
         `${segment.speaker}：「${wake.text}」→「${answer}」（ASR ${asrMs}ms｜LLM ${llmMs}ms｜未啟用 TTS）`,
       );
@@ -184,11 +200,21 @@ export class VoiceChatPipeline {
           });
         }
 
+        this.options.onOverlayEvent?.({
+          state: "speaking",
+          speaker: segment.speaker,
+          userText: wake.text,
+          replyText: currentSentence,
+        });
         const played = await voice.playPcmAndWait(segment.guildId, pcm, signal);
         if (!played || this.isStale(segment.guildId, gen, signal)) return;
       }
+      if (!this.isStale(segment.guildId, gen, signal)) {
+        this.options.onOverlayEvent?.({ state: "idle" });
+      }
     } catch (error) {
       if (!isAbortError(error) && !this.isStale(segment.guildId, gen, signal)) {
+        this.options.onOverlayEvent?.({ state: "idle" });
         this.log(`語音合成或播放失敗：${error instanceof Error ? error.message : String(error)}`);
       }
     }

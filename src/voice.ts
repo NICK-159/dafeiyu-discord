@@ -49,6 +49,8 @@ export interface VoiceGuildStatus {
 export interface VoiceHooks {
   onSpeechSegment?: (segment: VoiceSegment) => void | Promise<void>;
   onPlaybackStateChange?: (guildId: string, playing: boolean) => void;
+  onPlaybackAudioStart?: (guildId: string, pcm48kStereo: Buffer) => void;
+  onPlaybackAudioEnd?: (guildId: string) => void;
   onStopRequested?: (guildId: string) => void;
   onLog?: (message: string) => void;
 }
@@ -233,11 +235,13 @@ export class DiscordVoiceManager implements VoiceController {
       if (session.playing) {
         session.playing = false;
         this.hooks.onPlaybackStateChange?.(guild.id, false);
+        this.hooks.onPlaybackAudioEnd?.(guild.id);
       }
     });
     player.on("error", (error) => {
       session.playing = false;
       this.hooks.onPlaybackStateChange?.(guild.id, false);
+      this.hooks.onPlaybackAudioEnd?.(guild.id);
       this.log(`音訊播放錯誤（${session.channelName}）：${error.message}`);
     });
 
@@ -359,6 +363,7 @@ export class DiscordVoiceManager implements VoiceController {
         session.player.off(AudioPlayerStatus.Idle, onIdle);
         session.player.off("error", onError);
         signal?.removeEventListener("abort", onAbort);
+        this.hooks.onPlaybackAudioEnd?.(guildId);
         resolve(ok);
       };
 
@@ -378,6 +383,7 @@ export class DiscordVoiceManager implements VoiceController {
       signal?.addEventListener("abort", onAbort, { once: true });
 
       const resource = createAudioResource(Readable.from(pcm), { inputType: StreamType.Raw });
+      this.hooks.onPlaybackAudioStart?.(guildId, pcm);
       session.player.play(resource);
     });
   }
@@ -389,17 +395,21 @@ export class DiscordVoiceManager implements VoiceController {
 
   playTestTone(guildId: string): boolean {
     const pcm = generateTestTonePcm();
-    return this.playPcmStream(guildId, Readable.from(pcm));
+    const ok = this.playPcmStream(guildId, Readable.from(pcm));
+    if (ok) this.hooks.onPlaybackAudioStart?.(guildId, pcm);
+    return ok;
   }
 
   stopPlayback(guildId: string): boolean {
     const session = this.sessions.get(guildId);
     if (!session) return false;
     session.player.stop(true);
+    this.hooks.onPlaybackAudioEnd?.(guildId);
     if (session.playing) {
       session.playing = false;
       this.hooks.onPlaybackStateChange?.(guildId, false);
     }
+    this.hooks.onPlaybackAudioEnd?.(guildId);
     return true;
   }
 
@@ -468,6 +478,7 @@ export class DiscordVoiceManager implements VoiceController {
       session.playing = false;
       this.hooks.onPlaybackStateChange?.(guildId, false);
     }
+    this.hooks.onPlaybackAudioEnd?.(guildId);
     if (destroyConnection && session.connection.state.status !== VoiceConnectionStatus.Destroyed) {
       try {
         session.connection.destroy();

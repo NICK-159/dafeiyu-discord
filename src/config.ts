@@ -100,6 +100,22 @@ export interface VoiceConfig {
   tts: TtsConfig;
 }
 
+export interface VtsConfig {
+  enabled: boolean;
+  wsUrl: string;
+  tokenPath: string;
+  idleMotion: boolean;
+  lipSyncGain: number;
+  expressions: Record<string, string>;
+}
+
+export interface OverlayConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  fadeMs: number;
+}
+
 export interface AppConfig {
   llm: LlmConfig;
   personaPath: string;
@@ -113,6 +129,8 @@ export interface AppConfig {
   tools: ToolsConfig;
   vision: VisionConfig;
   voice: VoiceConfig;
+  vts: VtsConfig;
+  overlay: OverlayConfig;
 }
 
 export interface DiscordConfig {
@@ -283,6 +301,43 @@ function loadVoiceConfig(env: Env): VoiceConfig {
   };
 }
 
+function parseWsUrl(raw: string, name: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new ConfigError(`${name} 不是有效的 WebSocket URL`);
+  }
+  if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+    throw new ConfigError(`${name} 只支援 ws 或 wss`);
+  }
+  return raw;
+}
+
+function loadVtsConfig(env: Env): VtsConfig {
+  const enabled = readBool(env, "VTS_ENABLED", false);
+  const wsUrl = parseWsUrl(env.VTS_WS_URL?.trim() || "ws://127.0.0.1:8001", "VTS_WS_URL");
+  const tokenPath = resolvePersonaPath(env.VTS_TOKEN_PATH?.trim() || "data/vts-token.txt");
+  const idleMotion = readBool(env, "VTS_IDLE_MOTION", true);
+  const lipSyncGain = readFloat(env, "VTS_LIPSYNC_GAIN", 7.5, 0.5, 15);
+  const expressions: Record<string, string> = {};
+  for (const entry of (env.VTS_EXPRESSIONS ?? "").split(/[,，\n]+/)) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq < 1) {
+      throw new ConfigError(`VTS_EXPRESSIONS 格式錯誤（應為「名稱=檔名.exp3.json」）：${trimmed}`);
+    }
+    const alias = trimmed.slice(0, eq).trim();
+    const file = trimmed.slice(eq + 1).trim();
+    if (!alias || !file) {
+      throw new ConfigError(`VTS_EXPRESSIONS 格式錯誤（名稱與檔名不可空白）：${trimmed}`);
+    }
+    expressions[alias] = file;
+  }
+  return { enabled, wsUrl, tokenPath, idleMotion, lipSyncGain, expressions };
+}
+
 export function loadAppConfig(env: Env = process.env): AppConfig {
   const memoryEnabled = readBool(env, "MEMORY_ENABLED", true);
   const autoMemoryEnabled = readBool(env, "AUTO_MEMORY_ENABLED", true);
@@ -327,6 +382,14 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     downloadTimeoutMs: readInt(env, "VISION_DOWNLOAD_TIMEOUT_MS", 15000, 1000, 60000),
   };
   const voice = loadVoiceConfig(env);
+  const vts = loadVtsConfig(env);
+  const overlayHost = env.OVERLAY_HOST?.trim() || "127.0.0.1";
+  const overlay: OverlayConfig = {
+    enabled: readBool(env, "OVERLAY_ENABLED", false),
+    host: overlayHost,
+    port: readInt(env, "OVERLAY_PORT", 3030, 1024, 65535),
+    fadeMs: readInt(env, "OVERLAY_FADE_MS", 6000, 1000, 60000),
+  };
 
   return {
     llm: {
@@ -356,6 +419,8 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     tools,
     vision,
     voice,
+    vts,
+    overlay,
   };
 }
 

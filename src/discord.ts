@@ -21,6 +21,7 @@ import type { VisionConfig } from "./config.js";
 import type { ChatMessage } from "./llm.js";
 import { MemoryError } from "./memory-errors.js";
 import type { MemberPublicFacts, MemoryFact, MemoryStore } from "./memory.js";
+import type { OverlayUpdate } from "./overlay.js";
 import type { RagQueryPlan } from "./rag.js";
 import { formatPersonalMemoryReference, sanitizeMentions, splitMessage } from "./text.js";
 import {
@@ -31,6 +32,7 @@ import {
 } from "./vision.js";
 import type { VoiceChatPipeline } from "./voice-chat.js";
 import type { VoiceController } from "./voice.js";
+import type { VtsAdapter } from "./vts.js";
 
 const TYPING_REFRESH_MS = 8000;
 const DEFAULT_USER_COOLDOWN_MS = 3000;
@@ -112,6 +114,28 @@ const VOICE_COMMANDS = [
     )
     .toJSON(),
 ];
+
+const LIVE2D_COMMAND = new SlashCommandBuilder()
+  .setName("live2d")
+  .setDescription("查看 VTube Studio 連線狀態、測試嘴型或切換表情（僅本人可見回覆）")
+  .addStringOption((opt) =>
+    opt
+      .setName("操作")
+      .setDescription("選擇操作（預設查看狀態與模型表情清單）")
+      .setRequired(false)
+      .addChoices(
+        { name: "查看狀態與可用表情", value: "status" },
+        { name: "測試嘴型動畫", value: "mouth" },
+        { name: "重設全部表情", value: "reset" },
+      ),
+  )
+  .addStringOption((opt) =>
+    opt
+      .setName("表情")
+      .setDescription("輸入表情別名或 .exp3.json 檔名直接切換（選填）")
+      .setRequired(false),
+  )
+  .toJSON();
 
 /** 記錄近期處理過的訊息 ID，避免重連重播導致重複回覆。 */
 export class RecentIdSet {
@@ -281,6 +305,10 @@ export async function handleSlashCommand(
     memoryStore?: MemoryStore | null;
     voice?: VoiceController | null;
     voiceChat?: Pick<VoiceChatPipeline, "cancelGuild" | "previewVoices"> | null;
+    vts?: Pick<
+      VtsAdapter,
+      "getStatus" | "listExpressions" | "pulseMouthTest" | "setExpression" | "resetExpressions"
+    > | null;
     resetTimestamps?: Map<string, number>;
     now?: () => number;
   } = {},
@@ -297,6 +325,7 @@ export async function handleSlashCommand(
     "stop",
     "voice-test",
     "voice-preview",
+    "live2d",
   ]);
   if (!supported.has(commandName)) return;
 
@@ -315,6 +344,71 @@ export async function handleSlashCommand(
       content: "已清除這個頻道的近期對話。",
       flags: MessageFlags.Ephemeral,
     });
+    return;
+  }
+
+  if (commandName === "live2d") {
+    const vts = options.vts ?? null;
+    if (!vts) {
+      await interaction.reply({
+        content: "Live2D（VTube Studio）功能目前已停用。",
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    const status = vts.getStatus();
+    if (!status.authenticated) {
+      await interaction.reply({
+        content: `尚未連線並認證 VTube Studio（${status.wsUrl}）。請確認 VTube Studio 已開啟且已啟用「Start API (Allow plugins)」，並於視窗中點選允許。`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    const expressionInput = interaction.getStringOption("表情")?.trim();
+    const action = interaction.getStringOption("操作")?.trim() || "status";
+    try {
+      if (expressionInput) {
+        const res = await vts.setExpression(expressionInput, true);
+        await interaction.reply({
+          content: `已切換 Live2D 表情：\`${res.file}\`。`,
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      if (action === "mouth") {
+        await interaction.reply({
+          content: "正在播放約 2.2 秒嘴型測試動畫，請看 VTube Studio 畫面！",
+          flags: MessageFlags.Ephemeral,
+        });
+        void vts.pulseMouthTest().catch(() => undefined);
+        return;
+      }
+      if (action === "reset") {
+        await vts.resetExpressions();
+        await interaction.reply({
+          content: "已重設全部啟用中的 Live2D 表情。",
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      const expressions = await vts.listExpressions();
+      const exprText =
+        expressions.length > 0
+          ? expressions
+              .slice(0, 15)
+              .map((e) => `${e.name}（\`${e.file}\`${e.active ? "，啟用中" : ""}）`)
+              .join("、")
+          : "目前模型沒有內建表情檔";
+      await interaction.reply({
+        content: `VTube Studio 狀態：已連線認證（${status.wsUrl}）\n可用表情：${exprText}`,
+        flags: MessageFlags.Ephemeral,
+      });
+    } catch (error) {
+      await interaction.reply({
+        content: `Live2D 操作失敗：${error instanceof Error ? error.message : String(error)}`,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
     return;
   }
 
@@ -525,6 +619,13 @@ export interface DiscordBotOptions {
   voice?: VoiceController | null;
   /** 雙向語音對話閉環管線（選填；提供 /stop 中止與 /voice-preview 試聽）。 */
   voiceChat?: Pick<VoiceChatPipeline, "cancelGuild" | "previewVoices"> | null;
+  /** VTube Studio Live2D 轉接層（選填；提供 /live2d 狀態、嘴型測試與表情控制）。 */
+  vts?: Pick<
+    VtsAdapter,
+    "getStatus" | "listExpressions" | "pulseMouthTest" | "setExpression" | "resetExpressions"
+  > | null;
+  /** OBS 字幕疊加層推播（選填）。 */
+  onOverlayEvent?: (event: OverlayUpdate) => void;
 }
 
 function extractAttachments(msg: Message | null | undefined): AttachmentCandidate[] {
@@ -851,6 +952,12 @@ async function handleMessage(
 
   let answer: string;
   let repliedOk = false;
+  options.onOverlayEvent?.({
+    state: "thinking",
+    speaker,
+    userText: rawBaseText || (images.length > 0 ? "[圖片]" : ""),
+    replyText: "",
+  });
   try {
     answer = await options.replier.reply(message.channelId, text, speaker, {
       ...(historyOverride !== undefined ? { historyOverride } : {}),
@@ -863,9 +970,16 @@ async function handleMessage(
       ...(images.length > 0 ? { images } : {}),
     });
     repliedOk = true;
+    options.onOverlayEvent?.({
+      state: "idle",
+      speaker,
+      userText: rawBaseText || (images.length > 0 ? "[圖片]" : ""),
+      replyText: answer,
+    });
   } catch (error) {
     console.error("[discord] 產生回覆失敗：", error instanceof Error ? error.message : error);
     answer = describeError(error);
+    options.onOverlayEvent?.({ state: "idle" });
   } finally {
     clearInterval(typingTimer);
   }
@@ -902,6 +1016,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
     RESET_COMMAND,
     ...(options.memoryStore ? MEMORY_COMMANDS : []),
     ...(options.voice ? VOICE_COMMANDS : []),
+    ...(options.vts ? [LIVE2D_COMMAND] : []),
   ];
 
   const intents = [
@@ -1035,6 +1150,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
         memoryStore: options.memoryStore ?? null,
         voice: options.voice ?? null,
         voiceChat: options.voiceChat ?? null,
+        vts: options.vts ?? null,
         resetTimestamps,
       },
     ).catch((error: unknown) => {
