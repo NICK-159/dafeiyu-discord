@@ -303,7 +303,13 @@ test("loadAppConfig 預設值與驗證", () => {
   assert.equal(config.llm.apiKey, undefined);
   assert.equal(config.llm.contextTokens, 4096);
   assert.equal(config.llm.maxOutputTokens, 512);
+  assert.equal(config.llm.reasoningEffort, undefined);
   assert.ok(config.personaPath.endsWith("dafeiyu.md"));
+
+  assert.equal(loadAppConfig({ ...LLM_ENV, LLM_REASONING_EFFORT: " LOW " }).llm.reasoningEffort, "low");
+  assert.equal(loadAppConfig({ ...LLM_ENV, LLM_REASONING_EFFORT: "none" }).llm.reasoningEffort, "none");
+  assert.equal(loadAppConfig({ ...LLM_ENV, LLM_REASONING_EFFORT: "high" }).llm.reasoningEffort, "high");
+  assert.throws(() => loadAppConfig({ ...LLM_ENV, LLM_REASONING_EFFORT: "minimal" }), /LLM_REASONING_EFFORT/);
 
   assert.throws(() => loadAppConfig({ ...LLM_ENV, LLM_TIMEOUT_MS: "abc" }), /LLM_TIMEOUT_MS/);
   assert.throws(() => loadAppConfig({ ...LLM_ENV, LLM_API_URL: "ftp://x" }), /LLM_API_URL/);

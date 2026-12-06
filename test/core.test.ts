@@ -273,6 +273,20 @@ test("ChatCompletionsClient 送出正確請求並解析內容、移除思考區�
   assert.equal(captured!.body.model, "test-model");
   assert.equal(captured!.body.stream, false);
   assert.equal(captured!.body.max_tokens, 128);
+  assert.equal("reasoning_effort" in captured!.body, false);
+});
+
+test("ChatCompletionsClient：設定 reasoningEffort 時送出 reasoning_effort", async () => {
+  let body: Record<string, unknown> | undefined;
+  const client = new ChatCompletionsClient(
+    { ...clientConfig, reasoningEffort: "low" },
+    asFetch(async (_url, init) => {
+      body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      return jsonResponse({ choices: [{ message: { content: "好喔" } }] });
+    }),
+  );
+  assert.equal(await client.complete([{ role: "user", content: "嗨" }]), "好喔");
+  assert.equal(body!.reasoning_effort, "low");
 });
 
 test("ChatCompletionsClient：設定 API 金鑰時送出 Bearer 認證，錯誤訊息不含金鑰", async () => {

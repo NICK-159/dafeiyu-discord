@@ -88,7 +88,9 @@ export class LlmError extends Error {
 export type ChatCompletionsClientConfig = Pick<
   LlmConfig,
   "apiUrl" | "model" | "apiKey" | "timeoutMs" | "maxOutputTokens" | "temperature"
->;
+> & {
+  reasoningEffort?: LlmConfig["reasoningEffort"];
+};
 
 /** 移除部分模型可能輸出的思考區塊。 */
 export function stripReasoning(text: string): string {
@@ -210,6 +212,9 @@ export class ChatCompletionsClient implements ChatCompleter {
       temperature: this.config.temperature,
       stream: false,
     };
+    if (this.config.reasoningEffort) {
+      body.reasoning_effort = this.config.reasoningEffort;
+    }
     if (tools && tools.length > 0) {
       body.tools = tools;
       body.tool_choice = "auto";

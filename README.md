@@ -50,6 +50,7 @@ cp .env.example .env
 | `LLM_MAX_OUTPUT_TOKENS` | 每次回答的長度上限，不可超過 `LLM_CONTEXT_TOKENS` 的一半 | `512` |
 | `LLM_TIMEOUT_MS` | API 逾時（毫秒） | `60000` |
 | `LLM_TEMPERATURE` | 取樣溫度 | `0.8` |
+| `LLM_REASONING_EFFORT` | 選填，控制思考強度（`none`、`low`、`medium`、`high`） | 留空（由模型服務決定） |
 | `PERSONA_PATH` | 人設檔，相對路徑以專案根目錄為基準 | `personas/dafeiyu.md` |
 | `HISTORY_MAX_MESSAGES` | 每頻道保留訊息數 | `16` |
 | `QUEUE_MAX_PENDING` | 等待回覆的請求上限（含處理中） | `8` |

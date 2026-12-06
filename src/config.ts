@@ -17,6 +17,8 @@ export class ConfigError extends Error {
   }
 }
 
+export type ReasoningEffort = "none" | "low" | "medium" | "high";
+
 export interface LlmConfig {
   apiUrl: string;
   model: string;
@@ -26,6 +28,8 @@ export interface LlmConfig {
   maxOutputTokens: number;
   temperature: number;
   contextTokens: number;
+  /** 選填；設定時以 reasoning_effort 送出（none / low / medium / high）。 */
+  reasoningEffort: ReasoningEffort | undefined;
 }
 
 export interface BudgetPercentages {
@@ -391,6 +395,15 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     fadeMs: readInt(env, "OVERLAY_FADE_MS", 6000, 1000, 60000),
   };
 
+  const rawEffort = env.LLM_REASONING_EFFORT?.trim().toLowerCase() ?? "";
+  let reasoningEffort: ReasoningEffort | undefined;
+  if (rawEffort) {
+    if (rawEffort !== "none" && rawEffort !== "low" && rawEffort !== "medium" && rawEffort !== "high") {
+      throw new ConfigError("LLM_REASONING_EFFORT 只支援 none、low、medium 或 high（留空為預設）");
+    }
+    reasoningEffort = rawEffort;
+  }
+
   return {
     llm: {
       apiUrl,
@@ -400,6 +413,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
       maxOutputTokens,
       temperature: readFloat(env, "LLM_TEMPERATURE", 0.8, 0, 2),
       contextTokens,
+      reasoningEffort,
     },
     personaPath: resolvePersonaPath(env.PERSONA_PATH?.trim() || DEFAULT_PERSONA_PATH),
     historyMaxMessages: readInt(env, "HISTORY_MAX_MESSAGES", 16, 1, 100),
