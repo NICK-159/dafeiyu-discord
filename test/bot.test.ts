@@ -143,6 +143,9 @@ test("loadAppConfig：網址與模型必填，API 金鑰選填", () => {
   assert.throws(() => loadAppConfig({}), ConfigError);
   assert.equal(loadAppConfig({ ...LLM_ENV, LLM_API_KEY: "  " }).llm.apiKey, undefined);
   assert.equal(loadAppConfig({ ...LLM_ENV, LLM_API_KEY: " sk-test " }).llm.apiKey, "sk-test");
+  assert.equal(loadAppConfig(LLM_ENV).convertToTraditional, true);
+  assert.equal(loadAppConfig({ ...LLM_ENV, CONVERT_TO_TRADITIONAL: "false" }).convertToTraditional, false);
+  assert.throws(() => loadAppConfig({ ...LLM_ENV, CONVERT_TO_TRADITIONAL: "yes" }), /CONVERT_TO_TRADITIONAL/);
 });
 
 test("人設檔以專案根目錄解析，與目前工作目錄無關", async () => {

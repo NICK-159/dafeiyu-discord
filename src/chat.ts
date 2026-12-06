@@ -98,6 +98,7 @@ export interface ChatEngineOptions {
   safetyTokens?: number;
   maxInputTokens?: number;
   maxChannels?: number;
+  formatReply?: (text: string) => string;
 }
 
 function sanitizeSpeaker(speaker: string): string {
@@ -113,6 +114,7 @@ export class ChatEngine implements Replier {
   private readonly promptBudget: number;
   private readonly systemTokens: number;
   private readonly maxInputTokens: number;
+  private readonly formatReply: ((text: string) => string) | undefined;
 
   constructor(options: ChatEngineOptions) {
     this.persona = options.persona;
@@ -120,6 +122,7 @@ export class ChatEngine implements Replier {
     this.queue = new SerialQueue(options.queueMaxPending);
     this.histories = new ChannelHistories(options.historyMaxMessages, options.maxChannels);
     this.maxInputTokens = options.maxInputTokens ?? DEFAULT_MAX_INPUT_TOKENS;
+    this.formatReply = options.formatReply;
     this.promptBudget =
       options.contextTokens - options.maxOutputTokens - (options.safetyTokens ?? DEFAULT_SAFETY_TOKENS);
     this.systemTokens = estimateMessageTokens(options.persona);
@@ -134,7 +137,8 @@ export class ChatEngine implements Replier {
     const userContent = label ? `${label}：${text}` : text;
     return this.queue.enqueue(async () => {
       const messages = this.buildPrompt(channelId, userContent, referenceData);
-      const answer = await this.completer.complete(messages);
+      const rawAnswer = await this.completer.complete(messages);
+      const answer = this.formatReply ? this.formatReply(rawAnswer) : rawAnswer;
       const sentUser = messages[messages.length - 1];
       if (sentUser) this.histories.append(channelId, sentUser);
       this.histories.append(channelId, { role: "assistant", content: answer });

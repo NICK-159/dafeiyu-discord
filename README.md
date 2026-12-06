@@ -48,6 +48,7 @@ cp .env.example .env
 | `PERSONA_PATH` | 人設檔，相對路徑以專案根目錄為基準 | `personas/dafeiyu.md` |
 | `HISTORY_MAX_MESSAGES` | 每頻道保留訊息數 | `16` |
 | `QUEUE_MAX_PENDING` | 等待回覆的請求上限（含處理中） | `8` |
+| `CONVERT_TO_TRADITIONAL` | 自動將模型回覆的簡體字與慣用語轉為台灣繁體（跳過程式碼區塊） | `true` |
 | `MEMORY_ENABLED` | 終端機聊天是否啟用明確記憶 | `true` |
 | `MEMORY_DB_PATH` | 記憶檔路徑，以專案根目錄為基準 | `data/memories.sqlite` |
 | `MEMORY_TTL_DAYS` | `0` 為永久保存；也可填入保存天數，更新同名項目重新起算 | `0` |

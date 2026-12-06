@@ -15,6 +15,7 @@ import {
   splitMessage,
   truncateToTokens,
 } from "../src/text.js";
+import { toTraditionalTaiwan } from "../src/traditional.js";
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -366,4 +367,51 @@ test("describeError 回傳繁體中文友善訊息", () => {
   assert.match(describeError(new QueueFullError()), /排隊/);
   assert.match(describeError(new Error("內部細節 secret")), /稍後再試/);
   assert.ok(!describeError(new Error("內部細節 secret")).includes("secret"));
+});
+
+test("toTraditionalTaiwan：簡體與慣用語轉台灣繁體，並跳過程式碼區塊", () => {
+  assert.equal(toTraditionalTaiwan(""), "");
+  assert.equal(
+    toTraditionalTaiwan("这款软件的视频和网络信息没问题！"),
+    "這款軟體的影片和網路資訊沒問題！",
+  );
+  assert.equal(
+    toTraditionalTaiwan("请执行 `npm run 软件` 来测试 ``视频`` 喔"),
+    "請執行 `npm run 软件` 來測試 ``视频`` 喔",
+  );
+  const withFence = [
+    "这段软件说明如下：",
+    "```ts",
+    'const label = "软件视频信息";',
+    "```",
+    "还有这一段：",
+    "~~~",
+    "网络测试",
+    "~~~",
+    "结束啦！",
+  ].join("\n");
+  const expectedFence = [
+    "這段軟體說明如下：",
+    "```ts",
+    'const label = "软件视频信息";',
+    "```",
+    "還有這一段：",
+    "~~~",
+    "网络测试",
+    "~~~",
+    "結束啦！",
+  ].join("\n");
+  assert.equal(toTraditionalTaiwan(withFence), expectedFence);
+  assert.equal(toTraditionalTaiwan("这里有一个未闭合的 ` 这段软件仍应转换"), "這裡有一個未閉合的 ` 這段軟體仍應轉換");
+});
+
+test("ChatEngine：formatReply 同時套用於回覆與寫入短期歷史的內容", async () => {
+  const completer = new FakeCompleter(() => "这个软件没问题");
+  const engine = makeEngine(completer, { formatReply: toTraditionalTaiwan });
+  const first = await engine.reply("ch", "測試");
+  assert.equal(first, "這個軟體沒問題");
+  await engine.reply("ch", "第二輪");
+  const secondCall = completer.calls[1]!;
+  const assistantHistory = secondCall.find((m) => m.role === "assistant");
+  assert.equal(assistantHistory?.content, "這個軟體沒問題");
 });

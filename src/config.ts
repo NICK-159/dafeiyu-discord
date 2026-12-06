@@ -33,6 +33,7 @@ export interface AppConfig {
   personaPath: string;
   historyMaxMessages: number;
   queueMaxPending: number;
+  convertToTraditional: boolean;
   memory: { enabled: boolean; path: string; ttlDays: number };
 }
 
@@ -68,15 +69,21 @@ function readFloat(env: Env, name: string, fallback: number, min: number, max: n
   return value;
 }
 
+function readBool(env: Env, name: string, fallback: boolean): boolean {
+  const raw = env[name]?.trim();
+  if (!raw) return fallback;
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  throw new ConfigError(`${name} 必須是 true 或 false`);
+}
+
 export function resolvePersonaPath(personaPath: string, root: string = PROJECT_ROOT): string {
   return path.isAbsolute(personaPath) ? personaPath : path.resolve(root, personaPath);
 }
 
 export function loadAppConfig(env: Env = process.env): AppConfig {
-  const memoryEnabled = env.MEMORY_ENABLED?.trim() || "true";
-  if (memoryEnabled !== "true" && memoryEnabled !== "false") {
-    throw new ConfigError("MEMORY_ENABLED 必須是 true 或 false");
-  }
+  const memoryEnabled = readBool(env, "MEMORY_ENABLED", true);
+  const convertToTraditional = readBool(env, "CONVERT_TO_TRADITIONAL", true);
   const apiUrl = env.LLM_API_URL?.trim();
   if (!apiUrl) {
     throw new ConfigError("缺少 LLM_API_URL（模型服務的完整 Chat Completions 網址）");
@@ -114,8 +121,9 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     personaPath: resolvePersonaPath(env.PERSONA_PATH?.trim() || DEFAULT_PERSONA_PATH),
     historyMaxMessages: readInt(env, "HISTORY_MAX_MESSAGES", 16, 1, 100),
     queueMaxPending: readInt(env, "QUEUE_MAX_PENDING", 8, 1, 100),
+    convertToTraditional,
     memory: {
-      enabled: memoryEnabled === "true",
+      enabled: memoryEnabled,
       path: env.MEMORY_DB_PATH === ":memory:" ? ":memory:" : resolvePersonaPath(env.MEMORY_DB_PATH?.trim() || "data/memories.sqlite"),
       ttlDays: readInt(env, "MEMORY_TTL_DAYS", 0, 0, 3650),
     },

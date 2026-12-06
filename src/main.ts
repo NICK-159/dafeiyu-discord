@@ -9,6 +9,7 @@ import {
   loadPersona,
 } from "./config.js";
 import { ChatCompletionsClient } from "./llm.js";
+import { toTraditionalTaiwan } from "./traditional.js";
 
 async function main(): Promise<void> {
   loadEnv();
@@ -23,6 +24,7 @@ async function main(): Promise<void> {
     maxOutputTokens: config.llm.maxOutputTokens,
     historyMaxMessages: config.historyMaxMessages,
     queueMaxPending: config.queueMaxPending,
+    ...(config.convertToTraditional ? { formatReply: toTraditionalTaiwan } : {}),
   });
 
   if (cliMode) {
