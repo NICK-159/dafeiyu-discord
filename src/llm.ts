@@ -7,8 +7,49 @@ export interface ChatMessage {
   content: string;
 }
 
+export interface ToolDefinition {
+  type: "function";
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+export interface AssistantToolCallMessage {
+  role: "assistant";
+  content: string | null;
+  tool_calls: Array<{
+    id: string;
+    type: "function";
+    function: { name: string; arguments: string };
+  }>;
+}
+
+export interface ToolResultMessage {
+  role: "tool";
+  tool_call_id: string;
+  content: string;
+}
+
+export type LlmMessage = ChatMessage | AssistantToolCallMessage | ToolResultMessage;
+
+export type LlmTurn =
+  | { type: "text"; content: string }
+  | { type: "tool_calls"; content: string | null; toolCalls: ToolCall[] };
+
 export interface ChatCompleter {
   complete(messages: ChatMessage[]): Promise<string>;
+  completeWithTools?(
+    messages: readonly LlmMessage[],
+    tools?: readonly ToolDefinition[],
+  ): Promise<LlmTurn>;
 }
 
 export type LlmErrorKind = "timeout" | "network" | "http" | "invalid_response" | "empty";
@@ -60,17 +101,71 @@ async function readSnippet(response: Response): Promise<string> {
   }
 }
 
-function extractContent(payload: unknown): string {
+interface RawToolCall {
+  id?: unknown;
+  function?: {
+    name?: unknown;
+    arguments?: unknown;
+  };
+}
+
+interface RawMessage {
+  content?: unknown;
+  tool_calls?: unknown;
+}
+
+function extractMessage(payload: unknown): RawMessage {
   const choices = (payload as { choices?: unknown } | null)?.choices;
   if (!Array.isArray(choices)) {
     throw new LlmError("invalid_response", "模型 API 回應缺少 choices");
   }
-  const first = choices[0] as { message?: { content?: unknown } } | undefined;
-  const content = first?.message?.content;
+  const first = choices[0] as { message?: unknown } | undefined;
+  const message = first?.message;
+  if (!message || typeof message !== "object") {
+    throw new LlmError("invalid_response", "模型 API 回應缺少 message");
+  }
+  return message as RawMessage;
+}
+
+function parseToolCalls(raw: unknown): ToolCall[] {
+  if (!Array.isArray(raw)) return [];
+  const calls: ToolCall[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i] as RawToolCall | null | undefined;
+    const name = typeof item?.function?.name === "string" ? item.function.name.trim() : "";
+    if (!name) continue;
+    const id = typeof item?.id === "string" && item.id.trim() ? item.id.trim() : `call_${i + 1}`;
+    const rawArgs = item?.function?.arguments;
+    const args =
+      typeof rawArgs === "string"
+        ? rawArgs
+        : rawArgs && typeof rawArgs === "object"
+          ? JSON.stringify(rawArgs)
+          : "{}";
+    calls.push({ id, name, arguments: args });
+  }
+  return calls;
+}
+
+function extractTurn(payload: unknown, allowTools: boolean): LlmTurn {
+  const message = extractMessage(payload);
+  if (allowTools) {
+    const toolCalls = parseToolCalls(message.tool_calls);
+    if (toolCalls.length > 0) {
+      const content =
+        typeof message.content === "string" ? stripReasoning(message.content) || null : null;
+      return { type: "tool_calls", content, toolCalls };
+    }
+  }
+  const content = message.content;
   if (typeof content !== "string") {
     throw new LlmError("invalid_response", "模型 API 回應缺少 message.content");
   }
-  return content;
+  const text = stripReasoning(content);
+  if (text.length === 0) {
+    throw new LlmError("empty", "模型 API 回傳了空白內容");
+  }
+  return { type: "text", content: text };
 }
 
 /** OpenAI 相容 Chat Completions 非串流請求。 */
@@ -80,24 +175,33 @@ export class ChatCompletionsClient implements ChatCompleter {
     private readonly fetchImpl: typeof fetch = fetch,
   ) {}
 
-  async complete(messages: ChatMessage[]): Promise<string> {
+  private async request(
+    messages: readonly LlmMessage[],
+    tools?: readonly ToolDefinition[],
+  ): Promise<unknown> {
     const { timeoutMs, apiKey } = this.config;
     const signal = AbortSignal.timeout(timeoutMs);
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+
+    const body: Record<string, unknown> = {
+      model: this.config.model,
+      messages,
+      max_tokens: this.config.maxOutputTokens,
+      temperature: this.config.temperature,
+      stream: false,
+    };
+    if (tools && tools.length > 0) {
+      body.tools = tools;
+      body.tool_choice = "auto";
+    }
 
     let response: Response;
     try {
       response = await this.fetchImpl(this.config.apiUrl, {
         method: "POST",
         headers,
-        body: JSON.stringify({
-          model: this.config.model,
-          messages,
-          max_tokens: this.config.maxOutputTokens,
-          temperature: this.config.temperature,
-          stream: false,
-        }),
+        body: JSON.stringify(body),
         signal,
       });
     } catch (error) {
@@ -115,17 +219,28 @@ export class ChatCompletionsClient implements ChatCompleter {
       );
     }
 
-    let payload: unknown;
     try {
-      payload = await response.json();
+      return await response.json();
     } catch (error) {
       throw toLlmError(error, "invalid_response", timeoutMs);
     }
+  }
 
-    const text = stripReasoning(extractContent(payload));
-    if (text.length === 0) {
-      throw new LlmError("empty", "模型 API 回傳了空白內容");
+  async complete(messages: ChatMessage[]): Promise<string> {
+    const payload = await this.request(messages);
+    const turn = extractTurn(payload, false);
+    if (turn.type !== "text") {
+      throw new LlmError("invalid_response", "模型 API 回應缺少 message.content");
     }
-    return text;
+    return turn.content;
+  }
+
+  async completeWithTools(
+    messages: readonly LlmMessage[],
+    tools?: readonly ToolDefinition[],
+  ): Promise<LlmTurn> {
+    const allowTools = Boolean(tools && tools.length > 0);
+    const payload = await this.request(messages, tools);
+    return extractTurn(payload, allowTools);
   }
 }

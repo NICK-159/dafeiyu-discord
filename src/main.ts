@@ -9,6 +9,7 @@ import {
   loadPersona,
 } from "./config.js";
 import { ChatCompletionsClient } from "./llm.js";
+import { createToolsFromConfig } from "./tools.js";
 import { toTraditionalTaiwan } from "./traditional.js";
 
 async function main(): Promise<void> {
@@ -19,6 +20,11 @@ async function main(): Promise<void> {
   const persona = await loadPersona(config.personaPath);
   const completer = new ChatCompletionsClient(config.llm);
   const formatText = config.convertToTraditional ? toTraditionalTaiwan : undefined;
+  const tools = createToolsFromConfig(config.tools, {
+    onSearchError: (message) => {
+      console.warn(`[search] ${message}`);
+    },
+  });
   const engine = new ChatEngine({
     persona,
     completer,
@@ -28,6 +34,14 @@ async function main(): Promise<void> {
     queueMaxPending: config.queueMaxPending,
     budgetPercentages: config.budgetPercentages,
     ...(formatText ? { formatReply: formatText } : {}),
+    ...(tools ? { tools } : {}),
+    ...(!cliMode && tools
+      ? {
+          onToolCall: (name) => {
+            console.log(`[tool] 呼叫 ${name}`);
+          },
+        }
+      : {}),
   });
 
   if (cliMode) {
@@ -48,6 +62,10 @@ async function main(): Promise<void> {
     try {
       const retention = config.memory.ttlDays === 0 ? "永久保存，直到更新或刪除" : `保存 ${config.memory.ttlDays} 天`;
       console.log(store ? `個人記憶已啟用，${retention}。/memories 查看；/remember 名稱=內容 儲存。` : "持久記憶已停用。");
+      if (tools) {
+        const searchLabel = config.tools.search ? `（聯網搜尋：${config.tools.search.provider}）` : "（未啟用聯網搜尋）";
+        console.log(`工具呼叫已啟用：${tools.names.join("、")}${searchLabel}`);
+      }
       await runChatLoop(
         replier,
         rl,
@@ -95,6 +113,11 @@ async function main(): Promise<void> {
     db && config.archive.enabled
       ? new (await import("./archive.js")).ChannelArchiveStore(db)
       : null;
+
+  if (tools) {
+    const searchLabel = config.tools.search ? `（聯網搜尋：${config.tools.search.provider}）` : "（未啟用聯網搜尋）";
+    console.log(`[tool] 已啟用工具：${tools.names.join("、")}${searchLabel}`);
+  }
 
   let client: Awaited<ReturnType<typeof startDiscordBot>>;
   try {

@@ -44,6 +44,21 @@ export const DEFAULT_BUDGET_PERCENTAGES: BudgetPercentages = {
   history: 45,
 };
 
+export type SearchProviderKind = "tavily" | "searxng";
+
+export interface WebSearchConfig {
+  provider: SearchProviderKind;
+  tavilyApiKey: string | undefined;
+  searxngUrl: string | undefined;
+  maxResults: number;
+  timeoutMs: number;
+}
+
+export interface ToolsConfig {
+  enabled: boolean;
+  search: WebSearchConfig | null;
+}
+
 export interface AppConfig {
   llm: LlmConfig;
   personaPath: string;
@@ -54,6 +69,7 @@ export interface AppConfig {
   dbPath: string;
   memory: { enabled: boolean; autoExtract: boolean; ttlDays: number };
   archive: { enabled: boolean; maxBackfill: number };
+  tools: ToolsConfig;
 }
 
 export interface DiscordConfig {
@@ -101,6 +117,68 @@ export function resolvePersonaPath(personaPath: string, root: string = PROJECT_R
   return path.isAbsolute(personaPath) ? personaPath : path.resolve(root, personaPath);
 }
 
+function parseHttpUrl(raw: string, name: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new ConfigError(`${name} 不是有效的 URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ConfigError(`${name} 只支援 http 或 https`);
+  }
+  return raw;
+}
+
+function loadToolsConfig(env: Env): ToolsConfig {
+  const enabled = readBool(env, "TOOLS_ENABLED", true);
+  const rawProvider = env.SEARCH_PROVIDER?.trim().toLowerCase() ?? "";
+  if (!rawProvider) {
+    return { enabled, search: null };
+  }
+  if (rawProvider !== "tavily" && rawProvider !== "searxng") {
+    throw new ConfigError("SEARCH_PROVIDER 只支援 tavily 或 searxng（留空可停用聯網搜尋）");
+  }
+  if (!enabled) {
+    return { enabled: false, search: null };
+  }
+
+  const maxResults = readInt(env, "SEARCH_MAX_RESULTS", 4, 1, 8);
+  const timeoutMs = readInt(env, "SEARCH_TIMEOUT_MS", 15000, 1000, 60000);
+
+  if (rawProvider === "tavily") {
+    const tavilyApiKey = env.TAVILY_API_KEY?.trim();
+    if (!tavilyApiKey) {
+      throw new ConfigError("SEARCH_PROVIDER=tavily 時必須設定 TAVILY_API_KEY");
+    }
+    return {
+      enabled,
+      search: {
+        provider: "tavily",
+        tavilyApiKey,
+        searxngUrl: undefined,
+        maxResults,
+        timeoutMs,
+      },
+    };
+  }
+
+  const rawSearxngUrl = env.SEARXNG_URL?.trim();
+  if (!rawSearxngUrl) {
+    throw new ConfigError("SEARCH_PROVIDER=searxng 時必須設定 SEARXNG_URL");
+  }
+  return {
+    enabled,
+    search: {
+      provider: "searxng",
+      tavilyApiKey: undefined,
+      searxngUrl: parseHttpUrl(rawSearxngUrl, "SEARXNG_URL"),
+      maxResults,
+      timeoutMs,
+    },
+  };
+}
+
 export function loadAppConfig(env: Env = process.env): AppConfig {
   const memoryEnabled = readBool(env, "MEMORY_ENABLED", true);
   const autoMemoryEnabled = readBool(env, "AUTO_MEMORY_ENABLED", true);
@@ -110,15 +188,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
   if (!apiUrl) {
     throw new ConfigError("缺少 LLM_API_URL（模型服務的完整 Chat Completions 網址）");
   }
-  let parsed: URL;
-  try {
-    parsed = new URL(apiUrl);
-  } catch {
-    throw new ConfigError("LLM_API_URL 不是有效的 URL");
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new ConfigError("LLM_API_URL 只支援 http 或 https");
-  }
+  parseHttpUrl(apiUrl, "LLM_API_URL");
   const model = env.LLM_MODEL?.trim();
   if (!model) {
     throw new ConfigError("缺少 LLM_MODEL（模型服務提供的模型 ID）");
@@ -145,6 +215,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
 
   const rawDbPath = env.DB_PATH?.trim() || "data/dafeiyu.sqlite";
   const dbPath = rawDbPath === ":memory:" ? ":memory:" : resolvePersonaPath(rawDbPath);
+  const tools = loadToolsConfig(env);
 
   return {
     llm: {
@@ -171,6 +242,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
       enabled: archiveEnabled,
       maxBackfill: readInt(env, "ARCHIVE_MAX_BACKFILL", 2000, 0, 50000),
     },
+    tools,
   };
 }
 

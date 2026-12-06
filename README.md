@@ -9,6 +9,7 @@
 - 多則提問同時到達時會依序處理，等待數量設有上限；單一請求失敗不會影響後續對話。
 - 每個頻道分別參考近期對話；Discord 模式會同時讀取頻道最新既有訊息，並在啟用歷史資料庫時從過往紀錄檢索相關內容，重啟後仍能銜接。
 - 支援個人記憶（終端機聊天與 Discord 斜線指令皆可使用），除了手動新增、查看與刪除，也會在啟動同步頻道歷史及每次回覆後於背景自動整理個人記憶；Discord 個人記憶依伺服器與個人隔離，指令回覆僅本人可見。
+- 支援工具呼叫（預設啟用目前台灣日期時間查詢），可依設定切換 Tavily 或自架 SearXNG 進行即時聯網搜尋。
 - 長回覆會自動分成多則訊息傳送。
 - 呼叫模型逾時或發生錯誤時，回覆友善的繁體中文提示。
 - 所有回覆關閉標記通知（不會觸發 @everyone、@here、使用者或身分組通知）。
@@ -63,6 +64,12 @@ cp .env.example .env
 | `DISCORD_TOKEN` | 官方 Bot Token（僅 Discord 模式） | 無 |
 | `ALLOWED_CHANNELS` | 允許的頻道 ID，逗號分隔（Discord 模式必填） | 無 |
 | `USER_COOLDOWN_MS` | 同一使用者在 Discord 重複觸發的冷卻時間（毫秒，`0` 為不限制） | `3000` |
+| `TOOLS_ENABLED` | 是否啟用模型工具呼叫（含目前日期時間與聯網搜尋） | `true` |
+| `SEARCH_PROVIDER` | 聯網搜尋服務：`tavily`、`searxng`，或留空停用 | 留空（停用） |
+| `TAVILY_API_KEY` | Tavily API 金鑰（`SEARCH_PROVIDER=tavily` 時必填） | 無 |
+| `SEARXNG_URL` | 自架 SearXNG 網址（`SEARCH_PROVIDER=searxng` 時必填） | 無 |
+| `SEARCH_MAX_RESULTS` | 每次聯網搜尋最多回傳幾筆結果（1～8） | `4` |
+| `SEARCH_TIMEOUT_MS` | 聯網搜尋逾時（毫秒） | `15000` |
 
 環境變數優先於 `.env`。`.env` 固定從專案根目錄讀取，不受目前工作目錄影響。
 

@@ -1,10 +1,15 @@
 import { DEFAULT_BUDGET_PERCENTAGES, type BudgetPercentages } from "./config.js";
-import { LlmError, type ChatCompleter, type ChatMessage } from "./llm.js";
+import { LlmError, type ChatCompleter, type ChatMessage, type LlmMessage } from "./llm.js";
 import { MESSAGE_OVERHEAD_TOKENS, estimateMessageTokens, truncateToTokens } from "./text.js";
+import type { ToolRegistry } from "./tools.js";
 
 const DEFAULT_SAFETY_TOKENS = 128;
 const MIN_DYNAMIC_TOKENS = 256;
 const MAX_SPEAKER_LENGTH = 32;
+const DEFAULT_MAX_TOOL_ROUNDS = 2;
+const MAX_TOOL_CALLS_PER_ROUND = 3;
+const TOOL_RESULT_RESERVE_TOKENS = 256;
+const MAX_TOOL_RESULT_TOKENS_PER_ROUND = 480;
 
 export class QueueFullError extends Error {
   constructor() {
@@ -107,6 +112,9 @@ export interface ChatEngineOptions {
   maxChannels?: number;
   budgetPercentages?: BudgetPercentages;
   formatReply?: (text: string) => string;
+  tools?: ToolRegistry;
+  maxToolRounds?: number;
+  onToolCall?: (name: string, args: string) => void;
 }
 
 function sanitizeSpeaker(speaker: string): string {
@@ -121,8 +129,12 @@ export class ChatEngine implements Replier {
   private readonly histories: ChannelHistories;
   private readonly promptBudget: number;
   private readonly systemTokens: number;
+  private readonly toolOverheadTokens: number;
   private readonly budgetPercentages: BudgetPercentages;
   private readonly formatReply: ((text: string) => string) | undefined;
+  private readonly tools: ToolRegistry | undefined;
+  private readonly maxToolRounds: number;
+  private readonly onToolCall: ((name: string, args: string) => void) | undefined;
 
   constructor(options: ChatEngineOptions) {
     this.persona = options.persona;
@@ -138,11 +150,21 @@ export class ChatEngine implements Replier {
       throw new RangeError("記憶／RAG／近期對話預算比例總和必須為 100，且本次訊息上限須介於 10%～80%");
     }
     this.formatReply = options.formatReply;
+    this.tools = options.tools && options.tools.size > 0 ? options.tools : undefined;
+    this.maxToolRounds = options.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS;
+    if (!Number.isInteger(this.maxToolRounds) || this.maxToolRounds < 1 || this.maxToolRounds > 5) {
+      throw new RangeError("maxToolRounds 必須是介於 1 與 5 之間的整數");
+    }
+    this.onToolCall = options.onToolCall;
     this.promptBudget =
       options.contextTokens - options.maxOutputTokens - (options.safetyTokens ?? DEFAULT_SAFETY_TOKENS);
     this.systemTokens = estimateMessageTokens(options.persona);
-    if (this.promptBudget - this.systemTokens < MIN_DYNAMIC_TOKENS) {
-      throw new RangeError("人設檔過長或輸出 token 設定過大，無法在上下文預算內容納對話");
+    this.toolOverheadTokens =
+      this.tools && this.completer.completeWithTools
+        ? this.tools.estimateDefinitionsTokens() + TOOL_RESULT_RESERVE_TOKENS
+        : 0;
+    if (this.promptBudget - this.systemTokens - this.toolOverheadTokens < MIN_DYNAMIC_TOKENS) {
+      throw new RangeError("人設檔過長、工具過多或輸出 token 設定過大，無法在上下文預算內容納對話");
     }
   }
 
@@ -152,13 +174,59 @@ export class ChatEngine implements Replier {
     const userContent = label ? `${label}：${text}` : text;
     return this.queue.enqueue(async () => {
       const messages = this.buildPrompt(channelId, userContent, context);
-      const rawAnswer = await this.completer.complete(messages);
+      const rawAnswer = await this.completeTurn(messages);
       const answer = this.formatReply ? this.formatReply(rawAnswer) : rawAnswer;
       const sentUser = messages[messages.length - 1];
       if (sentUser) this.histories.append(channelId, sentUser);
       this.histories.append(channelId, { role: "assistant", content: answer });
       return answer;
     });
+  }
+
+  private async completeTurn(initialMessages: ChatMessage[]): Promise<string> {
+    if (!this.tools || !this.completer.completeWithTools) {
+      return this.completer.complete(initialMessages);
+    }
+
+    const definitions = this.tools.definitions;
+    const turnMessages: LlmMessage[] = [...initialMessages];
+
+    for (let round = 0; round < this.maxToolRounds; round++) {
+      const turn = await this.completer.completeWithTools(turnMessages, definitions);
+      if (turn.type === "text") return turn.content;
+
+      const calls = turn.toolCalls.slice(0, MAX_TOOL_CALLS_PER_ROUND);
+      turnMessages.push({
+        role: "assistant",
+        content: turn.content,
+        tool_calls: calls.map((call) => ({
+          id: call.id,
+          type: "function" as const,
+          function: { name: call.name, arguments: call.arguments },
+        })),
+      });
+
+      const perCallMaxTokens = Math.max(
+        160,
+        Math.floor(MAX_TOOL_RESULT_TOKENS_PER_ROUND / Math.max(1, calls.length)),
+      );
+      for (const call of calls) {
+        this.onToolCall?.(call.name, call.arguments);
+        const result = await this.tools.execute(call, perCallMaxTokens);
+        turnMessages.push({
+          role: "tool",
+          tool_call_id: call.id,
+          content: result,
+        });
+      }
+    }
+
+    // 達工具輪數上限後，最後一次不附帶 tools，強制模型整理出最終回覆。
+    const finalTurn = await this.completer.completeWithTools(turnMessages);
+    if (finalTurn.type !== "text") {
+      throw new LlmError("invalid_response", "模型在工具執行後未回傳最終回覆文字");
+    }
+    return finalTurn.content;
   }
 
   resetChannel(channelId: string): void {
@@ -177,7 +245,7 @@ export class ChatEngine implements Replier {
   }
 
   private buildPrompt(channelId: string, userContent: string, context?: ReplyContext): ChatMessage[] {
-    const dynamicBudget = this.promptBudget - this.systemTokens;
+    const dynamicBudget = this.promptBudget - this.systemTokens - this.toolOverheadTokens;
 
     // 方案 B 第一步：本次提問採彈性上限（預設 40%），短問句只扣實際用量，長貼文不易被截斷。
     const userMaxTokens = Math.floor((dynamicBudget * this.budgetPercentages.userMax) / 100);

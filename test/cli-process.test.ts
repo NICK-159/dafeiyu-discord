@@ -24,6 +24,8 @@ test("CLI 在管線結束後仍完成多輪回覆，且不對已關閉的 readli
       env: {
         ...process.env,
         MEMORY_ENABLED: "false",
+        TOOLS_ENABLED: "false",
+        SEARCH_PROVIDER: "",
         LLM_API_URL: `http://127.0.0.1:${address.port}/v1/chat/completions`,
         LLM_MODEL: "test-model",
         LLM_API_KEY: "",
