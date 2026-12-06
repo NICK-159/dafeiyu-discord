@@ -2,6 +2,7 @@ import { DEFAULT_BUDGET_PERCENTAGES, type BudgetPercentages } from "./config.js"
 import { LlmError, type ChatCompleter, type ChatMessage, type LlmMessage } from "./llm.js";
 import { MESSAGE_OVERHEAD_TOKENS, estimateMessageTokens, truncateToTokens } from "./text.js";
 import type { ToolRegistry } from "./tools.js";
+import type { ImageInput } from "./vision.js";
 
 const DEFAULT_SAFETY_TOKENS = 128;
 const MIN_DYNAMIC_TOKENS = 256;
@@ -10,6 +11,7 @@ const DEFAULT_MAX_TOOL_ROUNDS = 2;
 const MAX_TOOL_CALLS_PER_ROUND = 3;
 const TOOL_RESULT_RESERVE_TOKENS = 256;
 const MAX_TOOL_RESULT_TOKENS_PER_ROUND = 480;
+const IMAGE_RESERVE_TOKENS_PER_IMAGE = 768;
 
 export class QueueFullError extends Error {
   constructor() {
@@ -94,6 +96,8 @@ export interface ReplyContext {
   /** 依百分比分配到的內容 token 上限動態組裝 RAG 檢索區塊。 */
   formatArchive?: (maxContentTokens: number) => string | undefined;
   historyOverride?: ChatMessage[];
+  /** 本輪隨提問一起送出的圖片（不會把 base64 存進短期對話歷史）。 */
+  images?: readonly ImageInput[];
 }
 
 export interface Replier {
@@ -173,17 +177,16 @@ export class ChatEngine implements Replier {
     const label = speaker ? sanitizeSpeaker(speaker) : "";
     const userContent = label ? `${label}：${text}` : text;
     return this.queue.enqueue(async () => {
-      const messages = this.buildPrompt(channelId, userContent, context);
+      const { messages, historyUserMessage } = this.buildPrompt(channelId, userContent, context);
       const rawAnswer = await this.completeTurn(messages);
       const answer = this.formatReply ? this.formatReply(rawAnswer) : rawAnswer;
-      const sentUser = messages[messages.length - 1];
-      if (sentUser) this.histories.append(channelId, sentUser);
+      this.histories.append(channelId, historyUserMessage);
       this.histories.append(channelId, { role: "assistant", content: answer });
       return answer;
     });
   }
 
-  private async completeTurn(initialMessages: ChatMessage[]): Promise<string> {
+  private async completeTurn(initialMessages: LlmMessage[]): Promise<string> {
     if (!this.tools || !this.completer.completeWithTools) {
       return this.completer.complete(initialMessages);
     }
@@ -244,8 +247,21 @@ export class ChatEngine implements Replier {
     return this.queue.enqueue(task);
   }
 
-  private buildPrompt(channelId: string, userContent: string, context?: ReplyContext): ChatMessage[] {
-    const dynamicBudget = this.promptBudget - this.systemTokens - this.toolOverheadTokens;
+  private buildPrompt(
+    channelId: string,
+    userContent: string,
+    context?: ReplyContext,
+  ): { messages: LlmMessage[]; historyUserMessage: ChatMessage } {
+    const images = context?.images ?? [];
+    const baseDynamicBudget = this.promptBudget - this.systemTokens - this.toolOverheadTokens;
+    const imageReserve =
+      images.length > 0
+        ? Math.min(
+            images.length * IMAGE_RESERVE_TOKENS_PER_IMAGE,
+            Math.max(0, baseDynamicBudget - MIN_DYNAMIC_TOKENS),
+          )
+        : 0;
+    const dynamicBudget = baseDynamicBudget - imageReserve;
 
     // 方案 B 第一步：本次提問採彈性上限（預設 40%），短問句只扣實際用量，長貼文不易被截斷。
     const userMaxTokens = Math.floor((dynamicBudget * this.budgetPercentages.userMax) / 100);
@@ -295,14 +311,36 @@ export class ChatEngine implements Replier {
     }
     while (selected[0]?.role === "assistant") selected.shift();
 
+    const finalUserMessage: LlmMessage =
+      images.length > 0
+        ? {
+            role: "user",
+            content: [
+              { type: "text", text: content },
+              ...images.map((img) => ({
+                type: "image_url" as const,
+                image_url: { url: img.dataUrl },
+              })),
+            ],
+          }
+        : { role: "user", content };
+
+    const historyUserMessage: ChatMessage = {
+      role: "user",
+      content: images.length > 0 ? `${content}（附圖 ${images.length} 張）` : content,
+    };
+
     // 順序 1：system prompt → 提問者個人記憶 → RAG 結果 → 近期頻道對話 → 使用者這次的訊息
-    return [
-      { role: "system", content: this.persona },
-      ...memoryMessages,
-      ...archiveMessages,
-      ...selected,
-      { role: "user", content },
-    ];
+    return {
+      messages: [
+        { role: "system", content: this.persona },
+        ...memoryMessages,
+        ...archiveMessages,
+        ...selected,
+        finalUserMessage,
+      ],
+      historyUserMessage,
+    };
   }
 }
 
@@ -317,6 +355,8 @@ export function describeError(error: unknown): string {
         return "大肥魚思考太久了（模型回應逾時），請稍後再試。";
       case "network":
         return "大肥魚現在連不上腦袋（模型服務無法連線），請稍後再試。";
+      case "vision_unsupported":
+        return "大肥魚目前的模型服務沒有開啟看圖功能，請改用文字說明或開啟模型的視覺模式。";
       case "http":
         return "大肥魚的腦袋出了點狀況（模型服務回報錯誤），請稍後再試。";
       case "empty":

@@ -22,6 +22,15 @@ export interface ToolCall {
   arguments: string;
 }
 
+export type UserContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
+
+export interface MultimodalUserMessage {
+  role: "user";
+  content: UserContentPart[];
+}
+
 export interface AssistantToolCallMessage {
   role: "assistant";
   content: string | null;
@@ -38,21 +47,31 @@ export interface ToolResultMessage {
   content: string;
 }
 
-export type LlmMessage = ChatMessage | AssistantToolCallMessage | ToolResultMessage;
+export type LlmMessage =
+  | ChatMessage
+  | MultimodalUserMessage
+  | AssistantToolCallMessage
+  | ToolResultMessage;
 
 export type LlmTurn =
   | { type: "text"; content: string }
   | { type: "tool_calls"; content: string | null; toolCalls: ToolCall[] };
 
 export interface ChatCompleter {
-  complete(messages: ChatMessage[]): Promise<string>;
+  complete(messages: readonly LlmMessage[]): Promise<string>;
   completeWithTools?(
     messages: readonly LlmMessage[],
     tools?: readonly ToolDefinition[],
   ): Promise<LlmTurn>;
 }
 
-export type LlmErrorKind = "timeout" | "network" | "http" | "invalid_response" | "empty";
+export type LlmErrorKind =
+  | "timeout"
+  | "network"
+  | "http"
+  | "vision_unsupported"
+  | "invalid_response"
+  | "empty";
 
 export class LlmError extends Error {
   readonly kind: LlmErrorKind;
@@ -212,8 +231,15 @@ export class ChatCompletionsClient implements ChatCompleter {
       const raw = await readSnippet(response);
       // 服務若在錯誤內容回顯金鑰，避免寫進日誌。
       const detail = apiKey ? raw.split(apiKey).join("***") : raw;
+      const hasImage = messages.some(
+        (m) => m.role === "user" && Array.isArray(m.content) && m.content.some((p) => p.type === "image_url"),
+      );
+      const isVisionUnsupported =
+        hasImage &&
+        response.status === 400 &&
+        /vision|image|multimodal|mmproj/i.test(detail);
       throw new LlmError(
-        "http",
+        isVisionUnsupported ? "vision_unsupported" : "http",
         `模型 API 回應 HTTP ${response.status}${detail ? `：${detail}` : ""}`,
         { status: response.status },
       );
@@ -226,7 +252,7 @@ export class ChatCompletionsClient implements ChatCompleter {
     }
   }
 
-  async complete(messages: ChatMessage[]): Promise<string> {
+  async complete(messages: readonly LlmMessage[]): Promise<string> {
     const payload = await this.request(messages);
     const turn = extractTurn(payload, false);
     if (turn.type !== "text") {

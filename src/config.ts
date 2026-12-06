@@ -59,6 +59,13 @@ export interface ToolsConfig {
   search: WebSearchConfig | null;
 }
 
+export interface VisionConfig {
+  enabled: boolean;
+  maxImages: number;
+  maxImageBytes: number;
+  downloadTimeoutMs: number;
+}
+
 export interface AppConfig {
   llm: LlmConfig;
   personaPath: string;
@@ -70,6 +77,7 @@ export interface AppConfig {
   memory: { enabled: boolean; autoExtract: boolean; ttlDays: number };
   archive: { enabled: boolean; maxBackfill: number };
   tools: ToolsConfig;
+  vision: VisionConfig;
 }
 
 export interface DiscordConfig {
@@ -216,6 +224,12 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
   const rawDbPath = env.DB_PATH?.trim() || "data/dafeiyu.sqlite";
   const dbPath = rawDbPath === ":memory:" ? ":memory:" : resolvePersonaPath(rawDbPath);
   const tools = loadToolsConfig(env);
+  const vision: VisionConfig = {
+    enabled: readBool(env, "VISION_ENABLED", false),
+    maxImages: readInt(env, "VISION_MAX_IMAGES", 2, 1, 4),
+    maxImageBytes: readInt(env, "VISION_MAX_IMAGE_MB", 5, 1, 20) * 1024 * 1024,
+    downloadTimeoutMs: readInt(env, "VISION_DOWNLOAD_TIMEOUT_MS", 15000, 1000, 60000),
+  };
 
   return {
     llm: {
@@ -243,6 +257,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
       maxBackfill: readInt(env, "ARCHIVE_MAX_BACKFILL", 2000, 0, 50000),
     },
     tools,
+    vision,
   };
 }
 

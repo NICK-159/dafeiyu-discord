@@ -16,11 +16,18 @@ import {
 } from "./archive.js";
 import type { AutoMemoryExtractor } from "./auto-memory.js";
 import { describeError, type Replier } from "./chat.js";
+import type { VisionConfig } from "./config.js";
 import type { ChatMessage } from "./llm.js";
 import { MemoryError } from "./memory-errors.js";
 import type { MemberPublicFacts, MemoryFact, MemoryStore } from "./memory.js";
 import type { RagQueryPlan } from "./rag.js";
 import { formatPersonalMemoryReference, sanitizeMentions, splitMessage } from "./text.js";
+import {
+  collectDiscordImages,
+  isImageLikeAttachment,
+  type AttachmentCandidate,
+  type ImageInput,
+} from "./vision.js";
 
 const TYPING_REFRESH_MS = 8000;
 const DEFAULT_USER_COOLDOWN_MS = 3000;
@@ -30,6 +37,7 @@ const BACKFILL_PAGE_SIZE = 100;
 const BACKFILL_DELAY_MS = 300;
 const MAX_REFERENCED_SNIPPET = 120;
 const EMPTY_MENTION_TEXT = "（對方只標記了你，沒有說任何內容）";
+const IMAGE_ONLY_PROMPT = "（對方傳了圖片，請根據實際圖片內容自然回應）";
 
 /** 任何情況下都不允許機器人回覆造成標記通知。 */
 export const NO_PINGS: MessageMentionOptions = { parse: [], repliedUser: false };
@@ -329,6 +337,22 @@ export interface DiscordBotOptions {
     userText: string,
     recentHistory: readonly ChatMessage[],
   ) => Promise<RagQueryPlan>;
+  /** 圖片理解設定（共用同一文字模型；未設定或 enabled=false 時不讀取圖片）。 */
+  vision?: VisionConfig;
+}
+
+function extractAttachments(msg: Message | null | undefined): AttachmentCandidate[] {
+  if (!msg?.attachments?.size) return [];
+  const list: AttachmentCandidate[] = [];
+  for (const att of msg.attachments.values()) {
+    list.push({
+      url: att.url,
+      name: att.name,
+      contentType: att.contentType,
+      size: att.size,
+    });
+  }
+  return list;
 }
 
 function toArchivedMessage(
@@ -506,9 +530,7 @@ async function handleMessage(
   const channel = message.channel;
   if (!channel.isSendable()) return;
 
-  const baseText =
-    cleanContent(stripBotMention(message.content, botId, botRoleId), channel).trim() ||
-    EMPTY_MENTION_TEXT;
+  const rawBaseText = cleanContent(stripBotMention(message.content, botId, botRoleId), channel).trim();
   const speaker = message.member?.displayName ?? message.author.displayName;
 
   const sendTyping = (): void => {
@@ -516,6 +538,43 @@ async function handleMessage(
   };
   sendTyping();
   const typingTimer = setInterval(sendTyping, TYPING_REFRESH_MS);
+
+  // 0. 檢查本次訊息及被回覆訊息的圖片附件（嚴格限制來源、格式、大小、張數與下載逾時）。
+  const referenced = await getReference();
+  const primaryAttachments = extractAttachments(message);
+  const referencedAttachments = extractAttachments(referenced);
+  const hasAnyImageAttachment = [...primaryAttachments, ...referencedAttachments].some(isImageLikeAttachment);
+
+  let images: ImageInput[] = [];
+  let imageNoticeSuffix = "";
+  let baseText = rawBaseText || EMPTY_MENTION_TEXT;
+
+  if (hasAnyImageAttachment) {
+    if (options.vision?.enabled) {
+      const collected = await collectDiscordImages(primaryAttachments, referencedAttachments, options.vision);
+      images = collected.images;
+      if (images.length > 0) {
+        if (!rawBaseText) baseText = IMAGE_ONLY_PROMPT;
+        if (collected.notices.length > 0) {
+          imageNoticeSuffix = `\n（系統提示：${collected.notices.join("；")}，請只針對實際看得到的圖片回答）`;
+        }
+      } else if (collected.notices.length > 0) {
+        if (!rawBaseText) {
+          clearInterval(typingTimer);
+          await message.reply({
+            content: sanitizeMentions(`沒辦法看這張圖：${collected.notices.join("；")}`),
+            allowedMentions: NO_PINGS,
+          });
+          return;
+        }
+        imageNoticeSuffix = `\n（系統提示：對方雖附了圖片但無法讀取：${collected.notices.join("；")}，請誠實說明看不到圖、勿猜測內容）`;
+      }
+    } else if (!rawBaseText) {
+      baseText = "（對方傳了圖片，但圖片理解功能目前未啟用，請誠實說明現在看不到圖）";
+    } else {
+      imageNoticeSuffix = "\n（系統提示：這則訊息附有圖片，但目前未啟用圖片理解，請勿假裝看過圖片）";
+    }
+  }
 
   // 1. 即時讀取頻道近期既有訊息，確保當下對話脈絡絕不漏接。
   let historyOverride: ChatMessage[] | undefined;
@@ -526,16 +585,20 @@ async function handleMessage(
     fetchedIds = new Set(fetched.keys());
     const resetAfter = resetTimestamps.get(message.channelId) ?? 0;
     historyOverride = buildChannelHistory(
-      [...fetched.values()].map((item) => ({
-        id: item.id,
-        createdTimestamp: item.createdTimestamp,
-        authorId: item.author.id,
-        authorIsBot: item.author.bot,
-        isWebhook: item.webhookId !== null,
-        isSystem: item.system,
-        speaker: item.member?.displayName ?? item.author.displayName,
-        content: cleanContent(stripBotMention(item.content, botId, botRoleId), channel),
-      })),
+      [...fetched.values()].map((item) => {
+        const cleaned = cleanContent(stripBotMention(item.content, botId, botRoleId), channel).trim();
+        const itemHasImage = extractAttachments(item).some(isImageLikeAttachment);
+        return {
+          id: item.id,
+          createdTimestamp: item.createdTimestamp,
+          authorId: item.author.id,
+          authorIsBot: item.author.bot,
+          isWebhook: item.webhookId !== null,
+          isSystem: item.system,
+          speaker: item.member?.displayName ?? item.author.displayName,
+          content: cleaned || (itemHasImage ? "[圖片]" : ""),
+        };
+      }),
       botId,
       resetAfter,
     );
@@ -547,8 +610,7 @@ async function handleMessage(
   }
 
   // 若回覆的是較早的訊息（不在剛抓的近期清單中），補上被回覆內容摘要。
-  let text = baseText;
-  const referenced = await getReference();
+  let text = `${baseText}${imageNoticeSuffix}`;
   if (referenced && (!fetchedIds || !fetchedIds.has(referenced.id))) {
     const refContent = cleanContent(stripBotMention(referenced.content, botId, botRoleId), channel)
       .replace(/\s+/g, " ")
@@ -556,7 +618,7 @@ async function handleMessage(
     if (refContent) {
       const refSpeaker = referenced.member?.displayName ?? referenced.author.displayName;
       const snippet = Array.from(refContent).slice(0, MAX_REFERENCED_SNIPPET).join("");
-      text = `（回覆 ${cleanSpeakerName(refSpeaker)}：「${snippet}」）\n${baseText}`;
+      text = `（回覆 ${cleanSpeakerName(refSpeaker)}：「${snippet}」）\n${text}`;
     }
   }
 
@@ -612,6 +674,7 @@ async function handleMessage(
       ...(archiveSnippets.length > 0 || memberMemories.length > 0
         ? { formatArchive: (maxTokens) => formatRagReference(archiveSnippets, memberMemories, maxTokens) }
         : {}),
+      ...(images.length > 0 ? { images } : {}),
     });
     repliedOk = true;
   } catch (error) {

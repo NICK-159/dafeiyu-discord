@@ -118,6 +118,10 @@ async function main(): Promise<void> {
     const searchLabel = config.tools.search ? `（聯網搜尋：${config.tools.search.provider}）` : "（未啟用聯網搜尋）";
     console.log(`[tool] 已啟用工具：${tools.names.join("、")}${searchLabel}`);
   }
+  if (config.vision.enabled) {
+    const maxMb = Math.round((config.vision.maxImageBytes / (1024 * 1024)) * 10) / 10;
+    console.log(`[vision] 圖片理解已啟用（最多 ${config.vision.maxImages} 張、單張上限 ${maxMb} MB，共用主模型）`);
+  }
 
   let client: Awaited<ReturnType<typeof startDiscordBot>>;
   try {
@@ -132,6 +136,7 @@ async function main(): Promise<void> {
       archiveMaxBackfill: config.archive.maxBackfill,
       planRag: (speaker, userText, recentHistory) =>
         planRagLookup(completer, speaker, userText, recentHistory, (task) => engine.enqueue(task)),
+      vision: config.vision,
       replier: engine,
     });
   } catch (error) {
