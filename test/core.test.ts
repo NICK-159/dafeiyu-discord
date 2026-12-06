@@ -1,0 +1,369 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  ChannelHistories,
+  ChatEngine,
+  QueueFullError,
+  SerialQueue,
+  describeError,
+} from "../src/chat.js";
+import { ChatCompletionsClient, LlmError, type ChatMessage } from "../src/llm.js";
+import {
+  estimateMessageTokens,
+  estimateTokens,
+  sanitizeMentions,
+  splitMessage,
+  truncateToTokens,
+} from "../src/text.js";
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("estimateTokens 以 UTF-8 位元組保守估計", () => {
+  assert.equal(estimateTokens(""), 0);
+  assert.equal(estimateTokens("abcd"), 4);
+  assert.equal(estimateTokens("你好"), 6);
+});
+
+test("truncateToTokens 不會切開代理對", () => {
+  const out = truncateToTokens("😀".repeat(10), 4);
+  assert.equal(out, "😀");
+  assert.ok(out.isWellFormed());
+  assert.equal(truncateToTokens("短字串", 100), "短字串");
+  assert.equal(truncateToTokens("字", 0), "");
+});
+
+test("splitMessage：短文字、空字串", () => {
+  assert.deepEqual(splitMessage("哈囉"), ["哈囉"]);
+  assert.deepEqual(splitMessage("   "), []);
+});
+
+test("splitMessage：長文字每段不超過 Discord 上限 2000 且內容完整", () => {
+  const text = "好".repeat(4500);
+  const chunks = splitMessage(text);
+  assert.ok(chunks.length >= 3);
+  for (const chunk of chunks) assert.ok(chunk.length <= 2000);
+  assert.equal(chunks[0]!.length, 2000);
+  assert.equal(chunks.join(""), text);
+});
+
+test("splitMessage：不拆開表情符號代理對", () => {
+  const text = "a".repeat(1999) + "😀" + "b";
+  const chunks = splitMessage(text);
+  assert.equal(chunks.length, 2);
+  assert.equal(chunks[0], "a".repeat(1999));
+  assert.equal(chunks[1], "😀b");
+  for (const chunk of chunks) assert.ok(chunk.isWellFormed());
+});
+
+test("splitMessage：優先在換行處切開", () => {
+  const text = "a".repeat(1000) + "\n" + "b".repeat(1500);
+  assert.deepEqual(splitMessage(text), ["a".repeat(1000), "b".repeat(1500)]);
+});
+
+test("splitMessage：連續表情符號每段都格式正確", () => {
+  const chunks = splitMessage("😀".repeat(3000), 1900);
+  for (const chunk of chunks) {
+    assert.ok(chunk.length <= 1900);
+    assert.ok(chunk.isWellFormed());
+  }
+  assert.equal(chunks.join(""), "😀".repeat(3000));
+});
+
+test("sanitizeMentions 破壞 @everyone 與 @here", () => {
+  const out = sanitizeMentions("@everyone 和 @HERE 你好");
+  assert.ok(!out.includes("@everyone"));
+  assert.ok(!/@here/i.test(out));
+});
+
+test("SerialQueue 依序執行且一次只跑一個", async () => {
+  const order: number[] = [];
+  const queue = new SerialQueue(10);
+  const job = (n: number, ms: number): Promise<number> =>
+    queue.enqueue(async () => {
+      order.push(n);
+      await sleep(ms);
+      order.push(-n);
+      return n;
+    });
+  const results = await Promise.all([job(1, 20), job(2, 1), job(3, 1)]);
+  assert.deepEqual(results, [1, 2, 3]);
+  assert.deepEqual(order, [1, -1, 2, -2, 3, -3]);
+});
+
+test("SerialQueue 任務失敗後仍可繼續處理", async () => {
+  const queue = new SerialQueue(5);
+  const failing = queue.enqueue(async () => {
+    throw new Error("boom");
+  });
+  const ok = queue.enqueue(async () => "fine");
+  await assert.rejects(failing, /boom/);
+  assert.equal(await ok, "fine");
+  assert.equal(await queue.enqueue(async () => "again"), "again");
+  assert.equal(queue.size, 0);
+});
+
+test("SerialQueue 有上限，滿了會拒絕", async () => {
+  const queue = new SerialQueue(1);
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const first = queue.enqueue(() => gate);
+  await assert.rejects(queue.enqueue(async () => 1), QueueFullError);
+  release();
+  await first;
+  assert.equal(await queue.enqueue(async () => 2), 2);
+});
+
+test("ChannelHistories 限制訊息數與頻道數", () => {
+  const histories = new ChannelHistories(4, 2);
+  for (let i = 0; i < 10; i++) {
+    histories.append("a", { role: "user", content: String(i) });
+  }
+  assert.deepEqual(
+    histories.get("a").map((m) => m.content),
+    ["6", "7", "8", "9"],
+  );
+  histories.append("b", { role: "user", content: "x" });
+  histories.append("c", { role: "user", content: "y" });
+  assert.equal(histories.channelCount, 2);
+  assert.deepEqual(histories.get("a"), []);
+  histories.clear("b");
+  assert.equal(histories.channelCount, 1);
+});
+
+class FakeCompleter {
+  calls: ChatMessage[][] = [];
+  active = 0;
+  maxActive = 0;
+
+  constructor(private readonly handler: (messages: ChatMessage[], n: number) => string | Promise<string>) {}
+
+  async complete(messages: ChatMessage[]): Promise<string> {
+    this.calls.push(messages);
+    this.active += 1;
+    this.maxActive = Math.max(this.maxActive, this.active);
+    try {
+      await sleep(5);
+      return await this.handler(messages, this.calls.length);
+    } finally {
+      this.active -= 1;
+    }
+  }
+}
+
+function makeEngine(completer: FakeCompleter, overrides: Partial<ConstructorParameters<typeof ChatEngine>[0]> = {}): ChatEngine {
+  return new ChatEngine({
+    persona: "你是大肥魚",
+    completer,
+    contextTokens: 1000,
+    maxOutputTokens: 200,
+    historyMaxMessages: 50,
+    queueMaxPending: 50,
+    ...overrides,
+  });
+}
+
+test("ChatEngine 提示詞不超過 token 預算且保留最新訊息", async () => {
+  const completer = new FakeCompleter(() => "回".repeat(40));
+  const engine = makeEngine(completer);
+  for (let i = 0; i < 15; i++) {
+    await engine.reply("c1", `第${i}則 ` + "字".repeat(100));
+  }
+  const budget = 1000 - 200 - 128;
+  for (const call of completer.calls) {
+    const total = call.reduce((sum, m) => sum + estimateMessageTokens(m.content), 0);
+    assert.ok(total <= budget, `預算 ${budget}，實際 ${total}`);
+  }
+  const last = completer.calls.at(-1)!;
+  assert.equal(last[0]!.role, "system");
+  assert.equal(last.at(-1)!.role, "user");
+  assert.match(last.at(-1)!.content, /第14則/);
+  assert.ok(last.length < 12, "舊訊息應被丟棄");
+  assert.notEqual(last[1]?.role, "assistant");
+});
+
+test("ChatEngine 過長的使用者輸入會被截斷到預算內", async () => {
+  const completer = new FakeCompleter(() => "好");
+  const engine = makeEngine(completer);
+  await engine.reply("c1", "長".repeat(5000));
+  const call = completer.calls[0]!;
+  const total = call.reduce((sum, m) => sum + estimateMessageTokens(m.content), 0);
+  assert.ok(total <= 1000 - 200 - 128);
+});
+
+test("ChatEngine 失敗不寫入歷史，且後續請求仍可處理", async () => {
+  const completer = new FakeCompleter((_messages, n) => {
+    if (n === 1) throw new LlmError("http", "壞掉了", { status: 500 });
+    return "成功";
+  });
+  const engine = makeEngine(completer);
+  await assert.rejects(engine.reply("c1", "壞掉的問題"), LlmError);
+  assert.equal(await engine.reply("c1", "第二個問題"), "成功");
+  const second = completer.calls[1]!;
+  assert.ok(!second.some((m) => m.content.includes("壞掉的問題")));
+});
+
+test("ChatEngine 跨頻道也全域序列執行", async () => {
+  const completer = new FakeCompleter((_m, n) => `回覆${n}`);
+  const engine = makeEngine(completer);
+  const results = await Promise.all([
+    engine.reply("a", "一"),
+    engine.reply("b", "二"),
+    engine.reply("c", "三"),
+  ]);
+  assert.deepEqual(results, ["回覆1", "回覆2", "回覆3"]);
+  assert.equal(completer.maxActive, 1);
+});
+
+test("ChatEngine 佇列已滿時回報 QueueFullError，resetChannel 清除歷史", async () => {
+  const completer = new FakeCompleter(() => "好");
+  const engine = makeEngine(completer, { queueMaxPending: 1 });
+  const settled = await Promise.allSettled([engine.reply("a", "一"), engine.reply("a", "二")]);
+  assert.equal(settled[0]!.status, "fulfilled");
+  assert.equal(settled[1]!.status, "rejected");
+  assert.ok((settled[1] as PromiseRejectedResult).reason instanceof QueueFullError);
+
+  engine.resetChannel("a");
+  await engine.reply("a", "三");
+  assert.equal(completer.calls.at(-1)!.length, 2);
+});
+
+test("ChatEngine 預算不足時於建構階段報錯", () => {
+  const completer = new FakeCompleter(() => "x");
+  assert.throws(() => makeEngine(completer, { persona: "長".repeat(2000) }), RangeError);
+});
+
+const clientConfig = {
+  apiUrl: "https://llm.example.test/v1/chat/completions",
+  model: "test-model",
+  apiKey: undefined,
+  timeoutMs: 1000,
+  maxOutputTokens: 128,
+  temperature: 0.5,
+};
+
+const jsonResponse = (body: unknown, status = 200): Response =>
+  new Response(typeof body === "string" ? body : JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
+const asFetch = (fn: (url: string, init: RequestInit) => Promise<Response>): typeof fetch =>
+  fn as unknown as typeof fetch;
+
+test("ChatCompletionsClient 送出正確請求並解析內容、移除思考區塊", async () => {
+  let captured: { url: string; headers: Headers; body: Record<string, unknown> } | undefined;
+  const client = new ChatCompletionsClient(
+    clientConfig,
+    asFetch(async (url, init) => {
+      captured = {
+        url,
+        headers: new Headers(init.headers),
+        body: JSON.parse(String(init.body)) as Record<string, unknown>,
+      };
+      return jsonResponse({ choices: [{ message: { content: "<think>先想一下</think>哈囉！" } }] });
+    }),
+  );
+  const answer = await client.complete([{ role: "user", content: "嗨" }]);
+  assert.equal(answer, "哈囉！");
+  assert.equal(captured!.url, clientConfig.apiUrl);
+  assert.equal(captured!.headers.has("authorization"), false);
+  assert.equal(captured!.body.model, "test-model");
+  assert.equal(captured!.body.stream, false);
+  assert.equal(captured!.body.max_tokens, 128);
+});
+
+test("ChatCompletionsClient：設定 API 金鑰時送出 Bearer 認證，錯誤訊息不含金鑰", async () => {
+  const apiKey = "sk-test-not-real-0123456789";
+  let authorization: string | null = null;
+  const ok = new ChatCompletionsClient(
+    { ...clientConfig, apiKey },
+    asFetch(async (_url, init) => {
+      authorization = new Headers(init.headers).get("authorization");
+      return jsonResponse({ choices: [{ message: { content: "好" } }] });
+    }),
+  );
+  assert.equal(await ok.complete([]), "好");
+  assert.equal(authorization, `Bearer ${apiKey}`);
+
+  const echo = new ChatCompletionsClient(
+    { ...clientConfig, apiKey },
+    asFetch(async () => jsonResponse(`invalid key ${apiKey}`, 401)),
+  );
+  await assert.rejects(echo.complete([]), (error: unknown) => {
+    assert.ok(error instanceof LlmError);
+    assert.equal(error.status, 401);
+    assert.ok(!error.message.includes(apiKey));
+    return true;
+  });
+});
+
+test("ChatCompletionsClient：HTTP 錯誤", async () => {
+  const client = new ChatCompletionsClient(clientConfig, asFetch(async () => jsonResponse("伺服器忙碌", 503)));
+  await assert.rejects(client.complete([]), (error: unknown) => {
+    assert.ok(error instanceof LlmError);
+    assert.equal(error.kind, "http");
+    assert.equal(error.status, 503);
+    return true;
+  });
+});
+
+test("ChatCompletionsClient：連線失敗", async () => {
+  const client = new ChatCompletionsClient(
+    clientConfig,
+    asFetch(async () => {
+      throw new TypeError("fetch failed");
+    }),
+  );
+  await assert.rejects(
+    client.complete([]),
+    (error: unknown) => error instanceof LlmError && error.kind === "network",
+  );
+});
+
+test("ChatCompletionsClient：逾時", async () => {
+  const client = new ChatCompletionsClient(
+    { ...clientConfig, timeoutMs: 30 },
+    asFetch(
+      (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        }),
+    ),
+  );
+  await assert.rejects(
+    client.complete([]),
+    (error: unknown) => error instanceof LlmError && error.kind === "timeout",
+  );
+});
+
+test("ChatCompletionsClient：無效 JSON 與空內容", async () => {
+  const bad = new ChatCompletionsClient(clientConfig, asFetch(async () => jsonResponse("不是 JSON")));
+  await assert.rejects(
+    bad.complete([]),
+    (error: unknown) => error instanceof LlmError && error.kind === "invalid_response",
+  );
+
+  const missing = new ChatCompletionsClient(clientConfig, asFetch(async () => jsonResponse({ nope: true })));
+  await assert.rejects(
+    missing.complete([]),
+    (error: unknown) => error instanceof LlmError && error.kind === "invalid_response",
+  );
+
+  const empty = new ChatCompletionsClient(
+    clientConfig,
+    asFetch(async () => jsonResponse({ choices: [{ message: { content: "<think>只有思考</think>" } }] })),
+  );
+  await assert.rejects(
+    empty.complete([]),
+    (error: unknown) => error instanceof LlmError && error.kind === "empty",
+  );
+});
+
+test("describeError 回傳繁體中文友善訊息", () => {
+  assert.match(describeError(new LlmError("timeout", "x")), /逾時/);
+  assert.match(describeError(new QueueFullError()), /排隊/);
+  assert.match(describeError(new Error("內部細節 secret")), /稍後再試/);
+  assert.ok(!describeError(new Error("內部細節 secret")).includes("secret"));
+});

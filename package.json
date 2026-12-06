@@ -1,0 +1,30 @@
+{
+  "name": "dafeiyu-discord",
+  "version": "0.1.0",
+  "private": true,
+  "description": "大肥魚：使用 OpenAI 相容 Chat Completions API 的 Discord AI 聊天機器人",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prestart": "npm run build",
+    "start": "node dist/main.js",
+    "dev": "tsx src/main.ts",
+    "chat": "tsx src/main.ts --cli",
+    "prechat:dist": "npm run build",
+    "chat:dist": "node dist/main.js --cli",
+    "test": "tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "discord.js": "^14.19.0",
+    "dotenv": "^17.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.8.0"
+  }
+}
