@@ -19,7 +19,9 @@ import {
   matchWakeWord,
 } from "../src/voice/voice-chat.js";
 import {
+  FadeablePcmStream,
   PCM_BYTES_PER_SECOND,
+  PCM_FRAME_BYTES,
   PcmSegmentCollector,
   generateTestTonePcm,
   type VoiceController,
@@ -68,6 +70,57 @@ test("PcmSegmentCollector 過濾過短雜音、精確計時並限制單段最大
   assert.ok(merged);
   assert.equal(merged.length, PCM_BYTES_PER_SECOND * 2);
   assert.equal(bounded.durationMs, 2000);
+});
+
+test("FadeablePcmStream 插話中斷時平滑淡出至零並補靜音收尾幀，避免爆音截斷", async () => {
+  // 產生 1 秒固定振幅（約 16000）方波/恆定值 PCM，方便精確驗證淡入淡出包絡
+  const oneSec = Buffer.alloc(PCM_BYTES_PER_SECOND);
+  for (let i = 0; i < oneSec.length; i += 2) {
+    oneSec.writeInt16LE(16000, i);
+  }
+
+  const stream = new FadeablePcmStream(oneSec, {
+    fadeInMs: 5,
+    interruptFadeOutMs: 60,
+    trailingSilenceFrames: 3,
+  });
+
+  const chunks: Buffer[] = [];
+  let frameIndex = 0;
+  for await (const chunk of stream) {
+    chunks.push(chunk as Buffer);
+    frameIndex += 1;
+    if (frameIndex === 5) {
+      // 播了 100ms 後模擬插話中斷
+      stream.fadeOutAndEnd();
+    }
+  }
+
+  const combined = Buffer.concat(chunks);
+  // 應提早結束（5 幀原音 + 最多 1 幀高水位緩衝 + 3 幀淡出 + 3 幀靜音 = 遠小於 1 秒 50 幀）
+  assert.ok(combined.length < oneSec.length / 2, "中斷後不應繼續播完整段 1 秒音訊");
+
+  // 驗證開頭第 1 個樣本已淡入從 0 起步
+  assert.equal(combined.readInt16LE(0), 0);
+
+  // 驗證結尾 3 幀（60ms）全為純靜音 0，供 Discord Opus 編解碼器平滑收口
+  const silenceBytes = PCM_FRAME_BYTES * 3;
+  const tailSilence = combined.subarray(combined.length - silenceBytes);
+  let tailMaxAbs = 0;
+  for (let i = 0; i < tailSilence.length; i += 2) {
+    const v = Math.abs(tailSilence.readInt16LE(i));
+    if (v > tailMaxAbs) tailMaxAbs = v;
+  }
+  assert.equal(tailMaxAbs, 0, "結尾 3 幀應全為純靜音 0");
+
+  // 驗證靜音前最後 60ms 的淡出區振幅由高平滑遞減至接近 0
+  const fadeZone = combined.subarray(combined.length - silenceBytes - PCM_FRAME_BYTES * 3, combined.length - silenceBytes);
+  const fadeStartSample = Math.abs(fadeZone.readInt16LE(0));
+  const fadeMidSample = Math.abs(fadeZone.readInt16LE(Math.floor(fadeZone.length / 2) & ~3));
+  const fadeEndSample = Math.abs(fadeZone.readInt16LE(fadeZone.length - 4));
+  assert.ok(fadeStartSample > 12000, `淡出起點應維持原音量附近，實得 ${fadeStartSample}`);
+  assert.ok(fadeMidSample < fadeStartSample && fadeMidSample > fadeEndSample, "淡出中段應平滑遞減");
+  assert.ok(fadeEndSample < 500, `淡出尾端應趨近 0，實得 ${fadeEndSample}`);
 });
 
 test("handleSlashCommand 處理 /join、/leave、/stop、/voice-test（白名單與 Ephemeral 強制隔離）", async () => {

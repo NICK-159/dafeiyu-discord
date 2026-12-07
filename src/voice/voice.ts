@@ -23,6 +23,12 @@ export const PCM_BYTES_PER_SECOND = PCM_SAMPLE_RATE * PCM_CHANNELS * PCM_BYTES_P
 const CONNECT_TIMEOUT_MS = 15000;
 const RECONNECT_GRACE_MS = 5000;
 const MIN_SPEECH_DURATION_MS = 250;
+/** 單幀 20ms PCM（960 frames × 2ch × 2 bytes = 3840 bytes），對應 Discord Opus 幀長。 */
+export const PCM_FRAME_BYTES = 960 * PCM_CHANNELS * PCM_BYTES_PER_SAMPLE;
+const DEFAULT_FADE_IN_MS = 5;
+const DEFAULT_NORMAL_FADE_OUT_MS = 8;
+const DEFAULT_INTERRUPT_FADE_OUT_MS = 60;
+const DEFAULT_TRAILING_SILENCE_FRAMES = 3; // 60ms 純靜音收尾，避免 Discord Opus PLC 卡住爆音
 
 export interface VoiceSegment {
   guildId: string;
@@ -138,6 +144,135 @@ export class PcmSegmentCollector {
   }
 }
 
+/**
+ * 可即時平滑淡出的 48kHz / 16-bit LE / stereo PCM 串流：
+ * - 逐 20ms 幀送出（高水位僅 1 幀），插話中斷幾乎零延遲生效
+ * - 起音 5ms 淡入、正常句尾 8ms 淡出，消除起止爆音（click/pop）
+ * - 呼叫 fadeOutAndEnd() 時以 60ms 餘弦曲線平滑淡出並補 60ms 全靜音自然結束，避免 Discord Opus PLC 卡頓爆音
+ */
+export class FadeablePcmStream extends Readable {
+  private offset = 0;
+  private fadingOut = false;
+  private fadeOutBytesSent = 0;
+  private trailingSilenceLeft: number;
+  private readonly fadeInBytes: number;
+  private readonly normalFadeOutBytes: number;
+  private readonly interruptFadeOutBytes: number;
+
+  constructor(
+    private readonly pcm: Buffer,
+    options: {
+      fadeInMs?: number;
+      normalFadeOutMs?: number;
+      interruptFadeOutMs?: number;
+      trailingSilenceFrames?: number;
+    } = {},
+  ) {
+    super({ highWaterMark: PCM_FRAME_BYTES });
+    const align4 = (ms: number): number =>
+      Math.max(0, Math.floor((ms / 1000) * PCM_BYTES_PER_SECOND) & ~3);
+    this.fadeInBytes = align4(options.fadeInMs ?? DEFAULT_FADE_IN_MS);
+    this.normalFadeOutBytes = align4(options.normalFadeOutMs ?? DEFAULT_NORMAL_FADE_OUT_MS);
+    this.interruptFadeOutBytes = Math.max(
+      4,
+      align4(options.interruptFadeOutMs ?? DEFAULT_INTERRUPT_FADE_OUT_MS),
+    );
+    this.trailingSilenceLeft = Math.max(
+      0,
+      options.trailingSilenceFrames ?? DEFAULT_TRAILING_SILENCE_FRAMES,
+    );
+  }
+
+  /** 觸發平滑淡出並於補完靜音收尾幀後自然結束（供插話或 /stop 呼叫）。 */
+  fadeOutAndEnd(): void {
+    if (this.destroyed || this.readableEnded) return;
+    this.fadingOut = true;
+  }
+
+  override _read(): void {
+    if (this.destroyed) return;
+
+    if (this.fadingOut) {
+      if (this.fadeOutBytesSent < this.interruptFadeOutBytes && this.offset < this.pcm.length) {
+        const remainingFade = this.interruptFadeOutBytes - this.fadeOutBytesSent;
+        const remainingPcm = this.pcm.length - this.offset;
+        const len = Math.min(PCM_FRAME_BYTES, remainingFade, remainingPcm) & ~3;
+        if (len > 0) {
+          const out = Buffer.allocUnsafe(len);
+          for (let i = 0; i < len; i += 4) {
+            const progress = (this.fadeOutBytesSent + i) / this.interruptFadeOutBytes;
+            // 餘弦平方曲線：起終斜率皆為 0，聽感最滑順無斷裂聲
+            const gain = 0.5 * (1 + Math.cos(Math.PI * Math.min(1, progress)));
+            const l = Math.round(this.pcm.readInt16LE(this.offset + i) * gain);
+            const r = Math.round(this.pcm.readInt16LE(this.offset + i + 2) * gain);
+            out.writeInt16LE(l, i);
+            out.writeInt16LE(r, i + 2);
+          }
+          this.offset += len;
+          this.fadeOutBytesSent += len;
+          this.push(out);
+          return;
+        }
+      }
+
+      if (this.trailingSilenceLeft > 0) {
+        this.trailingSilenceLeft -= 1;
+        this.push(Buffer.alloc(PCM_FRAME_BYTES));
+        return;
+      }
+      this.push(null);
+      return;
+    }
+
+    if (this.offset >= this.pcm.length) {
+      if (this.trailingSilenceLeft > 0) {
+        this.trailingSilenceLeft -= 1;
+        this.push(Buffer.alloc(PCM_FRAME_BYTES));
+        return;
+      }
+      this.push(null);
+      return;
+    }
+
+    const len = Math.min(PCM_FRAME_BYTES, this.pcm.length - this.offset) & ~3;
+    if (len <= 0) {
+      this.offset = this.pcm.length;
+      this.push(null);
+      return;
+    }
+
+    const startByte = this.offset;
+    const endByte = startByte + len;
+    const tailStart = Math.max(0, this.pcm.length - this.normalFadeOutBytes);
+    const needsFadeIn = this.fadeInBytes > 0 && startByte < this.fadeInBytes;
+    const needsFadeOut = this.normalFadeOutBytes > 0 && endByte > tailStart;
+
+    if (!needsFadeIn && !needsFadeOut) {
+      const slice = this.pcm.subarray(startByte, endByte);
+      this.offset = endByte;
+      this.push(slice);
+      return;
+    }
+
+    const out = Buffer.allocUnsafe(len);
+    for (let i = 0; i < len; i += 4) {
+      const pos = startByte + i;
+      let gain = 1;
+      if (needsFadeIn && pos < this.fadeInBytes) {
+        gain *= pos / this.fadeInBytes;
+      }
+      if (needsFadeOut && pos >= tailStart && this.normalFadeOutBytes > 0) {
+        const tailProgress = (pos - tailStart) / this.normalFadeOutBytes;
+        gain *= Math.max(0, 1 - tailProgress);
+      }
+      out.writeInt16LE(Math.round(this.pcm.readInt16LE(pos) * gain), i);
+      out.writeInt16LE(Math.round(this.pcm.readInt16LE(pos + 2) * gain), i + 2);
+    }
+    this.offset = endByte;
+    this.push(out);
+  }
+}
+
 interface GuildVoiceSession {
   guildId: string;
   channelId: string;
@@ -145,6 +280,7 @@ interface GuildVoiceSession {
   connection: VoiceConnection;
   player: AudioPlayer;
   playing: boolean;
+  activeStream: FadeablePcmStream | null;
   activeSpeakers: Set<string>;
   cleanupStreams: Set<() => void>;
   resolveSpeaker: (userId: string) => string;
@@ -224,6 +360,7 @@ export class DiscordVoiceManager implements VoiceController {
       connection,
       player,
       playing: false,
+      activeStream: null,
       activeSpeakers: new Set(),
       cleanupStreams: new Set(),
       resolveSpeaker: (userId) => guild.members.cache.get(userId)?.displayName ?? userId,
@@ -353,7 +490,7 @@ export class DiscordVoiceManager implements VoiceController {
     return true;
   }
 
-  /** 播放一段 48kHz / 16-bit LE / stereo PCM 並等待播完；若中止或連線離開會立即返回 false。 */
+  /** 播放一段 48kHz / 16-bit LE / stereo PCM 並等待播完；若中止或連線離開會立即返回 false，同時底層以 60ms 淡出自然收尾避免爆音。 */
   playPcmAndWait(guildId: string, pcm: Buffer, signal?: AbortSignal): Promise<boolean> {
     if (signal?.aborted) return Promise.resolve(false);
     const session = this.sessions.get(guildId);
@@ -361,12 +498,18 @@ export class DiscordVoiceManager implements VoiceController {
 
     return new Promise((resolve) => {
       let settled = false;
+      const stream = new FadeablePcmStream(pcm);
+      session.activeStream = stream;
+
       const done = (ok: boolean): void => {
         if (settled) return;
         settled = true;
         session.player.off(AudioPlayerStatus.Idle, onIdle);
         session.player.off("error", onError);
         signal?.removeEventListener("abort", onAbort);
+        if (session.activeStream === stream) {
+          session.activeStream = null;
+        }
         this.hooks.onPlaybackAudioEnd?.(guildId);
         resolve(ok);
       };
@@ -374,11 +517,8 @@ export class DiscordVoiceManager implements VoiceController {
       const onIdle = (): void => done(true);
       const onError = (): void => done(false);
       const onAbort = (): void => {
-        try {
-          session.player.stop(true);
-        } catch {
-          // 忽略
-        }
+        // 以平滑淡出＋靜音幀結束串流，不呼叫 stop(true) 硬砍，避免 Discord Opus PLC 爆音
+        stream.fadeOutAndEnd();
         done(false);
       };
 
@@ -386,7 +526,7 @@ export class DiscordVoiceManager implements VoiceController {
       session.player.once("error", onError);
       signal?.addEventListener("abort", onAbort, { once: true });
 
-      const resource = createAudioResource(Readable.from(pcm), { inputType: StreamType.Raw });
+      const resource = createAudioResource(stream, { inputType: StreamType.Raw });
       this.hooks.onPlaybackAudioStart?.(guildId, pcm);
       session.player.play(resource);
     });
@@ -399,7 +539,7 @@ export class DiscordVoiceManager implements VoiceController {
 
   playTestTone(guildId: string): boolean {
     const pcm = generateTestTonePcm();
-    const ok = this.playPcmStream(guildId, Readable.from(pcm));
+    const ok = this.playPcmStream(guildId, new FadeablePcmStream(pcm));
     if (ok) this.hooks.onPlaybackAudioStart?.(guildId, pcm);
     return ok;
   }
@@ -407,13 +547,19 @@ export class DiscordVoiceManager implements VoiceController {
   stopPlayback(guildId: string): boolean {
     const session = this.sessions.get(guildId);
     if (!session) return false;
-    session.player.stop(true);
+    if (session.activeStream) {
+      // 有可控 PCM 串流時走 60ms 平滑淡出＋靜音收尾，不硬切爆音
+      session.activeStream.fadeOutAndEnd();
+      session.activeStream = null;
+    } else {
+      // 其他情況使用溫和停止（stop(false) 會補 5 幀 Opus 靜音收尾）
+      session.player.stop(false);
+    }
     this.hooks.onPlaybackAudioEnd?.(guildId);
     if (session.playing) {
       session.playing = false;
       this.hooks.onPlaybackStateChange?.(guildId, false);
     }
-    this.hooks.onPlaybackAudioEnd?.(guildId);
     return true;
   }
 
@@ -483,6 +629,8 @@ export class DiscordVoiceManager implements VoiceController {
     }
     session.cleanupStreams.clear();
     session.activeSpeakers.clear();
+    session.activeStream?.destroy();
+    session.activeStream = null;
 
     try {
       session.player.stop(true);
