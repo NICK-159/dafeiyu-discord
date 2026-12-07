@@ -174,6 +174,7 @@ export interface VoiceChatPipelineOptions {
   now?: () => number;
   onOverlayEvent?: (event: OverlayUpdate) => void;
   getGuildPersonaSection?: (guildId: string) => string | undefined;
+  getActivityContext?: (guildId: string, channelId: string) => string | undefined;
   /** 取得同伺服器剛才文字頻道的近期對話與暫存貼圖脈絡（選填）。 */
   getRecentTextContext?: (guildId: string, voiceText: string) => VoiceTextBridgeContext;
   onLog?: (message: string) => void;
@@ -461,7 +462,9 @@ export class VoiceChatPipeline {
       const ambientNote = this.consumeAmbientNote(state);
       const textBridge = this.options.getRecentTextContext?.(guildId, batch.combinedText) ?? {};
       const extraSystemPrompt =
-        [guildPersonaSection, ambientNote, textBridge.systemNote].filter(Boolean).join("\n\n") ||
+        [guildPersonaSection, ambientNote, textBridge.systemNote,
+          this.options.getActivityContext?.(guildId, batch.channelId),
+        ].filter(Boolean).join("\n\n") ||
         undefined;
       answer = await replier.reply(
         `voice:${batch.channelId}`,

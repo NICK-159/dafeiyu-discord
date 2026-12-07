@@ -158,6 +158,7 @@ export interface AppConfig {
 
 export interface DiscordConfig {
   token: string;
+  activityAwarenessEnabled: boolean;
   allowedChannels: ReadonlySet<string>;
   userCooldownMs: number;
 }
@@ -517,6 +518,7 @@ export function loadDiscordConfig(env: Env = process.env): DiscordConfig {
   }
   return {
     token,
+    activityAwarenessEnabled: readBool(env, "DISCORD_ACTIVITY_AWARENESS_ENABLED", false),
     allowedChannels,
     userCooldownMs: readInt(env, "USER_COOLDOWN_MS", 3000, 0, 60000),
   };

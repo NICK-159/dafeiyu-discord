@@ -10,6 +10,7 @@ import {
 } from "./config.js";
 import { ChatCompletionsClient } from "./core/llm.js";
 import { GuildPersonaStore } from "./discord/guild-persona.js";
+import { getChannelActivityContext } from "./discord/activity.js";
 import {
   ChannelDiaryStore,
   ChannelDiaryWriter,
@@ -241,6 +242,11 @@ async function main(): Promise<void> {
         wakeWords: config.voice.wakeWords,
         ...(onVoiceOverlayEvent ? { onOverlayEvent: onVoiceOverlayEvent } : {}),
         getGuildPersonaSection: (guildId) => guildPersonaStore.getPromptSection(guildId),
+        getActivityContext: (guildId, channelId) => {
+          if (!discordConfig.activityAwarenessEnabled) return undefined;
+          const guild = client?.guilds.cache.get(guildId);
+          return guild ? getChannelActivityContext(guild, channelId) : undefined;
+        },
         getRecentTextContext: (guildId, voiceText) => recentTextBridge.getContextForVoice(guildId, voiceText),
       });
       voice.setHooks({
@@ -295,6 +301,7 @@ async function main(): Promise<void> {
   try {
     client = await startDiscordBot({
       token: discordConfig.token,
+      activityAwarenessEnabled: discordConfig.activityAwarenessEnabled,
       allowedChannels: discordConfig.allowedChannels,
       userCooldownMs: discordConfig.userCooldownMs,
       historyMaxMessages: config.historyMaxMessages,

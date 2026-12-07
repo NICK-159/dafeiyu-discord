@@ -46,6 +46,7 @@ import {
 import type { VoiceChatPipeline } from "../voice/voice-chat.js";
 import type { VoiceController } from "../voice/voice.js";
 import type { VtsAdapter } from "../live2d/vts.js";
+import { activityIntents, getChannelActivityContext } from "./activity.js";
 
 const TYPING_REFRESH_MS = 8000;
 const DEFAULT_USER_COOLDOWN_MS = 3000;
@@ -714,6 +715,7 @@ export async function handleSlashCommand(
 
 export interface DiscordBotOptions {
   token: string;
+  activityAwarenessEnabled?: boolean;
   allowedChannels: ReadonlySet<string>;
   replier: Replier;
   userCooldownMs?: number;
@@ -1140,7 +1142,10 @@ async function handleMessage(
       })
     : undefined;
   const extraSystemPrompt =
-    [guildPersonaSection, livenessSection].filter(Boolean).join("\n\n") || undefined;
+    [guildPersonaSection, livenessSection,
+      options.activityAwarenessEnabled && message.guild
+        ? getChannelActivityContext(message.guild, message.channelId) : undefined,
+    ].filter(Boolean).join("\n\n") || undefined;
 
   // 語音頻道進行中時，文字頻道僅做純文字回覆（不碰 Live2D 提示／姿態／表情，也絕不推 OBS 字幕）
   const voiceActiveNow = options.isVoiceActive?.() ?? false;
@@ -1271,6 +1276,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
+    ...activityIntents(options.activityAwarenessEnabled === true),
     ...(options.voice ? [GatewayIntentBits.GuildVoiceStates] : []),
   ];
 

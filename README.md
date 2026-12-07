@@ -66,6 +66,7 @@ cp .env.example .env
 | `ARCHIVE_ENABLED` | Discord 是否將白名單頻道歷史存入資料庫供檢索 | `true` |
 | `ARCHIVE_MAX_BACKFILL` | 啟動時每頻道最多往回同步的既有訊息數（`0` 為全部同步） | `2000` |
 | `DISCORD_TOKEN` | 官方 Bot Token（僅 Discord 模式） | 無 |
+| `DISCORD_ACTIVITY_AWARENESS_ENABLED` | 將當前頻道可見成員的遊戲／螢幕分享狀態加入文字與語音回答；需先開啟 Presence Intent | `false` |
 | `ALLOWED_CHANNELS` | 允許的頻道 ID，逗號分隔（Discord 模式必填） | 無 |
 | `USER_COOLDOWN_MS` | 同一使用者在 Discord 重複觸發的冷卻時間（毫秒，`0` 為不限制） | `3000` |
 | `TOOLS_ENABLED` | 是否啟用模型工具呼叫（含目前日期時間與聯網搜尋） | `true` |
@@ -188,6 +189,7 @@ npm run chat:dist
 
 1. 到 Discord Developer Portal 建立應用程式與官方 Bot 帳號。
 2. 在 Bot 設定中啟用 **Message Content Intent**（特權 Intent）。
+   若要讀取遊戲狀態，另啟用 **Presence Intent**，並設定 `DISCORD_ACTIVITY_AWARENESS_ENABLED=true`。此選項與機器人自己的作息狀態設定分開。活動資料僅使用 Discord 當下快取，不另存活動歷史；未公開或尚未收到的狀態無法判定。若應用程式需要特權 Intent 核准，須先完成 Discord 的核准程序。
 3. 以 OAuth2 邀請機器人進伺服器，勾選 `bot` 與 `applications.commands`，權限至少需要：檢視頻道、傳送訊息、讀取訊息歷史（若啟用語音功能，另需勾選「連線」與「說話」）。
 4. 開啟 Discord 開發者模式，複製要開放的頻道 ID，填入 `.env` 的 `ALLOWED_CHANNELS`，並填入 `DISCORD_TOKEN`。
 5. 啟動：
@@ -199,6 +201,8 @@ npm run chat:dist
    自動建置後啟動 Discord 機器人。開發時可改用 `npm run dev`，直接執行原始碼。
 
 未設定 `ALLOWED_CHANNELS` 或 `DISCORD_TOKEN` 時，程式會直接中止並說明原因，不會登入。
+
+啟用活動感知後，`/join` 所在語音房的成員遊戲名稱、是否分享畫面或開啟攝影機，可成為語音回答的參考。**這不包含 Discord 直播影像**：正式 bot 的公開介面沒有提供訂閱他人 Go Live 畫面的方式，加入語音房不等於能觀看直播，也不能從遊戲狀態推斷實際分享內容。實際視覺問答仍使用成員貼入的圖片。此功能須經真實 Discord 驗收後，才能確認特定伺服器實際能收到哪些狀態。
 
 討論串有獨立的頻道 ID，需另外填入 `ALLOWED_CHANNELS`。多人對話會附上發言者的顯示名稱，協助模型辨認說話者。
 
