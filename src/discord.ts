@@ -1,8 +1,10 @@
 import {
+  ActivityType,
   Client,
   Events,
   GatewayIntentBits,
   MessageFlags,
+  PermissionFlagsBits,
   SlashCommandBuilder,
   cleanContent,
   type Message,
@@ -17,8 +19,19 @@ import {
 } from "./archive.js";
 import type { AutoMemoryExtractor } from "./auto-memory.js";
 import { describeError, type Replier } from "./chat.js";
-import type { VisionConfig } from "./config.js";
+import type { LivenessConfig, VisionConfig } from "./config.js";
+import { GuildPersonaError, type GuildPersonaStore } from "./guild-persona.js";
 import type { ChatMessage } from "./llm.js";
+import {
+  type ChannelDiaryStore,
+  type ChannelDiaryWriter,
+  type LivenessTracker,
+  computeBurstDelayMs,
+  getTaipeiSchedule,
+  matchesNameTrigger,
+  parseAndStripLivenessTags,
+  splitBurstMessages,
+} from "./liveness.js";
 import { MemoryError } from "./memory-errors.js";
 import type { MemberPublicFacts, MemoryFact, MemoryStore } from "./memory.js";
 import type { OverlayUpdate } from "./overlay.js";
@@ -137,6 +150,28 @@ const LIVE2D_COMMAND = new SlashCommandBuilder()
   )
   .toJSON();
 
+const PERSONA_COMMAND = new SlashCommandBuilder()
+  .setName("persona")
+  .setDescription("查看或設定本伺服器專屬的大肥魚風格補充（保留大肥魚核心，僅本人可見回覆）")
+  .addStringOption((opt) =>
+    opt
+      .setName("操作")
+      .setDescription("選擇操作（預設查看目前設定；直接填內容會視為設定）")
+      .setRequired(false)
+      .addChoices(
+        { name: "查看目前設定", value: "view" },
+        { name: "設定專屬風格補充（需管理伺服器權限）", value: "set" },
+        { name: "重設回預設大肥魚人設（需管理伺服器權限）", value: "reset" },
+      ),
+  )
+  .addStringOption((opt) =>
+    opt
+      .setName("內容")
+      .setDescription("疊加於本伺服器的大肥魚風格、語氣或群內背景（上限 800 字）")
+      .setRequired(false),
+  )
+  .toJSON();
+
 /** 記錄近期處理過的訊息 ID，避免重連重播導致重複回覆。 */
 export class RecentIdSet {
   private readonly ids = new Set<string>();
@@ -202,9 +237,11 @@ export interface TriggerContext {
   mentionsBot: boolean;
   /** 延遲計算，避免對不相關頻道發出多餘的 API 請求。 */
   isReplyToBot: () => Promise<boolean>;
+  /** 選填：未 @ 也未回覆時，是否因白名單內提到名字而自然插嘴。 */
+  matchesNameCall?: () => boolean;
 }
 
-/** 純函式：只有白名單伺服器頻道中，且被標記或被回覆的非機器人訊息才會觸發。 */
+/** 純函式：只有白名單伺服器頻道中，且被標記、被回覆或符合名字插嘴條件的非機器人訊息才會觸發。 */
 export async function shouldRespond(
   ctx: TriggerContext,
   allowedChannels: ReadonlySet<string>,
@@ -214,10 +251,11 @@ export async function shouldRespond(
   if (!allowedChannels.has(ctx.channelId)) return false;
   if (ctx.mentionsBot) return true;
   try {
-    return await ctx.isReplyToBot();
+    if (await ctx.isReplyToBot()) return true;
   } catch {
     return false;
   }
+  return ctx.matchesNameCall?.() === true;
 }
 
 /** 移除對機器人本人（或機器人專屬管理身分組）的標記。 */
@@ -289,6 +327,7 @@ export interface SlashCommandInteraction {
   channelId: string;
   userId: string;
   speaker?: string;
+  canManageGuild?: boolean;
   getStringOption(name: string): string | null;
   getMemberVoiceChannel?: () => Promise<VoiceBasedChannel | null>;
   deferReply?: (options: { flags: MessageFlags.Ephemeral }) => Promise<unknown>;
@@ -303,6 +342,7 @@ export async function handleSlashCommand(
   replier: Replier,
   options: {
     memoryStore?: MemoryStore | null;
+    guildPersonaStore?: GuildPersonaStore | null;
     voice?: VoiceController | null;
     voiceChat?: Pick<VoiceChatPipeline, "cancelGuild" | "previewVoices"> | null;
     vts?: Pick<
@@ -326,6 +366,7 @@ export async function handleSlashCommand(
     "voice-test",
     "voice-preview",
     "live2d",
+    "persona",
   ]);
   if (!supported.has(commandName)) return;
 
@@ -540,6 +581,75 @@ export async function handleSlashCommand(
     return;
   }
 
+  if (commandName === "persona") {
+    const guildPersona = options.guildPersonaStore ?? null;
+    if (!guildPersona) {
+      await interaction.reply({
+        content: "目前未啟用伺服器專屬人設資料庫。",
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    const rawContent = interaction.getStringOption("內容")?.trim() ?? "";
+    const action = interaction.getStringOption("操作") ?? (rawContent ? "set" : "view");
+
+    if (action === "view") {
+      const current = guildPersona.get(interaction.guildId);
+      if (!current) {
+        await interaction.reply({
+          content:
+            "這個伺服器目前使用預設大肥魚人設，尚未設定專屬風格補充。\n管理員可用 `/persona 操作:設定 內容:<自訂風格或群內梗>` 新增（會疊加在大肥魚核心人設上）。",
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+      const actor = current.updatedBy ? `（最後更新：${current.updatedBy}）` : "";
+      await interaction.reply({
+        content: `這個伺服器目前的大肥魚風格補充${actor}：\n${current.prompt}`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (!interaction.canManageGuild) {
+      await interaction.reply({
+        content: "只有具備「管理伺服器」權限的成員才能修改或重設這個伺服器的大肥魚人設。",
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    if (action === "reset") {
+      const removed = guildPersona.clear(interaction.guildId);
+      await interaction.reply({
+        content: removed
+          ? "已重設這個伺服器的專屬風格補充，大肥魚已恢復純預設人設（立即生效）。"
+          : "這個伺服器原本就沒有設定專屬風格補充。",
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    try {
+      const saved = guildPersona.set(
+        interaction.guildId,
+        rawContent,
+        interaction.speaker ?? interaction.userId,
+      );
+      await interaction.reply({
+        content: `已更新這個伺服器的大肥魚專屬風格補充（${Array.from(saved.prompt).length} 字，疊加於大肥魚核心人設並立即生效）。`,
+        flags: MessageFlags.Ephemeral,
+      });
+    } catch (error) {
+      if (error instanceof GuildPersonaError) {
+        await interaction.reply({ content: error.message, flags: MessageFlags.Ephemeral });
+        return;
+      }
+      throw error;
+    }
+    return;
+  }
+
   const store = options.memoryStore ?? null;
   if (!store) {
     await interaction.reply({
@@ -626,6 +736,15 @@ export interface DiscordBotOptions {
   > | null;
   /** OBS 字幕疊加層推播（選填）。 */
   onOverlayEvent?: (event: OverlayUpdate) => void;
+  /** 活人感互動設定與狀態追蹤器（選填）。 */
+  liveness?: LivenessConfig;
+  livenessTracker?: LivenessTracker | null;
+  diaryStore?: ChannelDiaryStore | null;
+  diaryWriter?: ChannelDiaryWriter | null;
+  /** 各伺服器專屬人設補充資料庫（選填；以疊加模式保留大肥魚核心）。 */
+  guildPersonaStore?: GuildPersonaStore | null;
+  /** 選填：套用於偶發補話的文字轉換（例如轉台灣繁體）。 */
+  formatText?: (text: string) => string;
 }
 
 function extractAttachments(msg: Message | null | undefined): AttachmentCandidate[] {
@@ -807,6 +926,12 @@ async function handleMessage(
       channelId: message.channelId,
       mentionsBot,
       isReplyToBot: async () => (await getReference())?.author.id === botId,
+      matchesNameCall: () => {
+        const words = options.liveness?.nameTriggerWords ?? [];
+        if (words.length === 0) return false;
+        if (!matchesNameTrigger(message.content, words)) return false;
+        return options.livenessTracker ? options.livenessTracker.allowNameTrigger(message.channelId) : true;
+      },
     },
     options.allowedChannels,
   );
@@ -952,6 +1077,30 @@ async function handleMessage(
 
   let answer: string;
   let repliedOk = false;
+  let pendingReaction: string | undefined;
+  let pendingFollowup: string | undefined;
+
+  const livenessCfg = options.liveness;
+  const tracker = options.livenessTracker ?? null;
+  const recentDiaries =
+    livenessCfg?.diaryEnabled && options.diaryStore
+      ? options.diaryStore.listRecent(message.channelId, 2)
+      : [];
+  const guildPersonaSection =
+    message.guildId && options.guildPersonaStore
+      ? options.guildPersonaStore.getPromptSection(message.guildId)
+      : undefined;
+  const livenessSection = tracker
+    ? tracker.buildPromptSection(message.channelId, {
+        allowReact: livenessCfg?.reactionsEnabled ?? false,
+        allowFollowup: livenessCfg?.followupEnabled ?? false,
+        allowMood: livenessCfg?.moodEnabled ?? true,
+        recentDiaries,
+      })
+    : undefined;
+  const extraSystemPrompt =
+    [guildPersonaSection, livenessSection].filter(Boolean).join("\n\n") || undefined;
+
   options.onOverlayEvent?.({
     state: "thinking",
     speaker,
@@ -968,8 +1117,23 @@ async function handleMessage(
         ? { formatArchive: (maxTokens) => formatRagReference(archiveSnippets, memberMemories, maxTokens) }
         : {}),
       ...(images.length > 0 ? { images } : {}),
+      ...(extraSystemPrompt ? { extraSystemPrompt } : {}),
+      onRawReply: (rawReply) => {
+        const parsed = parseAndStripLivenessTags(rawReply);
+        if (parsed.reactionEmoji && livenessCfg?.reactionsEnabled) {
+          pendingReaction = parsed.reactionEmoji;
+        }
+        if (parsed.mood && tracker && livenessCfg?.moodEnabled !== false) {
+          tracker.setMood(message.channelId, parsed.mood);
+        }
+        if (parsed.followup && livenessCfg?.followupEnabled) {
+          pendingFollowup = parsed.followup;
+        }
+        return parsed.text;
+      },
     });
     repliedOk = true;
+    tracker?.recordInteraction(message.channelId);
     options.onOverlayEvent?.({
       state: "idle",
       speaker,
@@ -984,15 +1148,46 @@ async function handleMessage(
     clearInterval(typingTimer);
   }
 
-  const chunks = splitMessage(sanitizeMentions(answer));
+  // 若模型主動想點表情反應，順手對原訊息加上（靜默容錯不影響回覆）
+  if (repliedOk && pendingReaction) {
+    void message.react(pendingReaction).catch(() => undefined);
+  }
+
+  const sanitizedAnswer = sanitizeMentions(answer);
+  const rawParts =
+    repliedOk && livenessCfg?.burstReply ? splitBurstMessages(sanitizedAnswer) : [sanitizedAnswer];
+  const chunks = rawParts.flatMap((part) => splitMessage(part));
   const [first, ...rest] = chunks;
   if (first === undefined) return;
   await message.reply({ content: first, allowedMentions: NO_PINGS });
   for (const chunk of rest) {
+    if (livenessCfg?.burstReply) {
+      channel.sendTyping().catch(() => undefined);
+      await sleep(computeBurstDelayMs(chunk));
+    }
     await channel.send({ content: chunk, allowedMentions: NO_PINGS });
   }
 
-  // 回覆已送出後才在背景嘗試自動抽取記憶，不拖慢對話回應。
+  // 偶發「補話」：嚴格受每頻道冷卻時間限制，絕不洗頻
+  if (repliedOk && pendingFollowup && tracker?.consumeFollowupSlot(message.channelId)) {
+    const formattedFollowup = sanitizeMentions(
+      options.formatText ? options.formatText(pendingFollowup) : pendingFollowup,
+    ).trim();
+    if (formattedFollowup) {
+      void (async () => {
+        try {
+          await sleep(2600 + Math.floor(Math.random() * 1400));
+          channel.sendTyping().catch(() => undefined);
+          await sleep(850);
+          await channel.send({ content: formattedFollowup, allowedMentions: NO_PINGS });
+        } catch {
+          // 補話失敗靜默略過
+        }
+      })();
+    }
+  }
+
+  // 回覆已送出後才在背景嘗試自動抽取記憶與更新今日頻道小日記，不拖慢對話回應。
   if (repliedOk && options.autoMemory && message.guildId) {
     void options.autoMemory.schedule(
       guildMemoryScope(message.guildId),
@@ -1001,6 +1196,9 @@ async function handleMessage(
       baseText,
       answer,
     );
+  }
+  if (repliedOk && options.diaryWriter) {
+    options.diaryWriter.recordTurn(message.channelId, speaker, baseText, answer);
   }
 }
 
@@ -1015,6 +1213,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
   const slashCommands = [
     RESET_COMMAND,
     ...(options.memoryStore ? MEMORY_COMMANDS : []),
+    ...(options.guildPersonaStore ? [PERSONA_COMMAND] : []),
     ...(options.voice ? VOICE_COMMANDS : []),
     ...(options.vts ? [LIVE2D_COMMAND] : []),
   ];
@@ -1036,6 +1235,29 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
     console.log(
       `[discord] 已登入為 ${ready.user.tag}，允許頻道數：${options.allowedChannels.size}`,
     );
+
+    if (options.liveness?.presenceEnabled) {
+      const updatePresence = (): void => {
+        try {
+          const schedule = getTaipeiSchedule();
+          ready.user.setPresence({
+            status: "online",
+            activities: [
+              {
+                name: schedule.activity,
+                state: schedule.activity,
+                type: ActivityType.Custom,
+              },
+            ],
+          });
+        } catch {
+          // 忽略狀態更新失敗
+        }
+      };
+      updatePresence();
+      const presenceTimer = setInterval(updatePresence, 15 * 60 * 1000);
+      presenceTimer.unref?.();
+    }
     void Promise.all(
       ready.guilds.cache.map(async (guild) => {
         try {
@@ -1128,6 +1350,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
           interaction.member && "displayName" in interaction.member && typeof interaction.member.displayName === "string"
             ? interaction.member.displayName
             : interaction.user.displayName,
+        canManageGuild: interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) ?? false,
         getStringOption: (name) => interaction.options.getString(name),
         getMemberVoiceChannel: async () => {
           if (!interaction.guild) return null;
@@ -1148,6 +1371,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
       options.replier,
       {
         memoryStore: options.memoryStore ?? null,
+        guildPersonaStore: options.guildPersonaStore ?? null,
         voice: options.voice ?? null,
         voiceChat: options.voiceChat ?? null,
         vts: options.vts ?? null,

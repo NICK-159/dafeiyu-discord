@@ -98,6 +98,10 @@ export interface ReplyContext {
   historyOverride?: ChatMessage[];
   /** 本輪隨提問一起送出的圖片（不會把 base64 存進短期對話歷史）。 */
   images?: readonly ImageInput[];
+  /** 單次請求額外附加到 system prompt 尾端的動態脈絡（例如目前時間、心情、日記與 Discord 互動規則）。 */
+  extraSystemPrompt?: string;
+  /** 單次請求專用的原始回覆前處理（於寫入歷史與繁體轉換前執行，例如擷取 [react:...] 與 [followup:...]）。 */
+  onRawReply?: (rawReply: string) => string;
 }
 
 export interface Replier {
@@ -116,9 +120,9 @@ export interface ChatEngineOptions {
   maxChannels?: number;
   budgetPercentages?: BudgetPercentages;
   /** 每次組裝 prompt 時動態附加於 system prompt 尾端的補充段落（例如 Live2D 可用表情）。 */
-  getSystemPromptAddon?: () => string | undefined;
+  getSystemPromptAddon?: (channelId: string) => string | undefined;
   /** 在寫入歷史與繁體轉換前處理模型原始回覆（例如剝除內聯 Live2D 標籤並觸發動作）。 */
-  transformReply?: (rawReply: string) => string;
+  transformReply?: (rawReply: string, channelId: string) => string;
   formatReply?: (text: string) => string;
   tools?: ToolRegistry;
   maxToolRounds?: number;
@@ -139,8 +143,8 @@ export class ChatEngine implements Replier {
   private readonly systemTokens: number;
   private readonly toolOverheadTokens: number;
   private readonly budgetPercentages: BudgetPercentages;
-  private readonly getSystemPromptAddon: (() => string | undefined) | undefined;
-  private readonly transformReply: ((rawReply: string) => string) | undefined;
+  private readonly getSystemPromptAddon: ((channelId: string) => string | undefined) | undefined;
+  private readonly transformReply: ((rawReply: string, channelId: string) => string) | undefined;
   private readonly formatReply: ((text: string) => string) | undefined;
   private readonly tools: ToolRegistry | undefined;
   private readonly maxToolRounds: number;
@@ -187,7 +191,8 @@ export class ChatEngine implements Replier {
     return this.queue.enqueue(async () => {
       const { messages, historyUserMessage } = this.buildPrompt(channelId, userContent, context);
       const rawAnswer = await this.completeTurn(messages);
-      const transformed = this.transformReply ? this.transformReply(rawAnswer) : rawAnswer;
+      const afterContext = context?.onRawReply ? context.onRawReply(rawAnswer) : rawAnswer;
+      const transformed = this.transformReply ? this.transformReply(afterContext, channelId) : afterContext;
       const safeText = transformed.trim() || "……";
       const answer = this.formatReply ? this.formatReply(safeText) : safeText;
       this.histories.append(channelId, historyUserMessage);
@@ -263,11 +268,14 @@ export class ChatEngine implements Replier {
     context?: ReplyContext,
   ): { messages: LlmMessage[]; historyUserMessage: ChatMessage } {
     const images = context?.images ?? [];
-    const addon = this.getSystemPromptAddon?.()?.trim();
+    const addonParts = [
+      this.getSystemPromptAddon?.(channelId)?.trim(),
+      context?.extraSystemPrompt?.trim(),
+    ].filter((s): s is string => Boolean(s));
     let systemContent = this.persona;
     let systemTokens = this.systemTokens;
-    if (addon) {
-      const candidate = `${this.persona}\n\n${addon}`;
+    for (const part of addonParts) {
+      const candidate = `${systemContent}\n\n${part}`;
       const candidateTokens = estimateMessageTokens(candidate);
       if (this.promptBudget - candidateTokens - this.toolOverheadTokens >= MIN_DYNAMIC_TOKENS) {
         systemContent = candidate;

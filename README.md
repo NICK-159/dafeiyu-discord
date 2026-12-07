@@ -97,11 +97,22 @@ cp .env.example .env
 | `VTS_IDLE_MOTION` | 是否啟用待機自然呼吸微動與眨眼 | `true` |
 | `VTS_LIPSYNC_GAIN` | 語音驅動嘴型的靈敏度（0.5～15） | `7.5` |
 | `VTS_EXPRESSION_AUTO_RESET_MS` | 切換表情後自動淡出恢復預設的毫秒數（`0` 為停用自動恢復） | `18000` |
-| `VTS_EXPRESSIONS` | 選填，表情白名單與 `.exp3.json` 對應表（逗號分隔）；留空時自動同步模型全部表情與快捷鍵動作 | 留空（自動同步） |
+| `VTS_AUTO_DISCOVER` | 是否自動掃描目前模型的全部表情、動畫與操控注入系統提示詞（換模型自動重掃） | `true` |
+| `VTS_EXCLUDE_ACTIONS` | 選填，排除不想讓模型觸發的表情或快捷鍵關鍵字（逗號分隔） | 留空 |
+| `VTS_EXPRESSIONS` | 選填，表情中文別名與 `.exp3.json` 對應表（`VTS_AUTO_DISCOVER=false` 時作為嚴格白名單） | 留空 |
 | `OVERLAY_ENABLED` | 是否啟用 OBS 透明即時字幕與狀態疊加頁（本機 HTTP＋SSE，網址可附 `?scale=1.5`、`?font=56`、`?width=1600` 調整尺寸） | `false` |
 | `OVERLAY_HOST` | 疊加頁監聽位址（預設僅限本機存取） | `127.0.0.1` |
 | `OVERLAY_PORT` | 疊加頁監聽埠號（1024～65535） | `3030` |
 | `OVERLAY_FADE_MS` | 說完後字幕自動淡出毫秒數（1000～60000） | `6000` |
+| `DISCORD_BURST_REPLY` | 短篇文字回覆拆成 2～3 則短訊並搭配「正在輸入…」停頓（不拆程式碼區塊） | `true` |
+| `DISCORD_REACTIONS_ENABLED` | 允許模型偶爾對原訊息加上單一表情符號反應 | `true` |
+| `DISCORD_PRESENCE_ENABLED` | 依台灣時段自動同步 Discord 線上狀態與作息 | `true` |
+| `LIVENESS_MOOD_ENABLED` | 啟用頻道情緒慣性與心情延續 | `true` |
+| `DIARY_ENABLED` | 啟用每日頻道觀察小日記（背景閒置寫入資料庫） | `true` |
+| `FOLLOWUP_ENABLED` | 允許偶發補話（受每頻道冷卻保護） | `true` |
+| `FOLLOWUP_COOLDOWN_MS` | 偶發補話每頻道最小間隔（毫秒） | `300000` |
+| `NAME_TRIGGER_WORDS` | 白名單頻道中未標記也自動回嘴的稱呼詞（逗號分隔，留空停用） | `大肥魚,肥魚` |
+| `NAME_TRIGGER_COOLDOWN_MS` | 未標記名字插嘴的每頻道最小間隔（毫秒） | `45000` |
 
 環境變數優先於 `.env`。`.env` 固定從專案根目錄讀取，不受目前工作目錄影響。
 
@@ -198,6 +209,7 @@ npm run chat:dist
 - `/memories`：私密查看你已儲存的個人記憶。
 - `/forget`：刪除指定名稱的個人記憶。
 - `/forget-all`：刪除你在這個伺服器的全部個人記憶。
+- `/persona`：查看或設定這個伺服器專屬的大肥魚風格補充（疊加於預設大肥魚人設，修改與重設需具備「管理伺服器」權限，立即生效）。
 - `/join`：讓大肥魚加入你目前的語音頻道並播放測試提示音（啟用 `VOICE_ENABLED` 時可用）。
 - `/leave`：讓大肥魚離開目前語音頻道並釋放資源（啟用 `VOICE_ENABLED` 時可用）。
 - `/stop`：立刻停止目前的語音播放（啟用 `VOICE_ENABLED` 時可用）。

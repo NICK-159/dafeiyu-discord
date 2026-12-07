@@ -408,10 +408,10 @@ export function formatRagReference(
   const blocks: string[] = [];
 
   if (memberMemories.length > 0) {
-    const memberLines: string[] = ["[提及成員的公開頻道記憶]"];
+    const memberLines: string[] = ["[我對提及成員的公開頻道記憶印象]"];
     for (const member of memberMemories) {
-      const factText = member.facts.map((f) => `${f.key}=${f.value}`).join("；");
-      const line = `- ${member.speaker}：${factText}`;
+      const factText = member.facts.map((f) => `${f.key}是「${f.value}」`).join("，");
+      const line = `- 記得 ${member.speaker}：${factText}`;
       const candidate = header + [...blocks, [...memberLines, line].join("\n")].join("\n\n");
       if (estimateTokens(candidate) <= maxTokens) {
         memberLines.push(line);

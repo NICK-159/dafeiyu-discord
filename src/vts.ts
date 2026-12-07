@@ -371,7 +371,9 @@ export class VtsAdapter {
   private reqCounter = 0;
 
   private currentMouthOpen = 0;
+  private currentModelName = "";
   private readonly activeExpressions = new Set<string>();
+  private readonly initialActiveExpressions = new Set<string>();
   private cachedExpressions: VtsExpressionInfo[] = [];
   private cachedHotkeys: VtsHotkeyInfo[] = [];
   private expressionResetTimer: ReturnType<typeof setTimeout> | null = null;
@@ -465,8 +467,10 @@ export class VtsAdapter {
       this.socket = null;
       this.connected = false;
       this.authenticated = false;
+      this.currentModelName = "";
       this.cachedExpressions = [];
       this.cachedHotkeys = [];
+      this.initialActiveExpressions.clear();
       this.activeGesture = null;
       this.activityState = "idle";
       this.clearExpressionResetTimer();
@@ -510,6 +514,19 @@ export class VtsAdapter {
     } catch {
       return;
     }
+    if (payload.messageType === "ModelLoadedEvent") {
+      if (payload.data?.modelLoaded === true) {
+        const modelName =
+          typeof payload.data.modelName === "string" && payload.data.modelName.trim()
+            ? payload.data.modelName.trim()
+            : "新模型";
+        this.log(`偵測到切換 Live2D 模型「${modelName}」，重新同步表情與動作…`);
+        this.activeExpressions.clear();
+        void this.refreshCapabilities();
+      }
+      return;
+    }
+
     const reqId = typeof payload.requestID === "string" ? payload.requestID : "";
     const pending = this.pending.get(reqId);
     if (!pending) return;
@@ -627,8 +644,12 @@ export class VtsAdapter {
     if (this.options.config.idleMotion) {
       this.startIdleLoop();
     }
+    void this.sendRequest("EventSubscriptionRequest", {
+      eventName: "ModelLoadedEvent",
+      subscribe: true,
+    }).catch(() => undefined);
     void this.refreshCapabilities().then(() => {
-      // 若前一次異常中斷遺留白名單表情，連線完成時先歸位預設（不動非白名單配件）
+      // 若前一次異常中斷遺留白名單表情，連線完成時先歸位預設（不動非白名單配件與初始開啟服裝）
       if (Object.keys(this.options.config.expressions).length > 0) {
         void this.resetExpressions();
       }
@@ -1004,24 +1025,123 @@ export class VtsAdapter {
     return list;
   }
 
-  /** 連線後同步目前模型的表情與動作快捷鍵清單，供系統提示詞動態注入使用。 */
+  private isExcludedAction(nameOrFile: string): boolean {
+    const excludes = this.options.config.excludeActions ?? [];
+    if (excludes.length === 0) return false;
+    const normTarget = normalizeLabel(nameOrFile);
+    return excludes.some((kw) => {
+      const normKw = normalizeLabel(kw);
+      return normKw.length > 0 && normTarget.includes(normKw);
+    });
+  }
+
+  /** 連線後或切換模型時同步目前模型的名稱、表情與動作快捷鍵清單，供系統提示詞動態注入使用。 */
   async refreshCapabilities(): Promise<{ expressions: VtsExpressionInfo[]; hotkeys: VtsHotkeyInfo[] }> {
     if (!this.authenticated) return { expressions: [], hotkeys: [] };
-    const [expressions, hotkeys] = await Promise.all([
+    const [modelData, expressions, hotkeys] = await Promise.all([
+      this.sendRequest("CurrentModelRequest", {}).catch(() => ({})),
       this.listExpressions().catch(() => []),
       this.listHotkeys().catch(() => []),
     ]);
+    const modelName =
+      typeof (modelData as Record<string, unknown>).modelName === "string"
+        ? String((modelData as Record<string, unknown>).modelName).trim()
+        : "";
+    if (modelName) this.currentModelName = modelName;
+
     this.cachedExpressions = expressions;
     this.cachedHotkeys = hotkeys;
-    const whitelistCount = Object.keys(this.options.config.expressions).length;
-    if (whitelistCount > 0) {
-      this.log(
-        `已載入白名單表情 ${whitelistCount} 個（模型共 ${expressions.length} 個表情、${hotkeys.length} 個動作快捷鍵）`,
-      );
-    } else if (expressions.length > 0 || hotkeys.length > 0) {
-      this.log(`已同步模型能力：${expressions.length} 個表情、${hotkeys.length} 個動作快捷鍵`);
+
+    // 記下模型原本預設開啟的非白名單配件（如衣服／裝飾），避免重設表情或自動探索誤關服裝
+    this.initialActiveExpressions.clear();
+    const whitelistNorms = new Set(
+      Object.values(this.options.config.expressions).map((v) => normalizeLabel(v)),
+    );
+    for (const expr of expressions) {
+      if (
+        expr.active &&
+        !this.activeExpressions.has(expr.file) &&
+        !whitelistNorms.has(normalizeLabel(expr.file)) &&
+        !whitelistNorms.has(normalizeLabel(expr.name))
+      ) {
+        this.initialActiveExpressions.add(expr.file);
+      }
     }
+
+    const summary = this.collectPromptCapabilities();
+    const modelLabel = this.currentModelName ? `模型「${this.currentModelName}」` : "目前模型";
+    const exprLabel = summary.exprNames.length > 0 ? summary.exprNames.join("、") : "無";
+    const modelActionLabel =
+      summary.hotkeyNames.length > 0 ? summary.hotkeyNames.join("、") : "無";
+    this.log(
+      `${modelLabel}已同步｜表情(${summary.exprNames.length})：${exprLabel}｜模型動畫(${summary.hotkeyNames.length})：${modelActionLabel}`,
+    );
     return { expressions, hotkeys };
+  }
+
+  /** 整理目前應暴露給系統提示詞的表情、模型動畫與內建肢體動作清單。 */
+  private collectPromptCapabilities(): {
+    exprNames: string[];
+    hotkeyNames: string[];
+    gestureNames: string[];
+  } {
+    const whitelist = this.options.config.expressions;
+    const whitelistEntries = Object.entries(whitelist);
+    const autoDiscover = this.options.config.autoDiscover ?? true;
+    const exprNames: string[] = [];
+    const hotkeyNames: string[] = [];
+
+    const seenExprNames = new Set<string>();
+    const coveredExprFiles = new Set<string>();
+
+    // 1) 先納入設定好的別名（例如「尷尬=＞＜.exp3.json」會優先以較自然名稱顯示）
+    for (const [alias, file] of whitelistEntries) {
+      if (this.isExcludedAction(alias) || this.isExcludedAction(file)) continue;
+      const key = normalizeLabel(alias);
+      if (!key || seenExprNames.has(key)) continue;
+      seenExprNames.add(key);
+      coveredExprFiles.add(normalizeLabel(file));
+      exprNames.push(alias);
+    }
+
+    // 2) 全自動探索模式：補上目前模型其餘表情與所有非重複動作／操控快捷鍵
+    if (autoDiscover || whitelistEntries.length === 0) {
+      for (const expr of this.cachedExpressions) {
+        if (this.initialActiveExpressions.has(expr.file)) continue;
+        if (this.isExcludedAction(expr.name) || this.isExcludedAction(expr.file)) continue;
+        const fileNorm = normalizeLabel(expr.file);
+        if (coveredExprFiles.has(fileNorm)) continue;
+        const display = toTraditionalTaiwan(stripExpExtension(expr.name || expr.file)).trim();
+        const key = normalizeLabel(display);
+        if (!display || seenExprNames.has(key)) continue;
+        seenExprNames.add(key);
+        coveredExprFiles.add(fileNorm);
+        exprNames.push(display);
+        if (exprNames.length >= MAX_PROMPT_EXPRESSIONS) break;
+      }
+
+      const seenHotkey = new Set<string>();
+      for (const hk of this.cachedHotkeys) {
+        if (hk.type === "RemoveAllExpressions") continue;
+        if (this.isExcludedAction(hk.name) || this.isExcludedAction(hk.file)) continue;
+        // 避免與上方表情清單重複的 ToggleExpression 快捷鍵
+        if (
+          hk.type === "ToggleExpression" &&
+          (coveredExprFiles.has(normalizeLabel(hk.file)) || seenExprNames.has(normalizeLabel(hk.name)))
+        ) {
+          continue;
+        }
+        const display = toTraditionalTaiwan(hk.name).trim();
+        const key = normalizeLabel(display);
+        if (!display || seenHotkey.has(key)) continue;
+        seenHotkey.add(key);
+        hotkeyNames.push(display);
+        if (hotkeyNames.length >= MAX_PROMPT_HOTKEYS) break;
+      }
+    }
+
+    const gestureNames: string[] = this.options.config.idleMotion ? [...BUILTIN_VTS_GESTURES] : [];
+    return { exprNames, hotkeyNames, gestureNames };
   }
 
   /** 觸發目前模型的快捷鍵動作（可傳入 hotkeyID、原名或繁體正規化名稱）。 */
@@ -1047,47 +1167,21 @@ export class VtsAdapter {
   /** 產生要動態注入 system prompt 的 Live2D 表情／動作說明（未連線或無可用項目時回傳 undefined）。 */
   getPromptCapabilitySection(): string | undefined {
     if (!this.authenticated) return undefined;
-    const whitelistKeys = Object.keys(this.options.config.expressions);
-    let exprNames: string[] = [];
-    let hotkeyNames: string[] = [];
-
-    if (whitelistKeys.length > 0) {
-      exprNames = whitelistKeys;
-    } else {
-      const seenExpr = new Set<string>();
-      for (const expr of this.cachedExpressions) {
-        const display = toTraditionalTaiwan(stripExpExtension(expr.name || expr.file)).trim();
-        const key = display.toLowerCase();
-        if (!display || seenExpr.has(key)) continue;
-        seenExpr.add(key);
-        exprNames.push(display);
-        if (exprNames.length >= MAX_PROMPT_EXPRESSIONS) break;
-      }
-      const seenHotkey = new Set<string>();
-      for (const hk of this.cachedHotkeys) {
-        const display = toTraditionalTaiwan(hk.name).trim();
-        const key = display.toLowerCase();
-        if (!display || seenHotkey.has(key)) continue;
-        // 避免與表情清單重複的 ToggleExpression 快捷鍵
-        if (hk.type === "ToggleExpression" && seenExpr.has(key)) continue;
-        seenHotkey.add(key);
-        hotkeyNames.push(display);
-        if (hotkeyNames.length >= MAX_PROMPT_HOTKEYS) break;
-      }
+    const { exprNames, hotkeyNames, gestureNames } = this.collectPromptCapabilities();
+    if (exprNames.length === 0 && hotkeyNames.length === 0 && gestureNames.length === 0) {
+      return undefined;
     }
 
-    const gestureNames: string[] = this.options.config.idleMotion ? [...BUILTIN_VTS_GESTURES] : [];
-    const combinedActions = [...gestureNames, ...hotkeyNames.filter((n) => !gestureNames.includes(n))];
-
-    if (exprNames.length === 0 && combinedActions.length === 0) return undefined;
-
     const lines = [
-      "## Live2D 表情與動作（選用）",
-      "你目前正以 Live2D 形象顯示給對方看。若想配合語氣切換表情或做肢體動作，請在回覆最開頭加上一個 `[live2d:項目]` 標籤，可逗號同時組合表情與動作（例如 `[live2d:臉紅,害羞] 哪有！` 或 `[live2d:搖頭] 才不是咧`），或 `[live2d:reset]` 恢復預設；平常一般對話可不加。",
-      "系統會自動隱藏標籤並同步到 Live2D，不要在正文解釋標籤，也不要用括號寫動作；只能從以下清單挑選精確名稱：",
+      "## Live2D 表情、動作與模型操控（選用）",
+      "你目前正以 Live2D 形象顯示給對方看，可直接操控以下表情、肢體動作與模型動畫。",
+      "- 想配合語氣切換表情或做動作時，在回覆最開頭加上 `[live2d:項目]` 標籤，可用逗號同時組合（例如 `[live2d:臉紅,害羞] 哪有！` 或 `[live2d:豎手指打開,點頭] 聽好了喔`），或 `[live2d:reset]` 恢復預設；平淡對話可不加。",
+      "- 若對方直接問你「有什麼動作／表情」或叫你示範，請用大肥魚口吻大方介紹幾項有趣的能力，並順手用標籤當場示範一個（不要在正文唸出方括號語法，也絕不用括號寫動作）。",
+      "- 只能從以下清單挑選精確名稱：",
     ];
-    if (exprNames.length > 0) lines.push(`- 可用表情：${exprNames.join("、")}、reset（恢復預設）`);
-    if (combinedActions.length > 0) lines.push(`- 可用動作：${combinedActions.join("、")}`);
+    if (exprNames.length > 0) lines.push(`- 可用表情與道具：${exprNames.join("、")}、reset（恢復預設）`);
+    if (gestureNames.length > 0) lines.push(`- 可用肢體動作：${gestureNames.join("、")}`);
+    if (hotkeyNames.length > 0) lines.push(`- 可用模型動畫與操控：${hotkeyNames.join("、")}`);
     if (exprNames.length > 0) {
       const activeLabels: string[] = [];
       const seenActive = new Set<string>();
@@ -1113,33 +1207,35 @@ export class VtsAdapter {
     return lines.join("\n");
   }
 
-  /** 執行由回覆內聯標籤解析出的多個指令（最多套用 1 個表情／重設＋1 個動作）。 */
+  /** 執行由回覆內聯標籤解析出的多個指令（最多同時套用 1 個表情／重設＋1 個肢體動作＋1 個模型動畫）。 */
   async applyDirectives(directives: readonly string[]): Promise<boolean> {
     if (!this.authenticated || directives.length === 0) return false;
     let appliedAny = false;
     let expressionApplied = false;
-    let actionApplied = false;
+    let gestureApplied = false;
+    let hotkeyApplied = false;
 
     for (const raw of directives) {
       const target = raw.trim();
       if (!target) continue;
-      if (!actionApplied && this.options.config.idleMotion) {
+      if (!gestureApplied && this.options.config.idleMotion) {
         const builtin = resolveBuiltinGesture(target);
         if (builtin) {
           this.triggerGesture(builtin);
           this.log(`執行 Live2D 肢體動作：${builtin}`);
-          actionApplied = true;
+          gestureApplied = true;
           appliedAny = true;
           continue;
         }
       }
-      if (!expressionApplied || !actionApplied) {
-        const ok = await this.applyDirective(target);
-        if (ok) {
+      if (!expressionApplied || !hotkeyApplied) {
+        const kind = await this.applyDirectiveInternal(target);
+        if (kind === "expression" && !expressionApplied) {
+          expressionApplied = true;
           appliedAny = true;
-          // reset 或表情視為表情槽；快捷鍵視為動作槽
-          if (resolveBuiltinGesture(target)) actionApplied = true;
-          else expressionApplied = true;
+        } else if (kind === "hotkey" && !hotkeyApplied) {
+          hotkeyApplied = true;
+          appliedAny = true;
         }
       }
     }
@@ -1148,8 +1244,14 @@ export class VtsAdapter {
 
   /** 執行由回覆內聯標籤 `[live2d:名稱]` 解析出的表情或動作指令（失敗靜默降級不影響對話）。 */
   async applyDirective(rawDirective: string): Promise<boolean> {
+    return (await this.applyDirectiveInternal(rawDirective)) !== null;
+  }
+
+  private async applyDirectiveInternal(
+    rawDirective: string,
+  ): Promise<"expression" | "gesture" | "hotkey" | null> {
     const target = rawDirective.trim();
-    if (!target || !this.authenticated) return false;
+    if (!target || !this.authenticated) return null;
     const lower = target.toLowerCase();
     if (
       lower === "reset" ||
@@ -1161,7 +1263,7 @@ export class VtsAdapter {
       await this.resetExpressions().catch(() => undefined);
       this.activeGesture = null;
       this.log("Live2D 表情已恢復預設");
-      return true;
+      return "expression";
     }
 
     if (this.options.config.idleMotion) {
@@ -1169,67 +1271,82 @@ export class VtsAdapter {
       if (builtin) {
         this.triggerGesture(builtin);
         this.log(`執行 Live2D 肢體動作：${builtin}`);
-        return true;
+        return "gesture";
       }
     }
 
+    if (this.isExcludedAction(target)) return null;
+
     const whitelist = this.options.config.expressions;
     const whitelistKeys = Object.keys(whitelist);
+    const autoDiscover = this.options.config.autoDiscover ?? true;
     const norm = normalizeLabel(target);
 
+    // 1) 優先比對設定的別名（例如 尷尬 -> ＞＜.exp3.json）
     if (whitelistKeys.length > 0) {
       const matchedKey = whitelistKeys.find(
         (k) => k.toLowerCase() === lower || normalizeLabel(k) === norm,
       );
-      if (!matchedKey) return false;
-      try {
-        await this.resetExpressions();
-        await this.setExpression(matchedKey, true);
-        this.log(`切換 Live2D 表情：${matchedKey}`);
-        return true;
-      } catch {
-        return false;
+      if (matchedKey) {
+        try {
+          await this.resetExpressions();
+          await this.setExpression(matchedKey, true);
+          this.log(`切換 Live2D 表情：${matchedKey}`);
+          return "expression";
+        } catch {
+          return null;
+        }
       }
+      if (!autoDiscover) return null;
     }
 
+    // 2) 自動比對目前模型掃描到的表情
     const exprs =
       this.cachedExpressions.length > 0
         ? this.cachedExpressions
         : await this.listExpressions().catch(() => []);
     const matchedExpr = exprs.find(
       (e) =>
-        e.name.toLowerCase() === lower ||
-        e.file.toLowerCase() === lower ||
-        stripExpExtension(e.file).toLowerCase() === lower ||
-        normalizeLabel(e.name) === norm ||
-        normalizeLabel(e.file) === norm,
+        !this.initialActiveExpressions.has(e.file) &&
+        !this.isExcludedAction(e.name) &&
+        !this.isExcludedAction(e.file) &&
+        (e.name.toLowerCase() === lower ||
+          e.file.toLowerCase() === lower ||
+          stripExpExtension(e.file).toLowerCase() === lower ||
+          normalizeLabel(e.name) === norm ||
+          normalizeLabel(e.file) === norm),
     );
     if (matchedExpr) {
       try {
         await this.resetExpressions();
         await this.setExpression(matchedExpr.file, true);
         this.log(`切換 Live2D 表情：${target}（${matchedExpr.file}）`);
-        return true;
+        return "expression";
       } catch {
-        return false;
+        return null;
       }
     }
 
+    // 3) 自動比對目前模型掃描到的動畫與操控快捷鍵
     const hotkeys =
       this.cachedHotkeys.length > 0 ? this.cachedHotkeys : await this.listHotkeys().catch(() => []);
     const matchedHotkey = hotkeys.find(
-      (h) => h.id === target || h.name.toLowerCase() === lower || normalizeLabel(h.name) === norm,
+      (h) =>
+        h.type !== "RemoveAllExpressions" &&
+        !this.isExcludedAction(h.name) &&
+        !this.isExcludedAction(h.file) &&
+        (h.id === target || h.name.toLowerCase() === lower || normalizeLabel(h.name) === norm),
     );
     if (matchedHotkey) {
       try {
         await this.triggerHotkey(matchedHotkey.id);
-        this.log(`觸發 Live2D 動作：${matchedHotkey.name}`);
-        return true;
+        this.log(`觸發 Live2D 模型動作：${matchedHotkey.name}`);
+        return "hotkey";
       } catch {
-        return false;
+        return null;
       }
     }
-    return false;
+    return null;
   }
 
   /** 切換表情（可傳入設定好的別名、模型表情名稱或 .exp3.json 檔名）。 */
@@ -1287,6 +1404,10 @@ export class VtsAdapter {
 
     for (const expr of current) {
       if (!expr.active) continue;
+      // 絕不誤關模型初始原本就開著的服裝／裝飾配件（除非是 Bot 主動開啟的）
+      if (this.initialActiveExpressions.has(expr.file) && !this.activeExpressions.has(expr.file)) {
+        continue;
+      }
       if (
         !hasWhitelist ||
         whitelistNorms.has(normalizeLabel(expr.file)) ||
@@ -1342,6 +1463,8 @@ export class VtsAdapter {
     this.clearExpressionResetTimer();
     this.cachedExpressions = [];
     this.cachedHotkeys = [];
+    this.initialActiveExpressions.clear();
+    this.currentModelName = "";
     this.activeGesture = null;
     this.activityState = "idle";
     this.stopIdleLoop();

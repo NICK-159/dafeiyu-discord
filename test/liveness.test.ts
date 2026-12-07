@@ -1,0 +1,334 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { MessageFlags } from "discord.js";
+import type { Replier } from "../src/chat.js";
+import { ConfigError, loadAppConfig } from "../src/config.js";
+import { openDatabase } from "../src/db.js";
+import {
+  handleSlashCommand,
+  shouldRespond,
+  type SlashCommandInteraction,
+} from "../src/discord.js";
+import {
+  GuildPersonaError,
+  GuildPersonaStore,
+  MAX_GUILD_PERSONA_CHARS,
+} from "../src/guild-persona.js";
+import {
+  ChannelDiaryStore,
+  ChannelDiaryWriter,
+  LivenessTracker,
+  computeBurstDelayMs,
+  formatElapsedGap,
+  getTaipeiSchedule,
+  inferMoodFromLive2dDirectives,
+  isValidReactionEmoji,
+  matchesNameTrigger,
+  parseAndStripLivenessTags,
+  splitBurstMessages,
+} from "../src/liveness.js";
+
+const BASE_ENV = {
+  LLM_API_URL: "http://127.0.0.1:8081/v1/chat/completions",
+  LLM_MODEL: "test-model",
+};
+
+test("getTaipeiSchedule 與 formatElapsedGap 正確對應台灣時段與時間間隔", () => {
+  const lateNight = getTaipeiSchedule(new Date("2026-12-06T18:15:00Z")); // 台北 02:15
+  assert.equal(lateNight.dateKey, "2026-12-07");
+  assert.equal(lateNight.period, "深夜");
+  assert.match(lateNight.displayTime, /2026\/12\/07.*深夜 02:15/);
+  assert.ok(lateNight.activity.length > 0);
+
+  const afternoon = getTaipeiSchedule(new Date("2026-12-07T07:30:00Z")); // 台北 15:30
+  assert.equal(afternoon.period, "下午");
+
+  const now = 1_700_000_000_000;
+  assert.equal(formatElapsedGap(undefined, now), "今天剛開始聊");
+  assert.equal(formatElapsedGap(now - 30_000, now), "剛才還在聊");
+  assert.match(formatElapsedGap(now - 10 * 60_000, now), /10 分鐘前/);
+  assert.match(formatElapsedGap(now - 4 * 3600_000, now), /4 小時/);
+  assert.match(formatElapsedGap(now - 3 * 86400_000, now), /3 天/);
+});
+
+test("parseAndStripLivenessTags 嚴格驗證單一 emoji 並完整剝除所有內聯標籤", () => {
+  assert.equal(isValidReactionEmoji("😂"), true);
+  assert.equal(isValidReactionEmoji("❤️"), true);
+  assert.equal(isValidReactionEmoji("not-emoji"), false);
+  assert.equal(isValidReactionEmoji("😂😂"), false);
+
+  const parsed = parseAndStripLivenessTags(
+    "[react:😂][mood:得意] 早就跟你說過會這樣吧！[followup：對了早點去睡啦]",
+  );
+  assert.equal(parsed.text, "早就跟你說過會這樣吧！");
+  assert.equal(parsed.reactionEmoji, "😂");
+  assert.equal(parsed.mood, "得意");
+  assert.equal(parsed.followup, "對了早點去睡啦");
+
+  // 非法 react 字串不會被接受，但標籤仍會被安全剝除不外露
+  const bad = parseAndStripLivenessTags("[react:hack] 正常內容");
+  assert.equal(bad.text, "正常內容");
+  assert.equal(bad.reactionEmoji, undefined);
+
+  assert.equal(inferMoodFromLive2dDirectives(["臉紅", "害羞"]), "有點害羞");
+  assert.equal(inferMoodFromLive2dDirectives(["黑脸"]), "有點氣噗噗");
+});
+
+test("splitBurstMessages 拆出 2～3 則短訊，且保護程式碼區塊、條列與長文不硬拆", () => {
+  const shortBurst = splitBurstMessages("蛤？你認真要半夜寫程式喔？快去洗洗睡啦！");
+  assert.equal(shortBurst.length, 2);
+  assert.equal(shortBurst.join(""), "蛤？你認真要半夜寫程式喔？快去洗洗睡啦！");
+  assert.ok(computeBurstDelayMs(shortBurst[1]!) >= 650 && computeBurstDelayMs(shortBurst[1]!) <= 1400);
+
+  const multiPara = splitBurstMessages("第一句吐槽。\n第二句補刀。\n第三句順便關心一下。");
+  assert.deepEqual(multiPara, ["第一句吐槽。", "第二句補刀。", "第三句順便關心一下。"]);
+
+  const withCode = "這樣寫就好：\n```ts\nconst x = 1;\n```\n懂了沒？";
+  assert.deepEqual(splitBurstMessages(withCode), [withCode]);
+
+  const withBullets = "三件事：\n- 第一點\n- 第二點\n- 第三點";
+  assert.deepEqual(splitBurstMessages(withBullets), [withBullets]);
+
+  const longExplain = "這是一段非常詳細的解釋內容。".repeat(25);
+  assert.deepEqual(splitBurstMessages(longExplain), [longExplain]);
+});
+
+test("matchesNameTrigger 與 shouldRespond 支援白名單內繁簡名字插嘴且遵守邊界", async () => {
+  assert.equal(matchesNameTrigger("大肥魚你在幹嘛", ["大肥魚", "肥魚"]), true);
+  assert.equal(matchesNameTrigger("大肥鱼快出來", ["大肥魚", "肥魚"]), true);
+  assert.equal(matchesNameTrigger("今天晚餐吃拉麵", ["大肥魚", "肥魚"]), false);
+  assert.equal(matchesNameTrigger("大肥魚" + "長".repeat(320), ["大肥魚"]), false);
+
+  const allowed = new Set(["ch-ok"]);
+  assert.equal(
+    await shouldRespond(
+      {
+        authorIsBot: false,
+        isWebhook: false,
+        isSystem: false,
+        guildId: "g1",
+        channelId: "ch-ok",
+        mentionsBot: false,
+        isReplyToBot: async () => false,
+        matchesNameCall: () => true,
+      },
+      allowed,
+    ),
+    true,
+  );
+  // 非白名單頻道即使喊名字也絕不觸發
+  assert.equal(
+    await shouldRespond(
+      {
+        authorIsBot: false,
+        isWebhook: false,
+        isSystem: false,
+        guildId: "g1",
+        channelId: "ch-other",
+        mentionsBot: false,
+        isReplyToBot: async () => false,
+        matchesNameCall: () => true,
+      },
+      allowed,
+    ),
+    false,
+  );
+});
+
+test("LivenessTracker 維護心情自然淡出、補話冷卻、名字插嘴冷卻與動態提示段落", () => {
+  let fakeNow = new Date("2026-12-07T13:00:00Z").getTime(); // 台北 21:00
+  const tracker = new LivenessTracker({
+    moodDecayMs: 1000,
+    followupCooldownMs: 5000,
+    nameTriggerCooldownMs: 2000,
+    now: () => fakeNow,
+  });
+
+  assert.equal(tracker.getMood("c1"), "平靜");
+  tracker.setMood("c1", "有點氣噗噗");
+  assert.equal(tracker.getMood("c1"), "有點氣噗噗");
+  const prompt = tracker.buildPromptSection("c1", { allowReact: true, allowFollowup: true });
+  assert.match(prompt, /目前心情：有點氣噗噗/);
+  assert.match(prompt, /大多數普通對話不要加/);
+  assert.match(prompt, /偶發補話/);
+
+  fakeNow += 1500;
+  assert.equal(tracker.getMood("c1"), "平靜", "超過衰減時間應自然恢復平靜");
+
+  assert.equal(tracker.consumeFollowupSlot("c1"), true);
+  assert.equal(tracker.consumeFollowupSlot("c1"), false, "冷卻內應禁止重複補話");
+  fakeNow += 5001;
+  assert.equal(tracker.consumeFollowupSlot("c1"), true);
+
+  assert.equal(tracker.allowNameTrigger("c1"), true);
+  assert.equal(tracker.allowNameTrigger("c1"), false, "冷卻內應限制未 @ 名字插嘴");
+  fakeNow += 2001;
+  assert.equal(tracker.allowNameTrigger("c1"), true);
+});
+
+test("ChannelDiaryStore 與 ChannelDiaryWriter 共用單一 SQLite 並於閒置時更新每日小日記", async () => {
+  const db = openDatabase(":memory:");
+  try {
+    const store = new ChannelDiaryStore(db);
+    let updatedSummary = "";
+    const writer = new ChannelDiaryWriter(
+      {
+        async complete() {
+          return "今天 NICK 一直在調我的 Live2D 動作，雖然嘴上抱怨很忙但其實超開心的。";
+        },
+      },
+      store,
+      {
+        runWhenIdle: async (task) => await task(),
+        minMessages: 4,
+        updateIntervalMs: 60_000,
+        onUpdated: (_ch, _date, summary) => {
+          updatedSummary = summary;
+        },
+      },
+    );
+
+    writer.recordTurn("c1", "NICK", "調一下動作", "好啦隨便你");
+    assert.equal(store.listRecent("c1").length, 0, "未達門檻前不應寫日記");
+    writer.recordTurn("c1", "NICK", "看起來不錯喔", "那當然，本魚天生麗質");
+    await new Promise((r) => setTimeout(r, 20));
+
+    const recent = store.listRecent("c1", 2);
+    assert.equal(recent.length, 1);
+    assert.match(recent[0]!.summary, /Live2D/);
+    assert.equal(updatedSummary, recent[0]!.summary);
+  } finally {
+    db.close();
+  }
+});
+
+test("loadAppConfig 驗證活人感相關環境變數設定", () => {
+  const def = loadAppConfig(BASE_ENV);
+  assert.equal(def.liveness.burstReply, true);
+  assert.equal(def.liveness.reactionsEnabled, true);
+  assert.equal(def.liveness.presenceEnabled, true);
+  assert.equal(def.liveness.moodEnabled, true);
+  assert.equal(def.liveness.diaryEnabled, true);
+  assert.equal(def.liveness.followupEnabled, true);
+  assert.equal(def.liveness.followupCooldownMs, 300000);
+  assert.deepEqual(def.liveness.nameTriggerWords, ["大肥魚", "肥魚"]);
+  assert.equal(def.liveness.nameTriggerCooldownMs, 45000);
+
+  const custom = loadAppConfig({
+    ...BASE_ENV,
+    DISCORD_BURST_REPLY: "false",
+    DISCORD_REACTIONS_ENABLED: "false",
+    NAME_TRIGGER_WORDS: "",
+    FOLLOWUP_COOLDOWN_MS: "60000",
+  });
+  assert.equal(custom.liveness.burstReply, false);
+  assert.equal(custom.liveness.reactionsEnabled, false);
+  assert.deepEqual(custom.liveness.nameTriggerWords, []);
+  assert.equal(custom.liveness.followupCooldownMs, 60000);
+
+  assert.throws(() => loadAppConfig({ ...BASE_ENV, FOLLOWUP_COOLDOWN_MS: "100" }), ConfigError);
+  assert.throws(() => loadAppConfig({ ...BASE_ENV, NAME_TRIGGER_COOLDOWN_MS: "-1" }), ConfigError);
+});
+
+test("GuildPersonaStore 以單一 SQLite 隔離各伺服器專屬人設補充並驗證長度與格式", () => {
+  const db = openDatabase(":memory:");
+  try {
+    const store = new GuildPersonaStore(db, () => 1_700_000_000_000);
+    assert.equal(store.get("g1"), null);
+    assert.equal(store.getPromptSection("g1"), undefined);
+
+    const saved = store.set("g1", "這裡是老朋友遊戲群，大家常打瓦羅蘭，講話可以更隨興一點。", "NICK");
+    assert.equal(saved.guildId, "g1");
+    assert.equal(saved.updatedBy, "NICK");
+    assert.equal(store.get("g2"), null, "不同伺服器的人設應互相隔離");
+
+    const section = store.getPromptSection("g1");
+    assert.ok(section);
+    assert.match(section, /本伺服器專屬風格補充/);
+    assert.match(section, /大肥魚核心身分/);
+    assert.match(section, /瓦羅蘭/);
+
+    assert.throws(() => store.set("g1", "   "), GuildPersonaError);
+    assert.throws(() => store.set("g1", "含控制字元\x07"), GuildPersonaError);
+    assert.throws(() => store.set("g1", "字".repeat(MAX_GUILD_PERSONA_CHARS + 1)), GuildPersonaError);
+
+    assert.equal(store.clear("g1"), true);
+    assert.equal(store.clear("g1"), false);
+    assert.equal(store.get("g1"), null);
+  } finally {
+    db.close();
+  }
+});
+
+test("handleSlashCommand 處理 /persona 查看、權限隔離、設定與重設（強制 Ephemeral）", async () => {
+  const db = openDatabase(":memory:");
+  const store = new GuildPersonaStore(db);
+  const allowed = new Set(["111111111111111111"]);
+  const dummyReplier: Replier = {
+    async reply() {
+      return "ok";
+    },
+    resetChannel() {
+      // noop
+    },
+  };
+  const replies: Array<{ content: string; ephemeral: boolean }> = [];
+
+  const makeInteraction = (
+    opts: Record<string, string | null>,
+    canManageGuild: boolean,
+  ): SlashCommandInteraction => ({
+    commandName: "persona",
+    guildId: "g1",
+    channelId: "111111111111111111",
+    userId: "u1",
+    speaker: "NICK",
+    canManageGuild,
+    getStringOption: (name) => opts[name] ?? null,
+    reply: async (payload) => {
+      replies.push({ content: payload.content, ephemeral: payload.flags === MessageFlags.Ephemeral });
+    },
+  });
+
+  try {
+    // 1. 尚未設定時一般成員可私密查看
+    await handleSlashCommand(makeInteraction({}, false), allowed, dummyReplier, {
+      guildPersonaStore: store,
+    });
+    assert.match(replies.at(-1)!.content, /預設大肥魚人設/);
+
+    // 2. 無管理權限不可修改或重設
+    await handleSlashCommand(
+      makeInteraction({ 操作: "set", 內容: "偷偷改人設" }, false),
+      allowed,
+      dummyReplier,
+      { guildPersonaStore: store },
+    );
+    assert.match(replies.at(-1)!.content, /管理伺服器/);
+    assert.equal(store.get("g1"), null);
+
+    // 3. 管理員可直接填內容快速設定，查看會回傳已存內容，並可重設
+    await handleSlashCommand(
+      makeInteraction({ 內容: "這群常聊寫程式與硬體，多用工程師梗吐槽。" }, true),
+      allowed,
+      dummyReplier,
+      { guildPersonaStore: store },
+    );
+    assert.match(replies.at(-1)!.content, /已更新/);
+    assert.match(store.get("g1")?.prompt ?? "", /工程師梗/);
+
+    await handleSlashCommand(makeInteraction({ 操作: "view" }, false), allowed, dummyReplier, {
+      guildPersonaStore: store,
+    });
+    assert.match(replies.at(-1)!.content, /工程師梗/);
+
+    await handleSlashCommand(makeInteraction({ 操作: "reset" }, true), allowed, dummyReplier, {
+      guildPersonaStore: store,
+    });
+    assert.match(replies.at(-1)!.content, /恢復純預設/);
+    assert.equal(store.get("g1"), null);
+    assert.ok(replies.every((r) => r.ephemeral));
+  } finally {
+    db.close();
+  }
+});

@@ -1,0 +1,542 @@
+import type { DatabaseSync } from "node:sqlite";
+import type { ChatCompleter, ChatMessage } from "./llm.js";
+import { toTraditionalTaiwan } from "./traditional.js";
+
+const TAIPEI_TIMEZONE = "Asia/Taipei";
+const DEFAULT_MOOD_DECAY_MS = 25 * 60 * 1000;
+const DEFAULT_FOLLOWUP_COOLDOWN_MS = 5 * 60 * 1000;
+const DEFAULT_NAME_TRIGGER_COOLDOWN_MS = 45 * 1000;
+const DIARY_MIN_MESSAGES = 6;
+const DIARY_UPDATE_INTERVAL_MS = 45 * 60 * 1000;
+const DIARY_MAX_CHARS = 180;
+
+export interface TaipeiScheduleInfo {
+  /** YYYY-MM-DD（台北日期） */
+  dateKey: string;
+  /** 例如 2026/12/07（一）晚上 20:15 */
+  displayTime: string;
+  /** 時段標籤（清晨／早上／中午／下午／晚上／深夜） */
+  period: string;
+  /** 依時段挑出的目前日常狀態（供 Discord Presence 與系統提示同步） */
+  activity: string;
+}
+
+const PERIOD_ACTIVITIES: Record<string, readonly string[]> = {
+  清晨: ["剛浮出水面發呆", "邊打哈欠邊看日出"],
+  早上: ["泡在魚缸裡看大家上班", "腦袋慢慢開機中"],
+  中午: ["煩惱午餐吃什麼（雖然我是魚）", "午休偷滑脆中"],
+  下午: ["摸魚滑脆中", "在魚缸裡吐泡泡發呆", "幫大家數下班倒數"],
+  晚上: ["在魚缸裡聽歌", "看大家聊廢話中", "研究宵夜要吃什麼"],
+  深夜: ["陪夜貓子熬夜中", "半夜不睡在魚缸裡游來游去"],
+};
+
+const WEEKDAY_MAP: Record<string, string> = {
+  Sun: "日",
+  Mon: "一",
+  Tue: "二",
+  Wed: "三",
+  Thu: "四",
+  Fri: "五",
+  Sat: "六",
+};
+
+function resolvePeriod(hour: number): string {
+  if (hour >= 5 && hour < 8) return "清晨";
+  if (hour >= 8 && hour < 11) return "早上";
+  if (hour >= 11 && hour < 14) return "中午";
+  if (hour >= 14 && hour < 18) return "下午";
+  if (hour >= 18 && hour < 23) return "晚上";
+  return "深夜";
+}
+
+/** 計算目前台灣時間、時段與對應的大肥魚日常狀態（每 30 分鐘自然輪換一次狀態語）。 */
+export function getTaipeiSchedule(now: Date = new Date()): TaipeiScheduleInfo {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: TAIPEI_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(now);
+
+  const get = (type: string): string => parts.find((p) => p.type === type)?.value ?? "";
+  const year = get("year");
+  const month = get("month");
+  const day = get("day");
+  const weekday = WEEKDAY_MAP[get("weekday")] ?? "";
+  const hourNum = Number(get("hour")) % 24;
+  const hour = String(hourNum).padStart(2, "0");
+  const minute = get("minute");
+
+  const period = resolvePeriod(hourNum);
+  const pool = PERIOD_ACTIVITIES[period] ?? PERIOD_ACTIVITIES["晚上"]!;
+  const halfHourBucket = Math.floor(now.getTime() / (30 * 60 * 1000));
+  const activity = pool[Math.abs(halfHourBucket) % pool.length]!;
+
+  return {
+    dateKey: `${year}-${month}-${day}`,
+    displayTime: `${year}/${month}/${day}${weekday ? `（${weekday}）` : ""} ${period} ${hour}:${minute}`,
+    period,
+    activity,
+  };
+}
+
+/** 將距上次互動的時間差轉成自然口語描述。 */
+export function formatElapsedGap(lastAtMs: number | undefined, nowMs: number = Date.now()): string {
+  if (lastAtMs === undefined || lastAtMs <= 0 || nowMs <= lastAtMs) {
+    return "今天剛開始聊";
+  }
+  const diffMs = nowMs - lastAtMs;
+  const mins = Math.floor(diffMs / 60000);
+  if (mins < 2) return "剛才還在聊";
+  if (mins < 25) return `約 ${mins} 分鐘前聊過`;
+  if (mins < 120) return `隔了大約 ${mins} 分鐘`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `隔了約 ${hours} 小時`;
+  const days = Math.floor(hours / 24);
+  return `隔了 ${days} 天沒互動`;
+}
+
+export interface ParsedLivenessReply {
+  /** 已剝除所有內聯控制標籤後的乾淨文字。 */
+  text: string;
+  /** 選填：模型主動想對原訊息點的單一 Unicode emoji。 */
+  reactionEmoji: string | undefined;
+  /** 選填：模型主動更新的心情詞。 */
+  mood: string | undefined;
+  /** 選填：偶發想在幾秒後偷補的一句短話。 */
+  followup: string | undefined;
+}
+
+const REACT_TAG_RE = /\[react\s*[:：]\s*([^\]\r\n]{1,16})\]/gi;
+const MOOD_TAG_RE = /\[mood\s*[:：]\s*([^\]\r\n]{1,20})\]/gi;
+const FOLLOWUP_TAG_RE = /\[followup\s*[:：]\s*([^\]\r\n]{1,120})\]/gi;
+// 嚴格驗證單一標準 Unicode 表情符號（可含變體選擇符或 ZWJ 組合），拒絕任意字串注入
+const SINGLE_EMOJI_RE = /^\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*$/u;
+
+export function isValidReactionEmoji(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed.length <= 16 && SINGLE_EMOJI_RE.test(trimmed);
+}
+
+/** 擷取並剝除回覆中的 `[react:...]`、`[mood:...]`、`[followup:...]` 內聯標籤，絕不外露。 */
+export function parseAndStripLivenessTags(raw: string): ParsedLivenessReply {
+  let reactionEmoji: string | undefined;
+  let mood: string | undefined;
+  let followup: string | undefined;
+
+  let stripped = raw.replace(REACT_TAG_RE, (_m, val: string) => {
+    const candidate = val.trim();
+    if (!reactionEmoji && isValidReactionEmoji(candidate)) {
+      reactionEmoji = candidate;
+    }
+    return "";
+  });
+
+  stripped = stripped.replace(MOOD_TAG_RE, (_m, val: string) => {
+    const cleaned = val.replace(/[\r\n\t]+/g, " ").trim();
+    if (!mood && cleaned) {
+      mood = Array.from(cleaned).slice(0, 12).join("");
+    }
+    return "";
+  });
+
+  stripped = stripped.replace(FOLLOWUP_TAG_RE, (_m, val: string) => {
+    const cleaned = val.replace(/[\r\n\t]+/g, " ").trim();
+    if (!followup && cleaned) {
+      followup = Array.from(cleaned).slice(0, 80).join("");
+    }
+    return "";
+  });
+
+  const text = stripped
+    .replace(/^[ \t]+/gm, (spaces, offset: number) => (offset === 0 ? "" : spaces))
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  return { text, reactionEmoji, mood, followup };
+}
+
+const LIVE2D_MOOD_HINTS: ReadonlyArray<[RegExp, string]> = [
+  [/臉紅|害羞/, "有點害羞"],
+  [/黑臉|生氣|氣/, "有點氣噗噗"],
+  [/愛心|開心|笑/, "心情不錯"],
+  [/流淚|哭|委屈/, "有點委屈"],
+  [/屑屑眼|鄙視/, "吐槽模式"],
+  [/冷汗|尷尬|圈圈眼/, "有點無語"],
+];
+
+/** 若模型未明確帶 `[mood:...]`，從 Live2D 表情指令自然同步推斷心情。 */
+export function inferMoodFromLive2dDirectives(directives: readonly string[]): string | undefined {
+  for (const dir of directives) {
+    const norm = toTraditionalTaiwan(dir).trim();
+    for (const [pattern, mood] of LIVE2D_MOOD_HINTS) {
+      if (pattern.test(norm)) return mood;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 將自然短篇閒聊回覆拆成 2～3 則真人連發短訊。
+ * 含程式碼區塊、條列清單或超過 260 字的詳解一律保持完整單則，不硬拆。
+ */
+export function splitBurstMessages(text: string, maxParts: number = 3): string[] {
+  const cleaned = text.replace(/\r\n?/g, "\n").trim();
+  if (!cleaned) return [];
+  if (maxParts <= 1 || cleaned.length <= 18 || cleaned.length > 260) return [cleaned];
+  if (cleaned.includes("```") || cleaned.includes("~~~")) return [cleaned];
+
+  const lines = cleaned.split("\n").map((l) => l.trim()).filter(Boolean);
+  const bulletLines = lines.filter((l) => /^([-*•]|\d+[.)、])\s*/.test(l));
+  if (bulletLines.length >= 2) return [cleaned];
+
+  // 1. 優先依原本段落換行切分
+  if (lines.length >= 2) {
+    if (lines.length <= maxParts) return lines;
+    const merged: string[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (merged.length < maxParts - 1) {
+        merged.push(lines[i]!);
+      } else {
+        merged.push(lines.slice(i).join("\n"));
+        break;
+      }
+    }
+    return merged;
+  }
+
+  // 2. 單段文字依句末標點切分，並合併過短碎片
+  const rawSentences = cleaned
+    .split(/(?<=[。！？!?～~]+)\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (rawSentences.length <= 1) return [cleaned];
+
+  const grouped: string[] = [];
+  for (const s of rawSentences) {
+    const prev = grouped[grouped.length - 1];
+    if (prev !== undefined && (prev.length < 5 || s.length < 4)) {
+      grouped[grouped.length - 1] = `${prev}${s}`;
+    } else {
+      grouped.push(s);
+    }
+  }
+  if (grouped.length <= 1) return [cleaned];
+  if (grouped.length <= maxParts) return grouped;
+
+  const finalParts: string[] = [];
+  for (let i = 0; i < grouped.length; i++) {
+    if (finalParts.length < maxParts - 1) {
+      finalParts.push(grouped[i]!);
+    } else {
+      finalParts.push(grouped.slice(i).join(" "));
+      break;
+    }
+  }
+  return finalParts;
+}
+
+/** 依下一則短訊字數計算自然的「正在輸入…」停頓毫秒數（650～1400ms）。 */
+export function computeBurstDelayMs(nextChunk: string): number {
+  return Math.min(1400, Math.max(650, 450 + Array.from(nextChunk).length * 25));
+}
+
+/** 檢查訊息文字是否提及大肥魚的名字觸發詞（支援繁簡比對，忽略極長貼文避免誤插話）。 */
+export function matchesNameTrigger(
+  text: string,
+  triggerWords: readonly string[],
+): boolean {
+  if (triggerWords.length === 0) return false;
+  const cleaned = text.trim();
+  if (!cleaned || cleaned.length > 300) return false;
+  const normText = toTraditionalTaiwan(cleaned).toLowerCase();
+  return triggerWords.some((word) => {
+    const normWord = toTraditionalTaiwan(word).trim().toLowerCase();
+    return normWord.length > 0 && normText.includes(normWord);
+  });
+}
+
+export interface ChannelDiaryEntry {
+  channelId: string;
+  diaryDate: string;
+  summary: string;
+  msgCount: number;
+  updatedAt: number;
+}
+
+/** 單一 SQLite 共用的每日頻道小日記儲存表（channel_diaries）。 */
+export class ChannelDiaryStore {
+  constructor(private readonly db: DatabaseSync) {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS channel_diaries (
+        channel_id TEXT NOT NULL,
+        diary_date TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        msg_count INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (channel_id, diary_date)
+      );
+    `);
+  }
+
+  get(channelId: string, diaryDate: string): ChannelDiaryEntry | null {
+    const row = this.db
+      .prepare(
+        "SELECT channel_id, diary_date, summary, msg_count, updated_at FROM channel_diaries WHERE channel_id = ? AND diary_date = ?",
+      )
+      .get(channelId, diaryDate) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      channelId: String(row.channel_id),
+      diaryDate: String(row.diary_date),
+      summary: String(row.summary),
+      msgCount: Number(row.msg_count),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  upsert(
+    channelId: string,
+    diaryDate: string,
+    summary: string,
+    msgCount: number,
+    now: number = Date.now(),
+  ): void {
+    const clipped = Array.from(summary.replace(/\s+/g, " ").trim()).slice(0, DIARY_MAX_CHARS).join("");
+    if (!clipped) return;
+    this.db
+      .prepare(`
+        INSERT INTO channel_diaries (channel_id, diary_date, summary, msg_count, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (channel_id, diary_date) DO UPDATE SET
+          summary = excluded.summary,
+          msg_count = excluded.msg_count,
+          updated_at = excluded.updated_at
+      `)
+      .run(channelId, diaryDate, clipped, msgCount, now);
+  }
+
+  listRecent(channelId: string, limit: number = 2): ChannelDiaryEntry[] {
+    const rows = this.db
+      .prepare(
+        "SELECT channel_id, diary_date, summary, msg_count, updated_at FROM channel_diaries WHERE channel_id = ? ORDER BY diary_date DESC LIMIT ?",
+      )
+      .all(channelId, limit) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      channelId: String(row.channel_id),
+      diaryDate: String(row.diary_date),
+      summary: String(row.summary),
+      msgCount: Number(row.msg_count),
+      updatedAt: Number(row.updated_at),
+    }));
+  }
+}
+
+export interface LivenessPromptOptions {
+  allowReact: boolean;
+  allowFollowup: boolean;
+  allowMood?: boolean;
+  recentDiaries?: readonly ChannelDiaryEntry[];
+}
+
+/** 追蹤每個頻道的互動時間、情緒慣性、補話冷卻與名字插嘴冷卻。 */
+export class LivenessTracker {
+  private readonly lastInteractionAt = new Map<string, number>();
+  private readonly channelMoods = new Map<string, { mood: string; updatedAt: number }>();
+  private readonly lastFollowupAt = new Map<string, number>();
+  private readonly lastNameTriggerAt = new Map<string, number>();
+
+  constructor(
+    private readonly options: {
+      moodDecayMs?: number;
+      followupCooldownMs?: number;
+      nameTriggerCooldownMs?: number;
+      now?: () => number;
+    } = {},
+  ) {}
+
+  private now(): number {
+    return this.options.now ? this.options.now() : Date.now();
+  }
+
+  getMood(channelId: string): string {
+    const entry = this.channelMoods.get(channelId);
+    if (!entry) return "平靜";
+    const decayMs = this.options.moodDecayMs ?? DEFAULT_MOOD_DECAY_MS;
+    if (this.now() - entry.updatedAt > decayMs) {
+      this.channelMoods.delete(channelId);
+      return "平靜";
+    }
+    return entry.mood;
+  }
+
+  setMood(channelId: string, mood: string): void {
+    const cleaned = mood.trim();
+    if (!cleaned) return;
+    this.channelMoods.set(channelId, { mood: cleaned, updatedAt: this.now() });
+  }
+
+  recordInteraction(channelId: string): void {
+    this.lastInteractionAt.set(channelId, this.now());
+  }
+
+  getLastInteractionAt(channelId: string): number | undefined {
+    return this.lastInteractionAt.get(channelId);
+  }
+
+  /** 檢查該頻道是否允許發送偶發補話（預設每頻道至少間隔 5 分鐘）；允許時記錄時間。 */
+  consumeFollowupSlot(channelId: string): boolean {
+    const cooldown = this.options.followupCooldownMs ?? DEFAULT_FOLLOWUP_COOLDOWN_MS;
+    const now = this.now();
+    const prev = this.lastFollowupAt.get(channelId);
+    if (prev !== undefined && now - prev < cooldown) return false;
+    this.lastFollowupAt.set(channelId, now);
+    return true;
+  }
+
+  /** 檢查該頻道是否允許未 @ 的名字插嘴（防洗頻冷卻）。 */
+  allowNameTrigger(channelId: string): boolean {
+    const cooldown = this.options.nameTriggerCooldownMs ?? DEFAULT_NAME_TRIGGER_COOLDOWN_MS;
+    if (cooldown <= 0) return true;
+    const now = this.now();
+    const prev = this.lastNameTriggerAt.get(channelId);
+    if (prev !== undefined && now - prev < cooldown) return false;
+    this.lastNameTriggerAt.set(channelId, now);
+    return true;
+  }
+
+  /** 產生動態附加於系統提示詞尾端的時間感、心情、日記與內聯控制規則。 */
+  buildPromptSection(channelId: string, opts: LivenessPromptOptions): string {
+    const nowMs = this.now();
+    const schedule = getTaipeiSchedule(new Date(nowMs));
+    const mood = this.getMood(channelId);
+    const gap = formatElapsedGap(this.lastInteractionAt.get(channelId), nowMs);
+
+    const lines = [
+      "## 目前狀態與互動節奏",
+      `- 現在台灣時間：${schedule.displayTime}｜你正在：${schedule.activity}｜目前心情：${mood}｜本頻道互動：${gap}`,
+    ];
+
+    if (opts.recentDiaries && opts.recentDiaries.length > 0) {
+      const diaryText = opts.recentDiaries
+        .slice(0, 2)
+        .map((d) => `[${d.diaryDate}] ${d.summary}`)
+        .join(" / ");
+      lines.push(`- 近期魚缸日記（僅當背景回憶，不必硬提）：${diaryText}`);
+    }
+
+    const controls: string[] = [];
+    if (opts.allowReact) {
+      controls.push(
+        "表情反應（偶爾用）：只有真的覺得特別好笑、無語、認同或被戳中時，才在開頭加 `[react:單一表情符號]`（如 `[react:😂]`、`[react:👀]`、`[react:💀]`）；大多數普通對話不要加。",
+      );
+    }
+    if (opts.allowMood !== false) {
+      controls.push(
+        "心情延續（選用）：當對話讓你心情明顯改變時，可在開頭加 `[mood:心情詞]`（如 `[mood:得意]`、`[mood:氣噗噗]`、`[mood:害羞]`、`[mood:無奈]`）。",
+      );
+    }
+    if (opts.allowFollowup) {
+      controls.push(
+        "偶發補話（極少用）：絕大多數時候不要用；只有剛回完還想偷補一句小吐槽或關心時，才在整段最後加 `[followup:簡短一句]`。",
+      );
+    }
+    if (controls.length > 0) {
+      lines.push(...controls.map((c) => `- ${c}`));
+      lines.push("- 以上方括號標籤會由系統自動隱藏與執行，絕不要在正文提及或解釋標籤。");
+    }
+
+    return lines.join("\n");
+  }
+}
+
+const DIARY_SYSTEM_PROMPT = [
+  "你是大肥魚，正在寫短短的「今日魚缸觀察小日記」。",
+  "請根據今天頻道的對話片段，用大肥魚第一人稱（台灣繁體中文、嘴硬心軟、輕鬆隨口筆記的口吻）寫 1～2 句總結（合計不超過 90 字），記下今天大家聊了什麼有趣的事或對誰的印象。",
+  "規則：只輸出純日記文字，不加日期標題、不條列、不編造對話中沒出現的事、不寫入任何金鑰或隱私帳號。",
+].join("\n");
+
+export interface ChannelDiaryWriterOptions {
+  runWhenIdle: <T>(task: () => Promise<T>) => Promise<T | undefined>;
+  formatText?: (text: string) => string;
+  minMessages?: number;
+  updateIntervalMs?: number;
+  onUpdated?: (channelId: string, diaryDate: string, summary: string) => void;
+  now?: () => number;
+}
+
+/** 背景閒置時更新每日頻道小日記，絕不阻擋正常對話。 */
+export class ChannelDiaryWriter {
+  private readonly pendingByChannel = new Map<string, Array<{ speaker: string; text: string }>>();
+  private readonly inflight = new Set<string>();
+
+  constructor(
+    private readonly completer: ChatCompleter,
+    private readonly store: ChannelDiaryStore,
+    private readonly options: ChannelDiaryWriterOptions,
+  ) {}
+
+  private now(): number {
+    return this.options.now ? this.options.now() : Date.now();
+  }
+
+  /** 記錄一則對話到當日觀察緩衝，累積達門檻且距上次更新夠久時於閒置佇列寫日記。 */
+  recordTurn(channelId: string, speaker: string, userText: string, assistantReply: string): void {
+    const buf = this.pendingByChannel.get(channelId) ?? [];
+    buf.push({ speaker, text: userText.slice(0, 100) });
+    buf.push({ speaker: "大肥魚", text: assistantReply.slice(0, 100) });
+    if (buf.length > 24) buf.splice(0, buf.length - 24);
+    this.pendingByChannel.set(channelId, buf);
+
+    const minMsgs = this.options.minMessages ?? DIARY_MIN_MESSAGES;
+    if (buf.length < minMsgs || this.inflight.has(channelId)) return;
+
+    const nowMs = this.now();
+    const today = getTaipeiSchedule(new Date(nowMs)).dateKey;
+    const existing = this.store.get(channelId, today);
+    const minInterval = this.options.updateIntervalMs ?? DIARY_UPDATE_INTERVAL_MS;
+    if (existing && nowMs - existing.updatedAt < minInterval) return;
+
+    void this.scheduleWrite(channelId, today, [...buf], existing);
+  }
+
+  private async scheduleWrite(
+    channelId: string,
+    diaryDate: string,
+    turns: Array<{ speaker: string; text: string }>,
+    existing: ChannelDiaryEntry | null,
+  ): Promise<void> {
+    this.inflight.add(channelId);
+    try {
+      await this.options.runWhenIdle(async () => {
+        const transcript = turns.map((t) => `${t.speaker}：${t.text}`).join("\n");
+        const userPrompt = [
+          existing ? `今天稍早寫過的小日記：${existing.summary}\n請融合以下新對話更新成 1～2 句：` : "今天頻道的最近對話：",
+          transcript,
+        ].join("\n");
+        const messages: ChatMessage[] = [
+          { role: "system", content: DIARY_SYSTEM_PROMPT },
+          { role: "user", content: userPrompt },
+        ];
+        const raw = await this.completer.complete(messages);
+        const cleaned = (this.options.formatText ? this.options.formatText(raw) : raw)
+          .replace(/[\r\n]+/g, " ")
+          .trim();
+        if (!cleaned) return;
+        const nextCount = (existing?.msgCount ?? 0) + turns.length;
+        this.store.upsert(channelId, diaryDate, cleaned, nextCount, this.now());
+        this.pendingByChannel.set(channelId, []);
+        this.options.onUpdated?.(channelId, diaryDate, cleaned);
+      });
+    } catch {
+      // 背景日記失敗靜默略過，不影響正常對話
+    } finally {
+      this.inflight.delete(channelId);
+    }
+  }
+}

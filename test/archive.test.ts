@@ -94,7 +94,7 @@ test("formatRagReference 同時組合提及成員公開記憶與 ±2 歷史片�
   assert.ok(formatted);
   assert.ok(estimateTokens(formatted) <= 300);
   assert.match(formatted, /提及成員的公開頻道記憶/);
-  assert.match(formatted, /小美：興趣=愛玩 Minecraft/);
+  assert.match(formatted, /記得 小美：興趣是「愛玩 Minecraft」/);
   assert.match(formatted, /頻道歷史片段 1｜2026-12-01/);
   assert.match(formatted, /小明：上次吃麻辣鍋超辣/);
 });

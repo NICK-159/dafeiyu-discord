@@ -154,6 +154,8 @@ test("VtsAdapter 完成首次取 Token、重連免授權、PCM 嘴型驅動與�
         idleMotion: false,
         lipSyncGain: 3.5,
         expressionAutoResetMs: 0,
+        autoDiscover: false,
+        excludeActions: [],
         expressions: { 開心: "smile.exp3.json" },
       },
       socketFactory: makeSocket,
@@ -204,6 +206,8 @@ test("VtsAdapter 完成首次取 Token、重連免授權、PCM 嘴型驅動與�
         idleMotion: false,
         lipSyncGain: 3.5,
         expressionAutoResetMs: 0,
+        autoDiscover: true,
+        excludeActions: [],
         expressions: {},
       },
       socketFactory: makeSocket,
@@ -283,6 +287,8 @@ test("loadAppConfig 驗證 VTube Studio 設定", () => {
   assert.equal(def.vts.idleMotion, true);
   assert.equal(def.vts.lipSyncGain, 7.5);
   assert.equal(def.vts.expressionAutoResetMs, 18000);
+  assert.equal(def.vts.autoDiscover, true);
+  assert.deepEqual(def.vts.excludeActions, []);
   assert.deepEqual(def.vts.expressions, {});
 
   const custom = loadAppConfig({
@@ -292,6 +298,8 @@ test("loadAppConfig 驗證 VTube Studio 設定", () => {
     VTS_IDLE_MOTION: "false",
     VTS_LIPSYNC_GAIN: "4.5",
     VTS_EXPRESSION_AUTO_RESET_MS: "0",
+    VTS_AUTO_DISCOVER: "false",
+    VTS_EXCLUDE_ACTIONS: "脫鞋, 體型",
     VTS_EXPRESSIONS: "開心=smile.exp3.json, 生氣=angry.exp3.json",
   });
   assert.equal(custom.vts.enabled, true);
@@ -299,6 +307,8 @@ test("loadAppConfig 驗證 VTube Studio 設定", () => {
   assert.equal(custom.vts.idleMotion, false);
   assert.equal(custom.vts.lipSyncGain, 4.5);
   assert.equal(custom.vts.expressionAutoResetMs, 0);
+  assert.equal(custom.vts.autoDiscover, false);
+  assert.deepEqual(custom.vts.excludeActions, ["脫鞋", "體型"]);
   assert.deepEqual(custom.vts.expressions, { 開心: "smile.exp3.json", 生氣: "angry.exp3.json" });
 
   assert.throws(() => loadAppConfig({ ...BASE_ENV, VTS_WS_URL: "http://127.0.0.1:8001" }), ConfigError);
@@ -385,6 +395,8 @@ test("VtsAdapter 30 FPS 虛擬鏡頭迴圈輸出完整追蹤軸，且白名單�
         idleMotion: true,
         lipSyncGain: 7.5,
         expressionAutoResetMs: 0,
+        autoDiscover: false,
+        excludeActions: [],
         expressions: { 臉紅: "脸红.exp3.json" },
       },
       socketFactory: makeSocket,
@@ -396,8 +408,8 @@ test("VtsAdapter 30 FPS 虛擬鏡頭迴圈輸出完整追蹤軸，且白名單�
     // 白名單模式仍應將 6 種內建肢體動作、reset 與目前表情納入系統提示詞
     const prompt = vts.getPromptCapabilitySection();
     assert.ok(prompt);
-    assert.match(prompt, /可用表情：臉紅、reset（恢復預設）/);
-    assert.match(prompt, /可用動作：點頭、搖頭、歪頭、湊近、嚇一跳、害羞/);
+    assert.match(prompt, /可用表情與道具：臉紅、reset（恢復預設）/);
+    assert.match(prompt, /可用肢體動作：點頭、搖頭、歪頭、湊近、嚇一跳、害羞/);
     assert.match(prompt, /目前表情：預設/);
 
     // 切換思考狀態並同時執行「表情＋動作」複合指令
@@ -477,6 +489,8 @@ test("resetExpressions 會清除 VTS 重啟殘留的白名單表情，但不動�
         idleMotion: false,
         lipSyncGain: 7.5,
         expressionAutoResetMs: 0,
+        autoDiscover: false,
+        excludeActions: [],
         expressions: { 臉紅: "脸红.exp3.json" },
       },
       socketFactory: makeSocket,
@@ -548,7 +562,7 @@ test("VtsAdapter 自動同步表情與快捷鍵動作、支援繁簡對應、白
   };
 
   try {
-    // 1. 自動探索模式（無白名單）＋ 40ms 自動恢復
+    // 1. 自動探索模式（含黑名單排除與預設開啟服裝保護）＋ 40ms 自動恢復
     const autoVts = new VtsAdapter({
       config: {
         enabled: true,
@@ -557,6 +571,8 @@ test("VtsAdapter 自動同步表情與快捷鍵動作、支援繁簡對應、白
         idleMotion: false,
         lipSyncGain: 7.5,
         expressionAutoResetMs: 40,
+        autoDiscover: true,
+        excludeActions: ["脫鞋"],
         expressions: {},
       },
       socketFactory: makeSocket,
@@ -568,8 +584,8 @@ test("VtsAdapter 自動同步表情與快捷鍵動作、支援繁簡對應、白
 
     const promptSection = autoVts.getPromptCapabilitySection();
     assert.ok(promptSection);
-    assert.match(promptSection, /可用表情：臉紅、黑臉/);
-    assert.match(promptSection, /可用動作：揮手/);
+    assert.match(promptSection, /可用表情與道具：臉紅、黑臉/);
+    assert.match(promptSection, /可用模型動畫與操控：揮手/);
 
     // 以繁體名稱觸發簡體檔名表情，並於 40ms 後自動恢復預設
     assert.equal(await autoVts.applyDirective("臉紅"), true);
@@ -603,7 +619,7 @@ test("VtsAdapter 自動同步表情與快捷鍵動作、支援繁簡對應、白
     autoVts.close();
     assert.equal(autoVts.getPromptCapabilitySection(), undefined, "關閉後不應再注入提示詞");
 
-    // 2. 白名單模式：只暴露白名單表情、不暴露快捷鍵且拒絕未列白名單指令
+    // 2. 嚴格白名單模式（autoDiscover: false）：只暴露白名單表情、不暴露快捷鍵且拒絕未列白名單指令
     const wlVts = new VtsAdapter({
       config: {
         enabled: true,
@@ -612,6 +628,8 @@ test("VtsAdapter 自動同步表情與快捷鍵動作、支援繁簡對應、白
         idleMotion: false,
         lipSyncGain: 7.5,
         expressionAutoResetMs: 0,
+        autoDiscover: false,
+        excludeActions: [],
         expressions: { 害羞: "脸红.exp3.json" },
       },
       socketFactory: makeSocket,
@@ -621,12 +639,39 @@ test("VtsAdapter 自動同步表情與快捷鍵動作、支援繁簡對應、白
     await new Promise((r) => setTimeout(r, 40));
     const wlSection = wlVts.getPromptCapabilitySection();
     assert.ok(wlSection);
-    assert.match(wlSection, /可用表情：害羞/);
+    assert.match(wlSection, /可用表情與道具：害羞/);
     assert.ok(!wlSection.includes("黑臉"));
     assert.ok(!wlSection.includes("揮手"));
     assert.equal(await wlVts.applyDirective("揮手"), false, "白名單模式不得觸發未授權動作");
     assert.equal(await wlVts.applyDirective("害羞"), true);
     wlVts.close();
+
+    // 3. 自動探索模式合併別名＋排除黑名單＋同時組合表情與模型動畫
+    const mergeVts = new VtsAdapter({
+      config: {
+        enabled: true,
+        wsUrl: "ws://127.0.0.1:8001",
+        tokenPath,
+        idleMotion: false,
+        lipSyncGain: 7.5,
+        expressionAutoResetMs: 0,
+        autoDiscover: true,
+        excludeActions: ["黑臉"],
+        expressions: { 害羞: "脸红.exp3.json" },
+      },
+      socketFactory: makeSocket,
+      onLog: () => undefined,
+    });
+    mergeVts.start();
+    await new Promise((r) => setTimeout(r, 40));
+    const mergedSection = mergeVts.getPromptCapabilitySection();
+    assert.ok(mergedSection);
+    assert.match(mergedSection, /可用表情與道具：害羞、reset/);
+    assert.ok(!mergedSection.includes("黑臉"), "黑名單項目不應出現在提示詞中");
+    assert.match(mergedSection, /可用模型動畫與操控：揮手/);
+    assert.equal(await mergeVts.applyDirective("黑臉"), false, "黑名單項目應禁止觸發");
+    assert.equal(await mergeVts.applyDirectives(["害羞", "揮手"]), true);
+    mergeVts.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

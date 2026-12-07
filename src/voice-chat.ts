@@ -38,6 +38,7 @@ export interface VoiceChatPipelineOptions {
   tts: TtsProvider | null;
   wakeWords?: readonly string[];
   onOverlayEvent?: (event: OverlayUpdate) => void;
+  getGuildPersonaSection?: (guildId: string) => string | undefined;
   onLog?: (message: string) => void;
 }
 
@@ -134,10 +135,12 @@ export class VoiceChatPipeline {
     const llmStart = Date.now();
     let answer: string;
     try {
+      const guildPersonaSection = this.options.getGuildPersonaSection?.(segment.guildId);
       answer = await replier.reply(
         `voice:${segment.channelId}`,
         `${VOICE_STYLE_PREFIX}\n${wake.text}`,
         segment.speaker,
+        guildPersonaSection ? { extraSystemPrompt: guildPersonaSection } : undefined,
       );
     } catch (error) {
       if (!this.isStale(segment.guildId, gen, signal)) {

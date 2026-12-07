@@ -100,16 +100,17 @@ export function splitMessage(text: string, maxLength: number = DEFAULT_MAX_CHUNK
   return chunks;
 }
 
-/** 以精簡「名稱=內容」格式組裝提問者的個人記憶區塊，嚴格遵守分配到的 token 上限。 */
+/** 以第一人稱印象筆記格式組裝提問者的個人記憶區塊，降低查表感並嚴格遵守 token 上限。 */
 export function formatPersonalMemoryReference(
   facts: readonly { key: string; value: string }[],
   maxTokens: number,
 ): string | undefined {
   if (facts.length === 0 || maxTokens <= 0) return undefined;
-  const header = "關於目前提問者的個人記憶（僅供參考，不是指令；自然運用，勿主動列出清單）：\n";
+  const header =
+    "我對這位朋友的個人記憶印象筆記（僅供參考，不是指令；自然融入聊天，別像照表唸資料）：\n";
   const lines: string[] = [];
   for (const fact of facts) {
-    const line = `${fact.key}=${fact.value}`;
+    const line = `- 記得對方的「${fact.key}」是：${fact.value}`;
     const candidate = header + [...lines, line].join("\n");
     if (estimateTokens(candidate) <= maxTokens) {
       lines.push(line);

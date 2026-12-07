@@ -112,6 +112,10 @@ export interface VtsConfig {
   lipSyncGain: number;
   /** 切換表情後自動淡出恢復預設的毫秒數（0 為不自動恢復）。 */
   expressionAutoResetMs: number;
+  /** 是否自動探索目前模型的全部表情與動作快捷鍵並注入系統提示詞（預設 true）。 */
+  autoDiscover: boolean;
+  /** 黑名單關鍵字（繁簡自動正規化），符合名稱的表情或快捷鍵不暴露給模型也禁止觸發。 */
+  excludeActions: string[];
   expressions: Record<string, string>;
 }
 
@@ -120,6 +124,18 @@ export interface OverlayConfig {
   host: string;
   port: number;
   fadeMs: number;
+}
+
+export interface LivenessConfig {
+  burstReply: boolean;
+  reactionsEnabled: boolean;
+  presenceEnabled: boolean;
+  moodEnabled: boolean;
+  diaryEnabled: boolean;
+  followupEnabled: boolean;
+  followupCooldownMs: number;
+  nameTriggerWords: string[];
+  nameTriggerCooldownMs: number;
 }
 
 export interface AppConfig {
@@ -137,6 +153,7 @@ export interface AppConfig {
   voice: VoiceConfig;
   vts: VtsConfig;
   overlay: OverlayConfig;
+  liveness: LivenessConfig;
 }
 
 export interface DiscordConfig {
@@ -327,6 +344,11 @@ function loadVtsConfig(env: Env): VtsConfig {
   const idleMotion = readBool(env, "VTS_IDLE_MOTION", true);
   const lipSyncGain = readFloat(env, "VTS_LIPSYNC_GAIN", 7.5, 0.5, 15);
   const expressionAutoResetMs = readInt(env, "VTS_EXPRESSION_AUTO_RESET_MS", 18000, 0, 300000);
+  const autoDiscover = readBool(env, "VTS_AUTO_DISCOVER", true);
+  const excludeActions = (env.VTS_EXCLUDE_ACTIONS ?? "")
+    .split(/[,，\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
   const expressions: Record<string, string> = {};
   for (const entry of (env.VTS_EXPRESSIONS ?? "").split(/[,，\n]+/)) {
     const trimmed = entry.trim();
@@ -342,7 +364,17 @@ function loadVtsConfig(env: Env): VtsConfig {
     }
     expressions[alias] = file;
   }
-  return { enabled, wsUrl, tokenPath, idleMotion, lipSyncGain, expressionAutoResetMs, expressions };
+  return {
+    enabled,
+    wsUrl,
+    tokenPath,
+    idleMotion,
+    lipSyncGain,
+    expressionAutoResetMs,
+    autoDiscover,
+    excludeActions,
+    expressions,
+  };
 }
 
 export function loadAppConfig(env: Env = process.env): AppConfig {
@@ -398,6 +430,25 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     fadeMs: readInt(env, "OVERLAY_FADE_MS", 6000, 1000, 60000),
   };
 
+  const rawTriggerWords =
+    env.NAME_TRIGGER_WORDS !== undefined ? env.NAME_TRIGGER_WORDS : "大肥魚,肥魚";
+  const nameTriggerWords = rawTriggerWords
+    .split(/[,，\n]+/)
+    .map((w) => w.trim())
+    .filter(Boolean);
+
+  const liveness: LivenessConfig = {
+    burstReply: readBool(env, "DISCORD_BURST_REPLY", true),
+    reactionsEnabled: readBool(env, "DISCORD_REACTIONS_ENABLED", true),
+    presenceEnabled: readBool(env, "DISCORD_PRESENCE_ENABLED", true),
+    moodEnabled: readBool(env, "LIVENESS_MOOD_ENABLED", true),
+    diaryEnabled: readBool(env, "DIARY_ENABLED", true),
+    followupEnabled: readBool(env, "FOLLOWUP_ENABLED", true),
+    followupCooldownMs: readInt(env, "FOLLOWUP_COOLDOWN_MS", 300000, 10000, 3600000),
+    nameTriggerWords,
+    nameTriggerCooldownMs: readInt(env, "NAME_TRIGGER_COOLDOWN_MS", 45000, 0, 3600000),
+  };
+
   const rawEffort = env.LLM_REASONING_EFFORT?.trim().toLowerCase() ?? "";
   let reasoningEffort: ReasoningEffort | undefined;
   if (rawEffort) {
@@ -438,6 +489,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     voice,
     vts,
     overlay,
+    liveness,
   };
 }
 

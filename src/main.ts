@@ -9,6 +9,14 @@ import {
   loadPersona,
 } from "./config.js";
 import { ChatCompletionsClient } from "./llm.js";
+import { GuildPersonaStore } from "./guild-persona.js";
+import {
+  ChannelDiaryStore,
+  ChannelDiaryWriter,
+  LivenessTracker,
+  inferMoodFromLive2dDirectives,
+  parseAndStripLivenessTags,
+} from "./liveness.js";
 import { createToolsFromConfig } from "./tools.js";
 import { toTraditionalTaiwan } from "./traditional.js";
 
@@ -24,6 +32,11 @@ async function main(): Promise<void> {
     onSearchError: (message) => {
       console.warn(`[search] ${message}`);
     },
+  });
+
+  const livenessTracker = new LivenessTracker({
+    followupCooldownMs: config.liveness.followupCooldownMs,
+    nameTriggerCooldownMs: config.liveness.nameTriggerCooldownMs,
   });
 
   // Discord 分支若啟用 VTube Studio，先準備轉接層（驗證設定後才啟動連線）。
@@ -44,19 +57,47 @@ async function main(): Promise<void> {
     historyMaxMessages: config.historyMaxMessages,
     queueMaxPending: config.queueMaxPending,
     budgetPercentages: config.budgetPercentages,
-    ...(vts
-      ? {
-          getSystemPromptAddon: () => vts.getPromptCapabilitySection(),
-          transformReply: (raw: string) => {
-            if (!parseLive2dTags) return raw;
-            const parsed = parseLive2dTags(raw);
-            if (parsed.directives.length > 0) {
-              void vts.applyDirectives(parsed.directives);
-            }
-            return parsed.text;
-          },
+    getSystemPromptAddon: (channelId: string) => {
+      const parts: string[] = [];
+      if (vts) {
+        const vtsSection = vts.getPromptCapabilitySection();
+        if (vtsSection) parts.push(vtsSection);
+      }
+      // 終端機或語音模式也帶入簡潔時間感與心情狀態（Discord 文字由 discord.ts 帶入完整互動段）
+      if (cliMode || channelId.startsWith("voice:")) {
+        parts.push(
+          livenessTracker.buildPromptSection(channelId, {
+            allowReact: false,
+            allowFollowup: false,
+            allowMood: config.liveness.moodEnabled,
+          }),
+        );
+      }
+      return parts.length > 0 ? parts.join("\n\n") : undefined;
+    },
+    transformReply: (raw: string, channelId: string) => {
+      let current = raw;
+      if (vts && parseLive2dTags) {
+        const parsedLive2d = parseLive2dTags(current);
+        if (parsedLive2d.directives.length > 0) {
+          void vts.applyDirectives(parsedLive2d.directives);
+          if (config.liveness.moodEnabled) {
+            const inferred = inferMoodFromLive2dDirectives(parsedLive2d.directives);
+            if (inferred) livenessTracker.setMood(channelId, inferred);
+          }
         }
-      : {}),
+        current = parsedLive2d.text;
+      }
+      // 兜底剝除可能殘留的 [react/mood/followup] 標籤（例如語音或終端機模式），確保絕不外露
+      const parsedLiveness = parseAndStripLivenessTags(current);
+      if (parsedLiveness.mood && config.liveness.moodEnabled) {
+        livenessTracker.setMood(channelId, parsedLiveness.mood);
+      }
+      if (cliMode || channelId.startsWith("voice:")) {
+        livenessTracker.recordInteraction(channelId);
+      }
+      return parsedLiveness.text;
+    },
     ...(formatText ? { formatReply: formatText } : {}),
     ...(tools ? { tools } : {}),
     ...(!cliMode && tools
@@ -115,10 +156,8 @@ async function main(): Promise<void> {
   const discordConfig = loadDiscordConfig();
   const { startDiscordBot } = await import("./discord.js");
   const { planRagLookup } = await import("./rag.js");
-  const db =
-    config.memory.enabled || config.archive.enabled
-      ? (await import("./db.js")).openDatabase(config.dbPath)
-      : null;
+  const db = (await import("./db.js")).openDatabase(config.dbPath);
+  const guildPersonaStore = new GuildPersonaStore(db);
   const memoryStore =
     db && config.memory.enabled
       ? new (await import("./memory.js")).MemoryStore(db, config.memory.ttlDays)
@@ -137,6 +176,16 @@ async function main(): Promise<void> {
     db && config.archive.enabled
       ? new (await import("./archive.js")).ChannelArchiveStore(db)
       : null;
+  const diaryStore = db && config.liveness.diaryEnabled ? new ChannelDiaryStore(db) : null;
+  const diaryWriter = diaryStore
+    ? new ChannelDiaryWriter(completer, diaryStore, {
+        runWhenIdle: (task) => engine.runWhenIdle(task),
+        ...(formatText ? { formatText } : {}),
+        onUpdated: (_channelId, date, summary) => {
+          console.log(`[diary] 已更新今日頻道小日記（${date}）：${summary}`);
+        },
+      })
+    : null;
 
   let overlay: import("./overlay.js").OverlayServer | null = null;
   if (config.overlay.enabled) {
@@ -188,6 +237,7 @@ async function main(): Promise<void> {
         tts,
         wakeWords: config.voice.wakeWords,
         ...(onOverlayEvent ? { onOverlayEvent } : {}),
+        getGuildPersonaSection: (guildId) => guildPersonaStore.getPromptSection(guildId),
       });
       voice.setHooks({
         onSpeechSegment: (segment) => voiceChat!.handleSpeechSegment(segment),
@@ -210,7 +260,9 @@ async function main(): Promise<void> {
         ? `${Math.round(config.vts.expressionAutoResetMs / 1000)} 秒自動恢復`
         : "不自動恢復";
     const modeLabel =
-      exprNames.length > 0 ? `白名單表情：${exprNames.join("、")}` : "自動同步模型表情與動作";
+      !config.vts.autoDiscover && exprNames.length > 0
+        ? `僅白名單表情：${exprNames.join("、")}`
+        : `全自動同步模型表情與動作${config.vts.excludeActions.length > 0 ? `（排除：${config.vts.excludeActions.join("、")}）` : ""}`;
     console.log(
       `[vts] Live2D 已啟用（${config.vts.wsUrl}｜待機動作：${config.vts.idleMotion ? "開" : "關"}｜${modeLabel}｜${resetLabel}）`,
     );
@@ -252,6 +304,12 @@ async function main(): Promise<void> {
       voiceChat,
       vts,
       ...(onOverlayEvent ? { onOverlayEvent } : {}),
+      liveness: config.liveness,
+      livenessTracker,
+      diaryStore,
+      diaryWriter,
+      guildPersonaStore,
+      ...(formatText ? { formatText } : {}),
       replier: engine,
     });
   } catch (error) {
