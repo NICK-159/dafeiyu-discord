@@ -739,9 +739,10 @@ test("VtsAdapter 動態讀取 VTS InputParameterListRequest 上下限並以模�
                 { name: "FacePositionZ", min: -3, max: 3, defaultValue: 0, value: 0 },
                 { name: "EyeRightX", min: -1, max: 1, defaultValue: 0, value: 0 },
                 { name: "EyeRightY", min: -1, max: 1, defaultValue: 0, value: 0 },
-                { name: "EyeOpenLeft", min: 0, max: 1, defaultValue: 0.9, value: 0.9 },
-                { name: "EyeOpenRight", min: 0, max: 1, defaultValue: 0.9, value: 0.9 },
-                { name: "Brows", min: 0, max: 1, defaultValue: 0.4, value: 0.4 },
+                // 模擬真實 VTS：EyeOpenLeft/Right 與 Brows 的 defaultValue 常回傳 0（未追蹤基準）
+                { name: "EyeOpenLeft", min: 0, max: 1, defaultValue: 0, value: 0 },
+                { name: "EyeOpenRight", min: 0, max: 1, defaultValue: 0, value: 0 },
+                { name: "Brows", min: 0, max: 1, defaultValue: 0, value: 0 },
                 { name: "MouthOpen", min: 0, max: 0.7, defaultValue: 0, value: 0 },
                 { name: "MouthSmile", min: 0, max: 1, defaultValue: 0.5, value: 0.5 },
               ],
@@ -808,6 +809,12 @@ test("VtsAdapter 動態讀取 VTS InputParameterListRequest 上下限並以模�
       if (angleX) {
         assert.ok(angleX.value >= -12 && angleX.value <= 12, `FaceAngleX 超出動態上下限：${angleX.value}`);
       }
+      const eyeL = vals.find((v) => v.id === "EyeOpenLeft");
+      const eyeR = vals.find((v) => v.id === "EyeOpenRight");
+      const brows = vals.find((v) => v.id === "Brows");
+      if (eyeL) assert.equal(eyeL.value, 1, "即使 VTS defaultValue=0，平時也應張眼（1）而非瞇瞇眼");
+      if (eyeR) assert.equal(eyeR.value, 1, "即使 VTS defaultValue=0，平時也應張眼（1）而非瞇瞇眼");
+      if (brows) assert.ok(brows.value >= 0.4 && brows.value <= 0.65, `Brows 應維持中性高度附近，實得 ${brows.value}`);
     }
 
     // 3. 嘴型最大值受動態 MouthOpen max=0.7 限制

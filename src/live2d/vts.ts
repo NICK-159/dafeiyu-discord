@@ -746,10 +746,10 @@ export class VtsAdapter {
       }
 
       // 2) 不規則自然眨眼（20% 機率可愛雙眨眼）
-      const defaultEyeOpenLeft = this.getParamDefault("EyeOpenLeft", 1);
-      const defaultEyeOpenRight = this.getParamDefault("EyeOpenRight", 1);
-      let eyeOpenLeft = defaultEyeOpenLeft;
-      let eyeOpenRight = defaultEyeOpenRight;
+      // 注意：VTS InputParameterListRequest 的 EyeOpenLeft/Right defaultValue 常為 0（未追蹤歸零值），
+      // 正常張眼應取 1（並對齊實際上限），眨眼才降到 0，否則會全程閉眼變成瞇瞇眼。
+      let eyeOpenLeft = this.clampToParam("EyeOpenLeft", 1, 0, 1);
+      let eyeOpenRight = this.clampToParam("EyeOpenRight", 1, 0, 1);
       if (this.pendingSecondBlinkAt > 0 && now >= this.pendingSecondBlinkAt) {
         this.blinkUntil = now + 135;
         this.pendingSecondBlinkAt = 0;
@@ -798,10 +798,10 @@ export class VtsAdapter {
       let targetPosX = this.driftTarget.posX + Math.sin(t * 0.47) * 0.4;
       let targetPosY = this.driftTarget.posY + breathY;
       let targetPosZ = Math.sin(t * 0.38) * 0.45;
-      const defaultBrows = this.getParamDefault("Brows", 0.5);
+      const neutralBrows = this.getParamMidpoint("Brows", 0.5);
       let targetEyeX = this.gazeTarget.x;
       let targetEyeY = this.gazeTarget.y;
-      let targetBrows = defaultBrows + Math.sin(t * 0.5) * 0.04;
+      let targetBrows = neutralBrows + Math.sin(t * 0.5) * 0.04;
 
       if (isSpeaking) {
         // 說話時眼神回到看著對方，並跟著語音音量與節奏自然點頭擺動
@@ -927,9 +927,9 @@ export class VtsAdapter {
     return Math.max(fallbackMin, Math.min(fallbackMax, value));
   }
 
-  private getParamDefault(id: string, fallback: number): number {
+  private getParamMidpoint(id: string, fallback: number): number {
     const bounds = this.cachedParameterBounds.get(id);
-    return bounds ? bounds.defaultValue : fallback;
+    return bounds ? (bounds.min + bounds.max) / 2 : fallback;
   }
 
   private injectParameters(values: Array<{ id: string; value: number }>): Promise<void> {
@@ -1149,7 +1149,7 @@ export class VtsAdapter {
       });
     }
     if (this.cachedParameterBounds.has("Brows")) {
-      this.smoothedPose.brows = this.getParamDefault("Brows", 0.5);
+      this.smoothedPose.brows = this.getParamMidpoint("Brows", 0.5);
     }
 
     // 記下模型原本預設開啟的非白名單配件（如衣服／裝飾），避免重設表情或自動探索誤關服裝
