@@ -1,4 +1,4 @@
-import type { LlmConfig } from "./config.js";
+import type { LlmConfig } from "../config.js";
 
 export type ChatRole = "system" | "user" | "assistant";
 

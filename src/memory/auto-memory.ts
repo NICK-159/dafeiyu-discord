@@ -1,8 +1,8 @@
 import type { ChannelArchiveStore } from "./archive.js";
-import type { ChatCompleter, ChatMessage } from "./llm.js";
+import type { ChatCompleter, ChatMessage } from "../core/llm.js";
 import { MemoryError } from "./memory-errors.js";
 import type { MemoryFact, MemorySource, MemoryStore } from "./memory.js";
-import { utf8ByteLength } from "./text.js";
+import { utf8ByteLength } from "../core/text.js";
 
 export interface ExtractedFact {
   key: string;

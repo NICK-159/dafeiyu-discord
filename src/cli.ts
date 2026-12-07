@@ -1,4 +1,4 @@
-import { describeError, type Replier } from "./chat.js";
+import { describeError, type Replier } from "./core/chat.js";
 
 export interface ChatLoopOutput {
   write(text: string): void;

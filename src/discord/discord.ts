@@ -16,36 +16,36 @@ import {
   type ArchivedMessage,
   type ChannelArchiveStore,
   formatRagReference,
-} from "./archive.js";
-import type { AutoMemoryExtractor } from "./auto-memory.js";
-import { describeError, type Replier } from "./chat.js";
-import type { LivenessConfig, VisionConfig } from "./config.js";
+} from "../memory/archive.js";
+import type { AutoMemoryExtractor } from "../memory/auto-memory.js";
+import { describeError, type Replier } from "../core/chat.js";
+import type { LivenessConfig, VisionConfig } from "../config.js";
 import { GuildPersonaError, type GuildPersonaStore } from "./guild-persona.js";
-import type { ChatMessage } from "./llm.js";
+import type { ChatMessage } from "../core/llm.js";
 import {
   type ChannelDiaryStore,
   type ChannelDiaryWriter,
   type LivenessTracker,
+  type RecentGuildTextBridge,
   computeBurstDelayMs,
   getTaipeiSchedule,
   matchesNameTrigger,
   parseAndStripLivenessTags,
   splitBurstMessages,
 } from "./liveness.js";
-import { MemoryError } from "./memory-errors.js";
-import type { MemberPublicFacts, MemoryFact, MemoryStore } from "./memory.js";
-import type { OverlayUpdate } from "./overlay.js";
-import type { RagQueryPlan } from "./rag.js";
-import { formatPersonalMemoryReference, sanitizeMentions, splitMessage } from "./text.js";
+import { MemoryError } from "../memory/memory-errors.js";
+import type { MemberPublicFacts, MemoryFact, MemoryStore } from "../memory/memory.js";
+import type { RagQueryPlan } from "../memory/rag.js";
+import { formatPersonalMemoryReference, sanitizeMentions, splitMessage } from "../core/text.js";
 import {
   collectDiscordImages,
   isImageLikeAttachment,
   type AttachmentCandidate,
   type ImageInput,
-} from "./vision.js";
-import type { VoiceChatPipeline } from "./voice-chat.js";
-import type { VoiceController } from "./voice.js";
-import type { VtsAdapter } from "./vts.js";
+} from "../core/vision.js";
+import type { VoiceChatPipeline } from "../voice/voice-chat.js";
+import type { VoiceController } from "../voice/voice.js";
+import type { VtsAdapter } from "../live2d/vts.js";
 
 const TYPING_REFRESH_MS = 8000;
 const DEFAULT_USER_COOLDOWN_MS = 3000;
@@ -343,8 +343,11 @@ export async function handleSlashCommand(
   options: {
     memoryStore?: MemoryStore | null;
     guildPersonaStore?: GuildPersonaStore | null;
+    recentTextBridge?: RecentGuildTextBridge | null;
     voice?: VoiceController | null;
-    voiceChat?: Pick<VoiceChatPipeline, "cancelGuild" | "previewVoices"> | null;
+    voiceChat?: (Pick<VoiceChatPipeline, "cancelGuild" | "previewVoices"> & {
+      clearGuildContext?: (guildId: string) => void;
+    }) | null;
     vts?: Pick<
       VtsAdapter,
       "getStatus" | "listExpressions" | "pulseMouthTest" | "setExpression" | "resetExpressions"
@@ -380,6 +383,8 @@ export async function handleSlashCommand(
 
   if (commandName === "reset") {
     options.resetTimestamps?.set(interaction.channelId, (options.now ?? Date.now)());
+    options.recentTextBridge?.clearGuild(interaction.guildId);
+    options.voiceChat?.clearGuildContext?.(interaction.guildId);
     await replier.resetChannel(interaction.channelId);
     await interaction.reply({
       content: "已清除這個頻道的近期對話。",
@@ -734,8 +739,12 @@ export interface DiscordBotOptions {
     VtsAdapter,
     "getStatus" | "listExpressions" | "pulseMouthTest" | "setExpression" | "resetExpressions"
   > | null;
-  /** OBS 字幕疊加層推播（選填）。 */
-  onOverlayEvent?: (event: OverlayUpdate) => void;
+  /** 僅在未處於語音連線時更新 Live2D 姿態狀態（OBS 字幕專屬於語音，文字頻道絕不推送字幕）。 */
+  onTextActivityState?: (state: "thinking" | "idle") => void;
+  /** 檢查大肥魚目前是否正在語音頻道中（語音進行時文字回覆自動讓出 Live2D 控制權）。 */
+  isVoiceActive?: (guildId?: string) => boolean;
+  /** 同伺服器文字／貼圖脈絡橋接器（讓語音提問可自然銜接剛才文字頻道的話題與貼圖）。 */
+  recentTextBridge?: RecentGuildTextBridge | null;
   /** 活人感互動設定與狀態追蹤器（選填）。 */
   liveness?: LivenessConfig;
   livenessTracker?: LivenessTracker | null;
@@ -935,7 +944,39 @@ async function handleMessage(
     },
     options.allowedChannels,
   );
-  if (!allowed) return;
+  if (!allowed) {
+    // 若大肥魚正在同伺服器語音房中、且成員直接把圖片貼進白名單文字頻道（未 @ 大肥魚），
+    // 先快取至純記憶體橋接器，讓成員可立刻開麥克風直接問「剛貼的那張圖」。
+    if (
+      options.recentTextBridge &&
+      options.vision?.enabled &&
+      message.guildId &&
+      !message.author.bot &&
+      !message.system &&
+      message.webhookId === null &&
+      options.allowedChannels.has(message.channelId) &&
+      options.isVoiceActive?.(message.guildId)
+    ) {
+      const atts = extractAttachments(message);
+      if (atts.some(isImageLikeAttachment)) {
+        const speakerName = message.member?.displayName ?? message.author.displayName;
+        const caption = cleanContent(message.content, message.channel).trim();
+        void collectDiscordImages(atts, [], options.vision)
+          .then((res) => {
+            if (res.images.length > 0 && message.guildId) {
+              options.recentTextBridge?.recordPostedImages(
+                message.guildId,
+                speakerName,
+                caption,
+                res.images,
+              );
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
+    return;
+  }
   if (!recentIds.markIfNew(message.id)) return;
   if (!cooldown.allow(message.author.id)) return;
 
@@ -1101,12 +1142,11 @@ async function handleMessage(
   const extraSystemPrompt =
     [guildPersonaSection, livenessSection].filter(Boolean).join("\n\n") || undefined;
 
-  options.onOverlayEvent?.({
-    state: "thinking",
-    speaker,
-    userText: rawBaseText || (images.length > 0 ? "[圖片]" : ""),
-    replyText: "",
-  });
+  // 語音頻道進行中時，文字頻道僅做純文字回覆（不碰 Live2D 提示／姿態／表情，也絕不推 OBS 字幕）
+  const voiceActiveNow = options.isVoiceActive?.() ?? false;
+  if (!voiceActiveNow) {
+    options.onTextActivityState?.("thinking");
+  }
   try {
     answer = await options.replier.reply(message.channelId, text, speaker, {
       ...(historyOverride !== undefined ? { historyOverride } : {}),
@@ -1118,6 +1158,7 @@ async function handleMessage(
         : {}),
       ...(images.length > 0 ? { images } : {}),
       ...(extraSystemPrompt ? { extraSystemPrompt } : {}),
+      ...(voiceActiveNow ? { skipLive2d: true } : {}),
       onRawReply: (rawReply) => {
         const parsed = parseAndStripLivenessTags(rawReply);
         if (parsed.reactionEmoji && livenessCfg?.reactionsEnabled) {
@@ -1134,16 +1175,24 @@ async function handleMessage(
     });
     repliedOk = true;
     tracker?.recordInteraction(message.channelId);
-    options.onOverlayEvent?.({
-      state: "idle",
-      speaker,
-      userText: rawBaseText || (images.length > 0 ? "[圖片]" : ""),
-      replyText: answer,
-    });
+    if (message.guildId) {
+      options.recentTextBridge?.recordTextTurn(
+        message.guildId,
+        speaker,
+        rawBaseText || (images.length > 0 ? "[圖片]" : ""),
+        answer,
+        images,
+      );
+    }
+    if (!voiceActiveNow) {
+      options.onTextActivityState?.("idle");
+    }
   } catch (error) {
     console.error("[discord] 產生回覆失敗：", error instanceof Error ? error.message : error);
     answer = describeError(error);
-    options.onOverlayEvent?.({ state: "idle" });
+    if (!voiceActiveNow) {
+      options.onTextActivityState?.("idle");
+    }
   } finally {
     clearInterval(typingTimer);
   }
@@ -1372,6 +1421,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
       {
         memoryStore: options.memoryStore ?? null,
         guildPersonaStore: options.guildPersonaStore ?? null,
+        recentTextBridge: options.recentTextBridge ?? null,
         voice: options.voice ?? null,
         voiceChat: options.voiceChat ?? null,
         vts: options.vts ?? null,

@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { ChatCompleter, ChatMessage } from "./llm.js";
-import { toTraditionalTaiwan } from "./traditional.js";
+import type { ChatCompleter, ChatMessage } from "../core/llm.js";
+import { toTraditionalTaiwan } from "../core/traditional.js";
+import type { ImageInput } from "../core/vision.js";
 
 const TAIPEI_TIMEZONE = "Asia/Taipei";
 const DEFAULT_MOOD_DECAY_MS = 25 * 60 * 1000;
@@ -538,5 +539,140 @@ export class ChannelDiaryWriter {
     } finally {
       this.inflight.delete(channelId);
     }
+  }
+}
+
+const DEFAULT_BRIDGE_TEXT_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_BRIDGE_IMAGE_TTL_MS = 3 * 60 * 1000;
+const MAX_BRIDGE_TURNS = 3;
+const VOICE_IMAGE_REF_RE = /圖|照片|截圖|畫面|這張|那張|上面|看看|看一下|畫的|寫什麼|什麼字|裡面|這個/;
+
+export interface VoiceTextBridgeContext {
+  systemNote?: string;
+  images?: readonly ImageInput[];
+}
+
+interface GuildTextBridgeEntry {
+  turns: Array<{ speaker: string; userText: string; replyText: string; at: number }>;
+  lastImages?: { images: readonly ImageInput[]; speaker: string; caption: string; at: number };
+}
+
+/** 檢查語音提問是否正在提及剛貼到文字頻道的圖片。 */
+export function voiceMentionsImage(voiceText: string): boolean {
+  return VOICE_IMAGE_REF_RE.test(toTraditionalTaiwan(voiceText));
+}
+
+/**
+ * 同伺服器「文字／貼圖 → 語音」短期脈絡橋接器（純記憶體、不落盤）：
+ * - 語音提問可自然接續剛才同伺服器文字頻道的話題（預設保留 10 分鐘、最多 3 輪）
+ * - 若 3 分鐘內曾在文字頻道貼過圖且語音正在問圖片，直接附上暫存圖供多模態模型查看
+ */
+export class RecentGuildTextBridge {
+  private readonly guilds = new Map<string, GuildTextBridgeEntry>();
+
+  constructor(
+    private readonly options: {
+      textTtlMs?: number;
+      imageTtlMs?: number;
+      now?: () => number;
+    } = {},
+  ) {}
+
+  private now(): number {
+    return this.options.now ? this.options.now() : Date.now();
+  }
+
+  recordTextTurn(
+    guildId: string,
+    speaker: string,
+    userText: string,
+    replyText: string,
+    images?: readonly ImageInput[],
+  ): void {
+    const now = this.now();
+    const entry = this.guilds.get(guildId) ?? { turns: [] };
+    const cleanUser = Array.from(userText.replace(/\s+/g, " ").trim()).slice(0, 90).join("");
+    const cleanReply = Array.from(replyText.replace(/\s+/g, " ").trim()).slice(0, 90).join("");
+    if (cleanUser || cleanReply) {
+      entry.turns.push({ speaker, userText: cleanUser, replyText: cleanReply, at: now });
+      if (entry.turns.length > MAX_BRIDGE_TURNS) {
+        entry.turns.splice(0, entry.turns.length - MAX_BRIDGE_TURNS);
+      }
+    }
+    if (images && images.length > 0) {
+      entry.lastImages = {
+        images: [...images],
+        speaker,
+        caption: cleanUser,
+        at: now,
+      };
+    }
+    this.guilds.set(guildId, entry);
+  }
+
+  /** 單獨記錄同伺服器白名單文字頻道貼出的圖片（即使沒 @ 大肥魚，也可在 3 分鐘內直接開麥問圖）。 */
+  recordPostedImages(
+    guildId: string,
+    speaker: string,
+    caption: string,
+    images: readonly ImageInput[],
+  ): void {
+    if (images.length === 0) return;
+    const now = this.now();
+    const entry = this.guilds.get(guildId) ?? { turns: [] };
+    entry.lastImages = {
+      images: [...images],
+      speaker,
+      caption: Array.from(caption.replace(/\s+/g, " ").trim()).slice(0, 90).join(""),
+      at: now,
+    };
+    this.guilds.set(guildId, entry);
+  }
+
+  clearGuild(guildId: string): void {
+    this.guilds.delete(guildId);
+  }
+
+  getContextForVoice(guildId: string, voiceText: string): VoiceTextBridgeContext {
+    const entry = this.guilds.get(guildId);
+    if (!entry) return {};
+    const now = this.now();
+    const textTtl = this.options.textTtlMs ?? DEFAULT_BRIDGE_TEXT_TTL_MS;
+    const imageTtl = this.options.imageTtlMs ?? DEFAULT_BRIDGE_IMAGE_TTL_MS;
+
+    entry.turns = entry.turns.filter((t) => now - t.at <= textTtl);
+    if (entry.lastImages && now - entry.lastImages.at > imageTtl) {
+      delete entry.lastImages;
+    }
+
+    const lines: string[] = [];
+    for (const t of entry.turns) {
+      const part = t.replyText
+        ? `- ${t.speaker}：「${t.userText}」→ 大肥魚：「${t.replyText}」`
+        : `- ${t.speaker}：「${t.userText}」`;
+      lines.push(part);
+    }
+
+    let attachedImages: readonly ImageInput[] | undefined;
+    if (entry.lastImages && voiceMentionsImage(voiceText)) {
+      attachedImages = entry.lastImages.images;
+      const cap = entry.lastImages.caption ? `（附言：「${entry.lastImages.caption}」）` : "";
+      lines.push(
+        `- ${entry.lastImages.speaker} 剛在文字頻道貼了 ${attachedImages.length} 張圖片${cap}，已隨本輪附上供你直接查看回答。`,
+      );
+    }
+
+    if (lines.length === 0) {
+      if (entry.turns.length === 0 && !entry.lastImages) this.guilds.delete(guildId);
+      return {};
+    }
+
+    return {
+      systemNote: [
+        "## 同伺服器剛才文字頻道的近期脈絡（僅供銜接話題參考）",
+        ...lines,
+      ].join("\n"),
+      ...(attachedImages ? { images: attachedImages } : {}),
+    };
   }
 }

@@ -1,7 +1,7 @@
 import { access } from "node:fs/promises";
 import path from "node:path";
 import { createRequire } from "node:module";
-import type { AsrConfig } from "./config.js";
+import type { AsrConfig } from "../config.js";
 
 export interface AsrProvider {
   readonly name: string;
@@ -102,8 +102,19 @@ export interface SherpaSenseVoiceOptions {
 export class SherpaSenseVoiceAsrProvider implements AsrProvider {
   readonly name = "sherpa-sensevoice";
   private recognizerPromise: Promise<SherpaOfflineRecognizer> | null = null;
+  /** 內部序列佇列：多人同時結束說話時避免多個 CPU ONNX 推論並發搶執行緒。 */
+  private decodeTail: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: SherpaSenseVoiceOptions) {}
+
+  private runSerialized<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.decodeTail.then(task, task);
+    this.decodeTail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
 
   private async getRecognizer(): Promise<SherpaOfflineRecognizer> {
     if (!this.recognizerPromise) {
@@ -148,12 +159,14 @@ export class SherpaSenseVoiceAsrProvider implements AsrProvider {
     if (isSilenceOrNoise(pcm48kStereo)) return "";
     const samples = downsample48kStereoTo16kMonoFloat32(pcm48kStereo);
     if (samples.length < 1600) return "";
-    const recognizer = await this.getRecognizer();
-    const stream = recognizer.createStream();
-    stream.acceptWaveform({ sampleRate: 16000, samples });
-    const result = await recognizer.decodeAsync(stream);
-    const cleaned = cleanTranscriptText(result.text ?? "");
-    return this.options.formatText && cleaned ? this.options.formatText(cleaned) : cleaned;
+    return this.runSerialized(async () => {
+      const recognizer = await this.getRecognizer();
+      const stream = recognizer.createStream();
+      stream.acceptWaveform({ sampleRate: 16000, samples });
+      const result = await recognizer.decodeAsync(stream);
+      const cleaned = cleanTranscriptText(result.text ?? "");
+      return this.options.formatText && cleaned ? this.options.formatText(cleaned) : cleaned;
+    });
   }
 }
 

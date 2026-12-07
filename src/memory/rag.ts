@@ -1,4 +1,4 @@
-import type { ChatCompleter, ChatMessage } from "./llm.js";
+import type { ChatCompleter, ChatMessage } from "../core/llm.js";
 
 export interface RagQueryPlan {
   queries: string[];

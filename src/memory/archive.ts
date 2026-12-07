@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { openDatabase } from "./db.js";
 import type { MemberPublicFacts } from "./memory.js";
-import { estimateTokens } from "./text.js";
+import { estimateTokens } from "../core/text.js";
 
 export interface ArchivedMessage {
   channelId: string;

@@ -1,10 +1,10 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
-import type { VtsConfig } from "./config.js";
-import type { AgentTool } from "./tools.js";
-import { toTraditionalTaiwan } from "./traditional.js";
-import { PCM_BYTES_PER_SECOND } from "./voice.js";
+import type { VtsConfig } from "../config.js";
+import type { AgentTool } from "../tools/tools.js";
+import { toTraditionalTaiwan } from "../core/traditional.js";
+import { PCM_BYTES_PER_SECOND } from "../voice/voice.js";
 
 const API_NAME = "VTubeStudioPublicAPI";
 const API_VERSION = "1.0";
@@ -204,6 +204,14 @@ export interface VtsHotkeyInfo {
   file: string;
 }
 
+export interface VtsParameterInfo {
+  name: string;
+  min: number;
+  max: number;
+  defaultValue: number;
+  value: number;
+}
+
 export interface ParsedLive2dReply {
   /** 已剝除 [live2d:...] 標籤後的乾淨回覆文字。 */
   text: string;
@@ -376,6 +384,10 @@ export class VtsAdapter {
   private readonly initialActiveExpressions = new Set<string>();
   private cachedExpressions: VtsExpressionInfo[] = [];
   private cachedHotkeys: VtsHotkeyInfo[] = [];
+  private readonly cachedParameterBounds = new Map<
+    string,
+    { min: number; max: number; defaultValue: number }
+  >();
   private expressionResetTimer: ReturnType<typeof setTimeout> | null = null;
 
   // 擬真鏡頭追蹤狀態（30 FPS 平滑緩動）
@@ -470,6 +482,7 @@ export class VtsAdapter {
       this.currentModelName = "";
       this.cachedExpressions = [];
       this.cachedHotkeys = [];
+      this.cachedParameterBounds.clear();
       this.initialActiveExpressions.clear();
       this.activeGesture = null;
       this.activityState = "idle";
@@ -733,7 +746,10 @@ export class VtsAdapter {
       }
 
       // 2) 不規則自然眨眼（20% 機率可愛雙眨眼）
-      let eyeOpen = 1;
+      const defaultEyeOpenLeft = this.getParamDefault("EyeOpenLeft", 1);
+      const defaultEyeOpenRight = this.getParamDefault("EyeOpenRight", 1);
+      let eyeOpenLeft = defaultEyeOpenLeft;
+      let eyeOpenRight = defaultEyeOpenRight;
       if (this.pendingSecondBlinkAt > 0 && now >= this.pendingSecondBlinkAt) {
         this.blinkUntil = now + 135;
         this.pendingSecondBlinkAt = 0;
@@ -745,7 +761,8 @@ export class VtsAdapter {
         this.nextBlinkAt = now + 2400 + Math.floor(Math.random() * 3400);
       }
       if (now < this.blinkUntil) {
-        eyeOpen = 0;
+        eyeOpenLeft = this.clampToParam("EyeOpenLeft", 0, 0, 1);
+        eyeOpenRight = this.clampToParam("EyeOpenRight", 0, 0, 1);
       }
 
       // 3) 隨機自然目標點漂移（擺脫機械正弦波）
@@ -781,9 +798,10 @@ export class VtsAdapter {
       let targetPosX = this.driftTarget.posX + Math.sin(t * 0.47) * 0.4;
       let targetPosY = this.driftTarget.posY + breathY;
       let targetPosZ = Math.sin(t * 0.38) * 0.45;
+      const defaultBrows = this.getParamDefault("Brows", 0.5);
       let targetEyeX = this.gazeTarget.x;
       let targetEyeY = this.gazeTarget.y;
-      let targetBrows = 0.5 + Math.sin(t * 0.5) * 0.04;
+      let targetBrows = defaultBrows + Math.sin(t * 0.5) * 0.04;
 
       if (isSpeaking) {
         // 說話時眼神回到看著對方，並跟著語音音量與節奏自然點頭擺動
@@ -838,28 +856,31 @@ export class VtsAdapter {
           targetEyeX += offset.eyeX;
           targetEyeY += offset.eyeY;
           targetBrows += offset.brows;
-          if (offset.eyeOpenBoost > 0 && eyeOpen > 0) {
-            eyeOpen = Math.min(1, eyeOpen + offset.eyeOpenBoost);
+          if (offset.eyeOpenBoost > 0 && eyeOpenLeft > 0) {
+            eyeOpenLeft = this.clampToParam("EyeOpenLeft", eyeOpenLeft + offset.eyeOpenBoost, 0, 1);
+            eyeOpenRight = this.clampToParam("EyeOpenRight", eyeOpenRight + offset.eyeOpenBoost, 0, 1);
           }
         }
       }
 
-      // 6) 指數平滑阻尼，所有狀態與動作切換像真人一樣自然柔順
+      // 6) 指數平滑阻尼，所有狀態與動作切換像真人一樣自然柔順（上下限優先對齊 VTS 動態回報的實際範圍）
       const bodyAlpha = 1 - Math.exp(-(this.activeGesture ? 11 : isSpeaking ? 7.5 : 3.2) * dt);
       const eyeAlpha = 1 - Math.exp(-12 * dt);
       const p = this.smoothedPose;
-      p.angleX += (Math.max(-28, Math.min(28, targetAngleX)) - p.angleX) * bodyAlpha;
-      p.angleY += (Math.max(-25, Math.min(25, targetAngleY)) - p.angleY) * bodyAlpha;
-      p.angleZ += (Math.max(-26, Math.min(26, targetAngleZ)) - p.angleZ) * bodyAlpha;
-      p.posX += (Math.max(-6, Math.min(6, targetPosX)) - p.posX) * bodyAlpha;
-      p.posY += (Math.max(-6, Math.min(6, targetPosY)) - p.posY) * bodyAlpha;
-      p.posZ += (Math.max(-6, Math.min(6, targetPosZ)) - p.posZ) * bodyAlpha;
-      p.eyeX += (Math.max(-1, Math.min(1, targetEyeX)) - p.eyeX) * eyeAlpha;
-      p.eyeY += (Math.max(-1, Math.min(1, targetEyeY)) - p.eyeY) * eyeAlpha;
-      p.brows += (Math.max(0, Math.min(1, targetBrows)) - p.brows) * bodyAlpha;
+      p.angleX += (this.clampToParam("FaceAngleX", targetAngleX, -28, 28) - p.angleX) * bodyAlpha;
+      p.angleY += (this.clampToParam("FaceAngleY", targetAngleY, -25, 25) - p.angleY) * bodyAlpha;
+      p.angleZ += (this.clampToParam("FaceAngleZ", targetAngleZ, -26, 26) - p.angleZ) * bodyAlpha;
+      p.posX += (this.clampToParam("FacePositionX", targetPosX, -6, 6) - p.posX) * bodyAlpha;
+      p.posY += (this.clampToParam("FacePositionY", targetPosY, -6, 6) - p.posY) * bodyAlpha;
+      p.posZ += (this.clampToParam("FacePositionZ", targetPosZ, -6, 6) - p.posZ) * bodyAlpha;
+      p.eyeX += (this.clampToParam("EyeRightX", targetEyeX, -1, 1) - p.eyeX) * eyeAlpha;
+      p.eyeY += (this.clampToParam("EyeRightY", targetEyeY, -1, 1) - p.eyeY) * eyeAlpha;
+      p.brows += (this.clampToParam("Brows", targetBrows, 0, 1) - p.brows) * bodyAlpha;
 
       const r2 = (v: number): number => Math.round(v * 100) / 100;
-      const smile = Math.round((0.65 + mouthVal * 0.2) * 1000) / 1000;
+      const mouthClamped = this.clampToParam("MouthOpen", mouthVal, 0, 1);
+      const voiceClamped = this.clampToParam("VoiceVolume", mouthVal, 0, 1);
+      const smile = Math.round(this.clampToParam("MouthSmile", 0.65 + mouthClamped * 0.2, 0, 1) * 1000) / 1000;
 
       void this.injectParameters([
         { id: "FaceAngleX", value: r2(p.angleX) },
@@ -870,11 +891,11 @@ export class VtsAdapter {
         { id: "FacePositionZ", value: r2(p.posZ) },
         { id: "EyeRightX", value: r2(p.eyeX) },
         { id: "EyeRightY", value: r2(p.eyeY) },
-        { id: "EyeOpenLeft", value: eyeOpen },
-        { id: "EyeOpenRight", value: eyeOpen },
+        { id: "EyeOpenLeft", value: r2(eyeOpenLeft) },
+        { id: "EyeOpenRight", value: r2(eyeOpenRight) },
         { id: "Brows", value: r2(p.brows) },
-        { id: "MouthOpen", value: mouthVal },
-        { id: "VoiceVolume", value: mouthVal },
+        { id: "MouthOpen", value: mouthClamped },
+        { id: "VoiceVolume", value: voiceClamped },
         { id: "MouthSmile", value: smile },
       ]);
     }, MOTION_TICK_MS);
@@ -888,25 +909,55 @@ export class VtsAdapter {
     }
   }
 
+  private clampToParam(
+    id: string,
+    value: number,
+    fallbackMin: number,
+    fallbackMax: number,
+  ): number {
+    const bounds = this.cachedParameterBounds.get(id);
+    if (bounds) {
+      const low = Math.max(bounds.min, Math.min(bounds.max, fallbackMin));
+      const high = Math.min(bounds.max, Math.max(bounds.min, fallbackMax));
+      // 若 VTS 回報的實際範圍比預設更窄，遵守 VTS 真實範圍；若範圍不同（例如自訂範圍），以 VTS 上下限為最終硬界
+      const effectiveMin = bounds.min > fallbackMin ? bounds.min : low;
+      const effectiveMax = bounds.max < fallbackMax ? bounds.max : high;
+      return Math.max(effectiveMin, Math.min(effectiveMax, value));
+    }
+    return Math.max(fallbackMin, Math.min(fallbackMax, value));
+  }
+
+  private getParamDefault(id: string, fallback: number): number {
+    const bounds = this.cachedParameterBounds.get(id);
+    return bounds ? bounds.defaultValue : fallback;
+  }
+
   private injectParameters(values: Array<{ id: string; value: number }>): Promise<void> {
     if (!this.authenticated) return Promise.resolve();
+    const filtered =
+      this.cachedParameterBounds.size > 0
+        ? values.filter((v) => this.cachedParameterBounds.has(v.id))
+        : values;
+    if (filtered.length === 0) return Promise.resolve();
     return this.sendRequest("InjectParameterDataRequest", {
       faceFound: true,
       mode: "set",
-      parameterValues: values,
+      parameterValues: filtered,
     })
       .then(() => undefined)
       .catch(() => undefined);
   }
 
   private injectMouthOpen(value: number): void {
-    const clamped = Math.max(0, Math.min(1, value));
+    const clamped = this.clampToParam("MouthOpen", value, 0, 1);
+    const voiceClamped = this.clampToParam("VoiceVolume", value, 0, 1);
     this.currentMouthOpen = clamped;
     // 搭配自然微笑弧度，避免 VTS 預設 MouthSmile=0 把嘴型壓窄
-    const smile = Math.round((0.65 + clamped * 0.2) * 1000) / 1000;
+    const smile =
+      Math.round(this.clampToParam("MouthSmile", 0.65 + clamped * 0.2, 0, 1) * 1000) / 1000;
     void this.injectParameters([
       { id: "MouthOpen", value: clamped },
-      { id: "VoiceVolume", value: clamped },
+      { id: "VoiceVolume", value: voiceClamped },
       { id: "MouthSmile", value: smile },
     ]);
   }
@@ -1035,13 +1086,51 @@ export class VtsAdapter {
     });
   }
 
-  /** 連線後或切換模型時同步目前模型的名稱、表情與動作快捷鍵清單，供系統提示詞動態注入使用。 */
-  async refreshCapabilities(): Promise<{ expressions: VtsExpressionInfo[]; hotkeys: VtsHotkeyInfo[] }> {
-    if (!this.authenticated) return { expressions: [], hotkeys: [] };
-    const [modelData, expressions, hotkeys] = await Promise.all([
+  /** 查詢目前 VTube Studio 可用的全部輸入追蹤參數（含實際 min / max / defaultValue）。 */
+  async listInputParameters(): Promise<VtsParameterInfo[]> {
+    if (!this.authenticated) return [];
+    const data = await this.sendRequest("InputParameterListRequest", {});
+    const rawLists = [data.defaultParameters, data.customParameters];
+    const list: VtsParameterInfo[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawLists) {
+      if (!Array.isArray(raw)) continue;
+      for (const item of raw) {
+        if (!item || typeof item !== "object") continue;
+        const obj = item as Record<string, unknown>;
+        const name = typeof obj.name === "string" ? obj.name.trim() : "";
+        const min = typeof obj.min === "number" ? obj.min : Number.NaN;
+        const max = typeof obj.max === "number" ? obj.max : Number.NaN;
+        const defaultValue = typeof obj.defaultValue === "number" ? obj.defaultValue : 0;
+        const value = typeof obj.value === "number" ? obj.value : defaultValue;
+        if (!name || seen.has(name) || !Number.isFinite(min) || !Number.isFinite(max) || min > max) {
+          continue;
+        }
+        seen.add(name);
+        list.push({
+          name,
+          min,
+          max,
+          defaultValue: Number.isFinite(defaultValue) ? Math.max(min, Math.min(max, defaultValue)) : 0,
+          value: Number.isFinite(value) ? value : 0,
+        });
+      }
+    }
+    return list;
+  }
+
+  /** 連線後或切換模型時同步目前模型的名稱、表情、動作快捷鍵與追蹤參數上下限，供系統提示詞與動作控制動態使用。 */
+  async refreshCapabilities(): Promise<{
+    expressions: VtsExpressionInfo[];
+    hotkeys: VtsHotkeyInfo[];
+    parameters: VtsParameterInfo[];
+  }> {
+    if (!this.authenticated) return { expressions: [], hotkeys: [], parameters: [] };
+    const [modelData, expressions, hotkeys, parameters] = await Promise.all([
       this.sendRequest("CurrentModelRequest", {}).catch(() => ({})),
       this.listExpressions().catch(() => []),
       this.listHotkeys().catch(() => []),
+      this.listInputParameters().catch(() => []),
     ]);
     const modelName =
       typeof (modelData as Record<string, unknown>).modelName === "string"
@@ -1051,6 +1140,17 @@ export class VtsAdapter {
 
     this.cachedExpressions = expressions;
     this.cachedHotkeys = hotkeys;
+    this.cachedParameterBounds.clear();
+    for (const param of parameters) {
+      this.cachedParameterBounds.set(param.name, {
+        min: param.min,
+        max: param.max,
+        defaultValue: param.defaultValue,
+      });
+    }
+    if (this.cachedParameterBounds.has("Brows")) {
+      this.smoothedPose.brows = this.getParamDefault("Brows", 0.5);
+    }
 
     // 記下模型原本預設開啟的非白名單配件（如衣服／裝飾），避免重設表情或自動探索誤關服裝
     this.initialActiveExpressions.clear();
@@ -1073,10 +1173,11 @@ export class VtsAdapter {
     const exprLabel = summary.exprNames.length > 0 ? summary.exprNames.join("、") : "無";
     const modelActionLabel =
       summary.hotkeyNames.length > 0 ? summary.hotkeyNames.join("、") : "無";
+    const paramPart = parameters.length > 0 ? `｜追蹤參數(${parameters.length})` : "";
     this.log(
-      `${modelLabel}已同步｜表情(${summary.exprNames.length})：${exprLabel}｜模型動畫(${summary.hotkeyNames.length})：${modelActionLabel}`,
+      `${modelLabel}已同步｜表情(${summary.exprNames.length})：${exprLabel}｜模型動畫(${summary.hotkeyNames.length})：${modelActionLabel}${paramPart}`,
     );
-    return { expressions, hotkeys };
+    return { expressions, hotkeys, parameters };
   }
 
   /** 整理目前應暴露給系統提示詞的表情、模型動畫與內建肢體動作清單。 */
@@ -1172,10 +1273,26 @@ export class VtsAdapter {
       return undefined;
     }
 
+    // 依目前模型實際讀到的項目動態組成示範範例，不寫死任何特定模型名稱
+    const examples: string[] = [];
+    if (exprNames[0] && gestureNames[0]) {
+      examples.push(`\`[live2d:${exprNames[0]},${gestureNames[0]}] 嘿嘿\``);
+    } else if (exprNames[0]) {
+      examples.push(`\`[live2d:${exprNames[0]}] 嘿嘿\``);
+    }
+    if (hotkeyNames[0] && gestureNames[0]) {
+      examples.push(`\`[live2d:${hotkeyNames[0]},${gestureNames[0]}] 看這邊\``);
+    } else if (hotkeyNames[0]) {
+      examples.push(`\`[live2d:${hotkeyNames[0]}] 看這邊\``);
+    } else if (examples.length === 0 && gestureNames[0]) {
+      examples.push(`\`[live2d:${gestureNames[0]}] 知道了\``);
+    }
+    const exampleText = examples.length > 0 ? `（例如 ${examples.join(" 或 ")}）` : "";
+
     const lines = [
       "## Live2D 表情、動作與模型操控（選用）",
       "你目前正以 Live2D 形象顯示給對方看，可直接操控以下表情、肢體動作與模型動畫。",
-      "- 想配合語氣切換表情或做動作時，在回覆最開頭加上 `[live2d:項目]` 標籤，可用逗號同時組合（例如 `[live2d:臉紅,害羞] 哪有！` 或 `[live2d:豎手指打開,點頭] 聽好了喔`），或 `[live2d:reset]` 恢復預設；平淡對話可不加。",
+      `- 想配合語氣切換表情或做動作時，在回覆最開頭加上 \`[live2d:項目]\` 標籤，可用逗號同時組合${exampleText}，或 \`[live2d:reset]\` 恢復預設；平淡對話可不加。`,
       "- 若對方直接問你「有什麼動作／表情」或叫你示範，請用大肥魚口吻大方介紹幾項有趣的能力，並順手用標籤當場示範一個（不要在正文唸出方括號語法，也絕不用括號寫動作）。",
       "- 只能從以下清單挑選精確名稱：",
     ];
@@ -1463,6 +1580,7 @@ export class VtsAdapter {
     this.clearExpressionResetTimer();
     this.cachedExpressions = [];
     this.cachedHotkeys = [];
+    this.cachedParameterBounds.clear();
     this.initialActiveExpressions.clear();
     this.currentModelName = "";
     this.activeGesture = null;

@@ -16,9 +16,9 @@
     "chat": "node --disable-warning=ExperimentalWarning --import tsx src/main.ts --cli",
     "prechat:dist": "npm run build",
     "chat:dist": "node --disable-warning=ExperimentalWarning dist/main.js --cli",
-    "reset:extract": "node --disable-warning=ExperimentalWarning --import tsx src/db-reset.ts extract",
-    "reset:db": "node --disable-warning=ExperimentalWarning --import tsx src/db-reset.ts db",
-    "download:asr": "node --disable-warning=ExperimentalWarning --import tsx src/download-asr.ts",
+    "reset:extract": "node --disable-warning=ExperimentalWarning --import tsx src/memory/db-reset.ts extract",
+    "reset:db": "node --disable-warning=ExperimentalWarning --import tsx src/memory/db-reset.ts db",
+    "download:asr": "node --disable-warning=ExperimentalWarning --import tsx src/voice/download-asr.ts",
     "test": "node --disable-warning=ExperimentalWarning --import tsx --test test/*.test.ts"
   },
   "dependencies": {

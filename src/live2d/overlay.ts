@@ -115,6 +115,7 @@ export function renderOverlayHtml(fadeMs: number): string {
     color: #bae6fd;
     margin-bottom: calc(8px * var(--scale));
     line-height: 1.4;
+    white-space: pre-line;
   }
   .reply {
     font-size: var(--reply-size);

@@ -1,8 +1,8 @@
 import type { AutoMemoryExtractor } from "./auto-memory.js";
-import { ChatEngine, SerialQueue, type Replier } from "./chat.js";
+import { ChatEngine, SerialQueue, type Replier } from "../core/chat.js";
 import { MemoryError } from "./memory-errors.js";
 import type { MemoryStore } from "./memory.js";
-import { formatPersonalMemoryReference } from "./text.js";
+import { formatPersonalMemoryReference } from "../core/text.js";
 
 const HELP = "記憶指令格式：/remember 名稱=內容、/memories、/forget 名稱、/forget-all。輸入 /help 查看全部指令。";
 

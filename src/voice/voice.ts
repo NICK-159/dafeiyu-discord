@@ -52,6 +52,7 @@ export interface VoiceHooks {
   onPlaybackAudioStart?: (guildId: string, pcm48kStereo: Buffer) => void;
   onPlaybackAudioEnd?: (guildId: string) => void;
   onStopRequested?: (guildId: string) => void;
+  onSessionClosed?: (guildId: string) => void;
   onLog?: (message: string) => void;
 }
 
@@ -68,6 +69,9 @@ export interface VoiceController {
   playTestTone(guildId: string): boolean;
   playPcmAndWait(guildId: string, pcm: Buffer, signal?: AbortSignal): Promise<boolean>;
   getStatus(guildId: string): VoiceGuildStatus | null;
+  hasActiveConnection?(guildId?: string): boolean;
+  /** 回傳目前該伺服器語音頻道內正在說話（尚未靜音結束）的使用者人數。 */
+  getActiveSpeakerCount?(guildId: string): number;
   handleBotVoiceStateUpdate(oldState: VoiceState, newState: VoiceState): void;
   destroyAll(): void;
 }
@@ -436,6 +440,17 @@ export class DiscordVoiceManager implements VoiceController {
     };
   }
 
+  /** 檢查目前是否在語音頻道中（傳入 guildId 則檢查指定伺服器，省略則檢查是否有任何進行中的語音連線）。 */
+  hasActiveConnection(guildId?: string): boolean {
+    if (guildId) return this.sessions.has(guildId);
+    return this.sessions.size > 0;
+  }
+
+  /** 回傳該伺服器目前仍在說話中的成員數（結束收音者已移除，不含機器人）。 */
+  getActiveSpeakerCount(guildId: string): number {
+    return this.sessions.get(guildId)?.activeSpeakers.size ?? 0;
+  }
+
   /** 追蹤 Bot 本人被管理員移動頻道或踢出語音頻道。 */
   handleBotVoiceStateUpdate(oldState: VoiceState, newState: VoiceState): void {
     const session = this.sessions.get(newState.guild.id);
@@ -479,6 +494,7 @@ export class DiscordVoiceManager implements VoiceController {
       this.hooks.onPlaybackStateChange?.(guildId, false);
     }
     this.hooks.onPlaybackAudioEnd?.(guildId);
+    this.hooks.onSessionClosed?.(guildId);
     if (destroyConnection && session.connection.state.status !== VoiceConnectionStatus.Destroyed) {
       try {
         session.connection.destroy();

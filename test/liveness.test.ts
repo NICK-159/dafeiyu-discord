@@ -1,23 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MessageFlags } from "discord.js";
-import type { Replier } from "../src/chat.js";
+import type { Replier } from "../src/core/chat.js";
 import { ConfigError, loadAppConfig } from "../src/config.js";
-import { openDatabase } from "../src/db.js";
+import { openDatabase } from "../src/memory/db.js";
 import {
   handleSlashCommand,
   shouldRespond,
   type SlashCommandInteraction,
-} from "../src/discord.js";
+} from "../src/discord/discord.js";
 import {
   GuildPersonaError,
   GuildPersonaStore,
   MAX_GUILD_PERSONA_CHARS,
-} from "../src/guild-persona.js";
+} from "../src/discord/guild-persona.js";
 import {
   ChannelDiaryStore,
   ChannelDiaryWriter,
   LivenessTracker,
+  RecentGuildTextBridge,
   computeBurstDelayMs,
   formatElapsedGap,
   getTaipeiSchedule,
@@ -26,7 +27,8 @@ import {
   matchesNameTrigger,
   parseAndStripLivenessTags,
   splitBurstMessages,
-} from "../src/liveness.js";
+  voiceMentionsImage,
+} from "../src/discord/liveness.js";
 
 const BASE_ENV = {
   LLM_API_URL: "http://127.0.0.1:8081/v1/chat/completions",
@@ -331,4 +333,44 @@ test("handleSlashCommand 處理 /persona 查看、權限隔離、設定與重設
   } finally {
     db.close();
   }
+});
+
+test("RecentGuildTextBridge 銜接同伺服器文字脈絡與 3 分鐘內暫存圖片，且僅在語音問圖時附圖", () => {
+  let fakeNow = 1_700_000_000_000;
+  const bridge = new RecentGuildTextBridge({
+    textTtlMs: 10 * 60_000,
+    imageTtlMs: 3 * 60_000,
+    now: () => fakeNow,
+  });
+  const fakeImg = {
+    name: "shot.png",
+    mimeType: "image/png",
+    sizeBytes: 128,
+    dataUrl: "data:image/png;base64,AA==",
+  };
+
+  assert.equal(voiceMentionsImage("幫我看一下剛貼的那張圖寫什麼"), true);
+  assert.equal(voiceMentionsImage("晚餐吃拉麵好不好"), false);
+
+  bridge.recordTextTurn("g1", "阿明", "我等下要打副本", "加油別躺地板", [fakeImg]);
+
+  // 一般語音閒聊：帶文字脈絡，但不白白附圖消耗 token
+  const chatCtx = bridge.getContextForVoice("g1", "你剛剛說別躺地板是什麼意思");
+  assert.match(chatCtx.systemNote ?? "", /我等下要打副本/);
+  assert.equal(chatCtx.images, undefined);
+
+  // 語音問圖：在 3 分鐘內直接附上暫存圖
+  const imgCtx = bridge.getContextForVoice("g1", "幫我看這張圖裡面的字");
+  assert.equal(imgCtx.images?.length, 1);
+  assert.match(imgCtx.systemNote ?? "", /剛在文字頻道貼了 1 張圖片/);
+
+  // 超過 3 分鐘後圖片過期不再附上，但 10 分鐘內文字脈絡仍在
+  fakeNow += 4 * 60_000;
+  const afterImgExpire = bridge.getContextForVoice("g1", "看這張圖");
+  assert.equal(afterImgExpire.images, undefined);
+  assert.match(afterImgExpire.systemNote ?? "", /我等下要打副本/);
+
+  // /reset 清除
+  bridge.clearGuild("g1");
+  assert.deepEqual(bridge.getContextForVoice("g1", "看這張圖"), {});
 });

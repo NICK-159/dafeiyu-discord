@@ -1,6 +1,6 @@
-import type { ToolsConfig } from "./config.js";
-import type { ToolCall, ToolDefinition } from "./llm.js";
-import { estimateTokens, truncateToTokens } from "./text.js";
+import type { ToolsConfig } from "../config.js";
+import type { ToolCall, ToolDefinition } from "../core/llm.js";
+import { estimateTokens, truncateToTokens } from "../core/text.js";
 import {
   SearxngSearchProvider,
   TavilySearchProvider,

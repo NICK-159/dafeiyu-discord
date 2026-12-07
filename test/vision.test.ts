@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ChatEngine, describeError } from "../src/chat.js";
+import { ChatEngine, describeError } from "../src/core/chat.js";
 import { ConfigError, loadAppConfig } from "../src/config.js";
 import {
   ChatCompletionsClient,
   LlmError,
   type ChatCompleter,
   type LlmMessage,
-} from "../src/llm.js";
+} from "../src/core/llm.js";
 import {
   collectDiscordImages,
   detectImageMimeFromBytes,
   resolveImageMime,
-} from "../src/vision.js";
+} from "../src/core/vision.js";
 
 const BASE_ENV = {
   LLM_API_URL: "http://127.0.0.1:8081/v1/chat/completions",

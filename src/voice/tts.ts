@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
-import type { TtsConfig } from "./config.js";
+import type { TtsConfig } from "../config.js";
 
 export interface TtsSynthesizeOptions {
   voice?: string;

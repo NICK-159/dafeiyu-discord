@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ChatEngine } from "../src/chat.js";
+import { ChatEngine } from "../src/core/chat.js";
 import { ConfigError, loadAppConfig } from "../src/config.js";
 import {
   ChatCompletionsClient,
@@ -8,20 +8,20 @@ import {
   type LlmMessage,
   type LlmTurn,
   type ToolDefinition,
-} from "../src/llm.js";
-import { estimateTokens } from "../src/text.js";
+} from "../src/core/llm.js";
+import { estimateTokens } from "../src/core/text.js";
 import {
   ToolRegistry,
   createCurrentTimeTool,
   createToolsFromConfig,
   formatTaipeiDateTime,
-} from "../src/tools.js";
+} from "../src/tools/tools.js";
 import {
   SearxngSearchProvider,
   TavilySearchProvider,
   createWebSearchTool,
   type WebSearchProvider,
-} from "../src/web-search.js";
+} from "../src/tools/web-search.js";
 
 const BASE_ENV = {
   LLM_API_URL: "http://127.0.0.1:8081/v1/chat/completions",

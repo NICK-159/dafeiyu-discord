@@ -1,7 +1,7 @@
-import { DEFAULT_BUDGET_PERCENTAGES, type BudgetPercentages } from "./config.js";
+import { DEFAULT_BUDGET_PERCENTAGES, type BudgetPercentages } from "../config.js";
 import { LlmError, type ChatCompleter, type ChatMessage, type LlmMessage } from "./llm.js";
 import { MESSAGE_OVERHEAD_TOKENS, estimateMessageTokens, truncateToTokens } from "./text.js";
-import type { ToolRegistry } from "./tools.js";
+import type { ToolRegistry } from "../tools/tools.js";
 import type { ImageInput } from "./vision.js";
 
 const DEFAULT_SAFETY_TOKENS = 128;
@@ -20,12 +20,12 @@ export class QueueFullError extends Error {
   }
 }
 
-const noop = (): void => undefined;
+export type QueuePriority = "high" | "normal";
 
-/** 全域序列佇列：一次只執行一個任務；任務失敗不會中斷後續任務。 */
+/** 全域序列佇列：一次只執行一個任務；支援高優先權（如語音）插隊於等待中的一般請求之前，任務失敗不會中斷後續任務。 */
 export class SerialQueue {
-  private tail: Promise<void> = Promise.resolve();
-  private pending = 0;
+  private readonly waiting: Array<{ priority: QueuePriority; exec: () => void }> = [];
+  private running = false;
 
   constructor(private readonly maxPending: number) {
     if (!Number.isInteger(maxPending) || maxPending < 1) {
@@ -34,17 +34,49 @@ export class SerialQueue {
   }
 
   get size(): number {
-    return this.pending;
+    return this.waiting.length + (this.running ? 1 : 0);
   }
 
-  enqueue<T>(task: () => Promise<T>): Promise<T> {
-    if (this.pending >= this.maxPending) return Promise.reject(new QueueFullError());
-    this.pending += 1;
-    const run = this.tail.then(() => task());
-    this.tail = run.then(noop, noop);
-    return run.finally(() => {
-      this.pending -= 1;
+  enqueue<T>(task: () => Promise<T>, priority: QueuePriority = "normal"): Promise<T> {
+    if (this.size >= this.maxPending) return Promise.reject(new QueueFullError());
+    return new Promise<T>((resolve, reject) => {
+      const exec = (): void => {
+        this.running = true;
+        Promise.resolve()
+          .then(() => task())
+          .then(
+            (value) => {
+              this.running = false;
+              this.drain();
+              resolve(value);
+            },
+            (err) => {
+              this.running = false;
+              this.drain();
+              reject(err);
+            },
+          );
+      };
+      if (!this.running) {
+        exec();
+        return;
+      }
+      if (priority === "high") {
+        let insertIdx = 0;
+        while (insertIdx < this.waiting.length && this.waiting[insertIdx]!.priority === "high") {
+          insertIdx += 1;
+        }
+        this.waiting.splice(insertIdx, 0, { priority, exec });
+      } else {
+        this.waiting.push({ priority, exec });
+      }
     });
+  }
+
+  private drain(): void {
+    if (this.running) return;
+    const next = this.waiting.shift();
+    if (next) next.exec();
   }
 }
 
@@ -102,6 +134,10 @@ export interface ReplyContext {
   extraSystemPrompt?: string;
   /** 單次請求專用的原始回覆前處理（於寫入歷史與繁體轉換前執行，例如擷取 [react:...] 與 [followup:...]）。 */
   onRawReply?: (rawReply: string) => string;
+  /** 佇列優先權：語音提問使用 high 排在一般文字請求之前。 */
+  priority?: QueuePriority;
+  /** 本次請求略過 Live2D 提示詞注入與動作觸發（例如語音連線中讓文字純回覆，不搶 Live2D）。 */
+  skipLive2d?: boolean;
 }
 
 export interface Replier {
@@ -120,9 +156,9 @@ export interface ChatEngineOptions {
   maxChannels?: number;
   budgetPercentages?: BudgetPercentages;
   /** 每次組裝 prompt 時動態附加於 system prompt 尾端的補充段落（例如 Live2D 可用表情）。 */
-  getSystemPromptAddon?: (channelId: string) => string | undefined;
+  getSystemPromptAddon?: (channelId: string, opts?: { skipLive2d?: boolean }) => string | undefined;
   /** 在寫入歷史與繁體轉換前處理模型原始回覆（例如剝除內聯 Live2D 標籤並觸發動作）。 */
-  transformReply?: (rawReply: string, channelId: string) => string;
+  transformReply?: (rawReply: string, channelId: string, opts?: { skipLive2d?: boolean }) => string;
   formatReply?: (text: string) => string;
   tools?: ToolRegistry;
   maxToolRounds?: number;
@@ -143,8 +179,12 @@ export class ChatEngine implements Replier {
   private readonly systemTokens: number;
   private readonly toolOverheadTokens: number;
   private readonly budgetPercentages: BudgetPercentages;
-  private readonly getSystemPromptAddon: ((channelId: string) => string | undefined) | undefined;
-  private readonly transformReply: ((rawReply: string, channelId: string) => string) | undefined;
+  private readonly getSystemPromptAddon:
+    | ((channelId: string, opts?: { skipLive2d?: boolean }) => string | undefined)
+    | undefined;
+  private readonly transformReply:
+    | ((rawReply: string, channelId: string, opts?: { skipLive2d?: boolean }) => string)
+    | undefined;
   private readonly formatReply: ((text: string) => string) | undefined;
   private readonly tools: ToolRegistry | undefined;
   private readonly maxToolRounds: number;
@@ -192,13 +232,16 @@ export class ChatEngine implements Replier {
       const { messages, historyUserMessage } = this.buildPrompt(channelId, userContent, context);
       const rawAnswer = await this.completeTurn(messages);
       const afterContext = context?.onRawReply ? context.onRawReply(rawAnswer) : rawAnswer;
-      const transformed = this.transformReply ? this.transformReply(afterContext, channelId) : afterContext;
+      const hookOpts = context?.skipLive2d ? { skipLive2d: true } : undefined;
+      const transformed = this.transformReply
+        ? this.transformReply(afterContext, channelId, hookOpts)
+        : afterContext;
       const safeText = transformed.trim() || "……";
       const answer = this.formatReply ? this.formatReply(safeText) : safeText;
       this.histories.append(channelId, historyUserMessage);
       this.histories.append(channelId, { role: "assistant", content: answer });
       return answer;
-    });
+    }, context?.priority ?? "normal");
   }
 
   private async completeTurn(initialMessages: LlmMessage[]): Promise<string> {
@@ -268,8 +311,9 @@ export class ChatEngine implements Replier {
     context?: ReplyContext,
   ): { messages: LlmMessage[]; historyUserMessage: ChatMessage } {
     const images = context?.images ?? [];
+    const hookOpts = context?.skipLive2d ? { skipLive2d: true } : undefined;
     const addonParts = [
-      this.getSystemPromptAddon?.(channelId)?.trim(),
+      this.getSystemPromptAddon?.(channelId, hookOpts)?.trim(),
       context?.extraSystemPrompt?.trim(),
     ].filter((s): s is string => Boolean(s));
     let systemContent = this.persona;

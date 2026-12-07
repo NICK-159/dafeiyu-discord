@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import os from "node:os";
 import test from "node:test";
-import { ChatEngine, type Replier } from "../src/chat.js";
+import { ChatEngine, type Replier } from "../src/core/chat.js";
 import { runChatLoop } from "../src/cli.js";
 import {
   ConfigError,
@@ -23,8 +23,8 @@ import {
   stripBotMention,
   type SlashCommandInteraction,
   type TriggerContext,
-} from "../src/discord.js";
-import { MemoryStore } from "../src/memory.js";
+} from "../src/discord/discord.js";
+import { MemoryStore } from "../src/memory/memory.js";
 
 const ALLOWED_CHANNEL = "111111111111111111";
 const OTHER_CHANNEL = "333333333333333333";
@@ -460,7 +460,7 @@ test("runChatLoop：回覆失敗時顯示友善錯誤並繼續", async () => {
 });
 
 test("import discord 模組不會自動登入", async () => {
-  const mod = await import("../src/discord.js");
+  const mod = await import("../src/discord/discord.js");
   assert.equal(typeof mod.startDiscordBot, "function");
   await assert.rejects(
     mod.startDiscordBot({

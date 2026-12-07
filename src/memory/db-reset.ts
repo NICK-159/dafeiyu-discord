@@ -1,6 +1,6 @@
 import { existsSync, unlinkSync } from "node:fs";
 import path from "node:path";
-import { loadAppConfig, loadEnv } from "./config.js";
+import { loadAppConfig, loadEnv } from "../config.js";
 import { openDatabase } from "./db.js";
 
 export type ResetMode = "extract" | "db";

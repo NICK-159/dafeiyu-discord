@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { MessageFlags } from "discord.js";
-import type { Replier } from "../src/chat.js";
+import type { Replier } from "../src/core/chat.js";
 import { ConfigError, loadAppConfig } from "../src/config.js";
-import { handleSlashCommand, type SlashCommandInteraction } from "../src/discord.js";
-import { generateTestTonePcm } from "../src/voice.js";
+import { handleSlashCommand, type SlashCommandInteraction } from "../src/discord/discord.js";
+import { generateTestTonePcm } from "../src/voice/voice.js";
 import {
   BUILTIN_VTS_GESTURES,
   VtsAdapter,
@@ -17,7 +17,7 @@ import {
   parseAndStripLive2dTags,
   resolveBuiltinGesture,
   type VtsSocketLike,
-} from "../src/vts.js";
+} from "../src/live2d/vts.js";
 
 const BASE_ENV = {
   LLM_API_URL: "http://127.0.0.1:8081/v1/chat/completions",
@@ -672,6 +672,154 @@ test("VtsAdapter 自動同步表情與快捷鍵動作、支援繁簡對應、白
     assert.equal(await mergeVts.applyDirective("黑臉"), false, "黑名單項目應禁止觸發");
     assert.equal(await mergeVts.applyDirectives(["害羞", "揮手"]), true);
     mergeVts.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("VtsAdapter 動態讀取 VTS InputParameterListRequest 上下限並以模型真實項目產生提示詞範例", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "dafeiyu-vts-params-"));
+  const tokenPath = path.join(dir, "vts-token.txt");
+  await writeFile(tokenPath, "param-token", "utf8");
+
+  const sockets: FakeVtsSocket[] = [];
+  const makeSocket: VtsSocketFactory = () => {
+    const sock = new FakeVtsSocket((msg) => {
+      if (msg.messageType === "AuthenticationRequest") {
+        sock.emit("message", {
+          data: JSON.stringify({
+            requestID: msg.requestID,
+            messageType: "AuthenticationResponse",
+            data: { authenticated: true },
+          }),
+        });
+      } else if (msg.messageType === "CurrentModelRequest") {
+        sock.emit("message", {
+          data: JSON.stringify({
+            requestID: msg.requestID,
+            messageType: "CurrentModelResponse",
+            data: { modelName: "星光貓娘" },
+          }),
+        });
+      } else if (msg.messageType === "ExpressionStateRequest") {
+        sock.emit("message", {
+          data: JSON.stringify({
+            requestID: msg.requestID,
+            messageType: "ExpressionStateResponse",
+            data: {
+              expressions: [{ name: "星眼", file: "star_eyes.exp3.json", active: false }],
+            },
+          }),
+        });
+      } else if (msg.messageType === "HotkeysInCurrentModelRequest") {
+        sock.emit("message", {
+          data: JSON.stringify({
+            requestID: msg.requestID,
+            messageType: "HotkeysInCurrentModelResponse",
+            data: {
+              availableHotkeys: [
+                { hotkeyID: "hk_spin", name: "轉圈", type: "TriggerAnimation", file: "spin.motion3.json" },
+              ],
+            },
+          }),
+        });
+      } else if (msg.messageType === "InputParameterListRequest") {
+        // 故意回傳較窄上限（FaceAngleX: -12..12、MouthOpen: 0..0.7）且刻意不含 VoiceVolume
+        sock.emit("message", {
+          data: JSON.stringify({
+            requestID: msg.requestID,
+            messageType: "InputParameterListResponse",
+            data: {
+              defaultParameters: [
+                { name: "FaceAngleX", min: -12, max: 12, defaultValue: 0, value: 0 },
+                { name: "FaceAngleY", min: -10, max: 10, defaultValue: 0, value: 0 },
+                { name: "FaceAngleZ", min: -10, max: 10, defaultValue: 0, value: 0 },
+                { name: "FacePositionX", min: -3, max: 3, defaultValue: 0, value: 0 },
+                { name: "FacePositionY", min: -3, max: 3, defaultValue: 0, value: 0 },
+                { name: "FacePositionZ", min: -3, max: 3, defaultValue: 0, value: 0 },
+                { name: "EyeRightX", min: -1, max: 1, defaultValue: 0, value: 0 },
+                { name: "EyeRightY", min: -1, max: 1, defaultValue: 0, value: 0 },
+                { name: "EyeOpenLeft", min: 0, max: 1, defaultValue: 0.9, value: 0.9 },
+                { name: "EyeOpenRight", min: 0, max: 1, defaultValue: 0.9, value: 0.9 },
+                { name: "Brows", min: 0, max: 1, defaultValue: 0.4, value: 0.4 },
+                { name: "MouthOpen", min: 0, max: 0.7, defaultValue: 0, value: 0 },
+                { name: "MouthSmile", min: 0, max: 1, defaultValue: 0.5, value: 0.5 },
+              ],
+              customParameters: [],
+            },
+          }),
+        });
+      } else if (
+        msg.messageType === "InjectParameterDataRequest" ||
+        msg.messageType === "EventSubscriptionRequest"
+      ) {
+        sock.emit("message", {
+          data: JSON.stringify({
+            requestID: msg.requestID,
+            messageType: `${msg.messageType}Response`,
+            data: {},
+          }),
+        });
+      }
+    });
+    sockets.push(sock);
+    queueMicrotask(() => sock.emit("open"));
+    return sock;
+  };
+
+  try {
+    const vts = new VtsAdapter({
+      config: {
+        enabled: true,
+        wsUrl: "ws://127.0.0.1:8001",
+        tokenPath,
+        idleMotion: true,
+        lipSyncGain: 7.5,
+        expressionAutoResetMs: 0,
+        autoDiscover: true,
+        excludeActions: [],
+        expressions: {},
+      },
+      socketFactory: makeSocket,
+      onLog: () => undefined,
+    });
+    vts.start();
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 1. 提示詞範例應完全從實際模型項目動態生成，不寫死特定模型名詞
+    const section = vts.getPromptCapabilitySection();
+    assert.ok(section);
+    assert.match(section, /\[live2d:星眼,點頭\]/);
+    assert.match(section, /\[live2d:轉圈,點頭\]/);
+    assert.ok(!section.includes("臉紅"), "不應殘留寫死的臉紅範例");
+    assert.ok(!section.includes("豎手指打開"), "不應殘留寫死的豎手指範例");
+
+    // 2. 觸發大幅度搖頭並錄下送出的參數，驗證嚴格遵守 VTS 動態回報的上下限且不送未支援參數
+    vts.triggerGesture("搖頭");
+    await new Promise((r) => setTimeout(r, 120));
+    const injectedAfterSync = sockets[0]!.sent
+      .filter((m) => m.messageType === "InjectParameterDataRequest")
+      .slice(2);
+    assert.ok(injectedAfterSync.length > 0);
+    for (const frame of injectedAfterSync) {
+      const vals = (frame.data?.parameterValues as Array<{ id: string; value: number }>) ?? [];
+      assert.ok(!vals.some((v) => v.id === "VoiceVolume"), "VTS 未回報 VoiceVolume 時不應硬送");
+      const angleX = vals.find((v) => v.id === "FaceAngleX");
+      if (angleX) {
+        assert.ok(angleX.value >= -12 && angleX.value <= 12, `FaceAngleX 超出動態上下限：${angleX.value}`);
+      }
+    }
+
+    // 3. 嘴型最大值受動態 MouthOpen max=0.7 限制
+    vts.startLipSyncForPcm(generateTestTonePcm(300, 0.5));
+    await new Promise((r) => setTimeout(r, 80));
+    const mouthFrames = sockets[0]!.sent
+      .filter((m) => m.messageType === "InjectParameterDataRequest")
+      .flatMap((m) => (m.data?.parameterValues as Array<{ id: string; value: number }>) ?? [])
+      .filter((v) => v.id === "MouthOpen");
+    assert.ok(mouthFrames.every((v) => v.value <= 0.7), "MouthOpen 不應超過 VTS 動態回報的 max=0.7");
+
+    vts.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

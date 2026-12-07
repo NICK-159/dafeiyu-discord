@@ -3,13 +3,13 @@ import { mkdtempSync, rmSync, rmdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { ChannelArchiveStore } from "../src/archive.js";
-import { AutoMemoryExtractor, parseExtractedFacts } from "../src/auto-memory.js";
-import { ChatEngine } from "../src/chat.js";
-import type { ChatMessage } from "../src/llm.js";
-import { MemoryStore, MemoryError } from "../src/memory.js";
-import { RememberingChat } from "../src/remembering-chat.js";
-import { estimateMessageTokens } from "../src/text.js";
+import { ChannelArchiveStore } from "../src/memory/archive.js";
+import { AutoMemoryExtractor, parseExtractedFacts } from "../src/memory/auto-memory.js";
+import { ChatEngine } from "../src/core/chat.js";
+import type { ChatMessage } from "../src/core/llm.js";
+import { MemoryStore, MemoryError } from "../src/memory/memory.js";
+import { RememberingChat } from "../src/memory/remembering-chat.js";
+import { estimateMessageTokens } from "../src/core/text.js";
 import { loadAppConfig, ConfigError } from "../src/config.js";
 
 test("SQLite 重新開啟後保留明確記憶，更新和刪除皆持久化", () => {

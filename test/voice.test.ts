@@ -7,12 +7,17 @@ import {
   downsample48kStereoTo16kMonoFloat32,
   encodePcm16kMonoWav,
   isSilenceOrNoise,
-} from "../src/asr.js";
-import type { Replier } from "../src/chat.js";
+} from "../src/voice/asr.js";
+import type { Replier } from "../src/core/chat.js";
 import { ConfigError, loadAppConfig } from "../src/config.js";
-import { handleSlashCommand, type SlashCommandInteraction } from "../src/discord.js";
-import { OpenAiTtsProvider, splitSpeechSentences } from "../src/tts.js";
-import { VoiceChatPipeline, matchWakeWord } from "../src/voice-chat.js";
+import { handleSlashCommand, type SlashCommandInteraction } from "../src/discord/discord.js";
+import { OpenAiTtsProvider, splitSpeechSentences } from "../src/voice/tts.js";
+import {
+  VoiceChatPipeline,
+  formatVoiceBatchPrompt,
+  isExplicitInterrupt,
+  matchWakeWord,
+} from "../src/voice/voice-chat.js";
 import {
   PCM_BYTES_PER_SECOND,
   PcmSegmentCollector,
@@ -20,7 +25,7 @@ import {
   type VoiceController,
   type VoiceGuildStatus,
   type VoiceSegment,
-} from "../src/voice.js";
+} from "../src/voice/voice.js";
 
 const BASE_ENV = {
   LLM_API_URL: "http://127.0.0.1:8081/v1/chat/completions",
@@ -466,4 +471,452 @@ test("VoiceChatPipeline 插話中止背景預合成 TTS 時，即使拋出非 Ab
   } finally {
     process.off("unhandledRejection", onUnhandled);
   }
+});
+
+test("isExplicitInterrupt 與 formatVoiceBatchPrompt 正確分辨打斷詞並依開口時間排序多人對話", () => {
+  assert.equal(isExplicitInterrupt("哈哈哈好笑", []), false);
+  assert.equal(isExplicitInterrupt("欸等一下", []), true);
+  assert.equal(isExplicitInterrupt("大肥魚停一下", ["大肥魚"]), true);
+  assert.equal(isExplicitInterrupt("普通聊天", ["大肥魚"]), false);
+
+  const single = formatVoiceBatchPrompt([
+    {
+      guildId: "g1",
+      channelId: "vc1",
+      userId: "u1",
+      speaker: "NICK",
+      text: "今晚吃什麼",
+      startedAt: 100,
+      endedAt: 500,
+      asrMs: 120,
+    },
+  ]);
+  assert.equal(single.speakerLabel, "NICK");
+  assert.equal(single.overlaySpeaker, "NICK");
+  assert.equal(single.overlayUserText, "今晚吃什麼");
+  assert.match(single.userPrompt, /今晚吃什麼/);
+
+  const multi = formatVoiceBatchPrompt([
+    {
+      guildId: "g1",
+      channelId: "vc1",
+      userId: "u2",
+      speaker: "小明",
+      text: "我比較想吃燒肉",
+      startedAt: 250,
+      endedAt: 600,
+      asrMs: 90,
+    },
+    {
+      guildId: "g1",
+      channelId: "vc1",
+      userId: "u1",
+      speaker: "NICK",
+      text: "今晚想吃拉麵",
+      startedAt: 100,
+      endedAt: 700,
+      asrMs: 150,
+    },
+  ]);
+  assert.equal(multi.speakerLabel, "NICK、小明");
+  assert.equal(multi.overlaySpeaker, "");
+  assert.equal(multi.maxAsrMs, 150);
+  assert.ok(multi.userPrompt.indexOf("[NICK]: 今晚想吃拉麵") < multi.userPrompt.indexOf("[小明]: 我比較想吃燒肉"));
+  assert.equal(multi.overlayUserText, "NICK：今晚想吃拉麵\n小明：我比較想吃燒肉");
+});
+
+test("VoiceChatPipeline 多人同時說話時合併成一輪按開口時間回覆，不互砍也無多餘等待", async () => {
+  const llmCalls: Array<{ text: string; speaker: string }> = [];
+  const played: string[] = [];
+  let releaseAsrA: ((text: string) => void) | undefined;
+
+  const fakeVoice: VoiceController = {
+    async join() {
+      return { channelName: "房", testTonePlayed: false };
+    },
+    leave: () => true,
+    stopPlayback: () => true,
+    playTestTone: () => true,
+    async playPcmAndWait(_g, pcm) {
+      played.push(pcm.toString("utf8"));
+      return true;
+    },
+    getStatus: () => null,
+    getActiveSpeakerCount: () => 0,
+    handleBotVoiceStateUpdate: () => undefined,
+    destroyAll: () => undefined,
+  };
+
+  let asrIdx = 0;
+  const pipeline = new VoiceChatPipeline({
+    voice: fakeVoice,
+    replier: {
+      async reply(_ch, text, speaker) {
+        llmCalls.push({ text, speaker });
+        return "NICK想吃拉麵、小明想吃燒肉，那就猜拳啦！";
+      },
+      resetChannel: () => undefined,
+    },
+    asr: {
+      name: "fake-asr",
+      transcribe() {
+        asrIdx += 1;
+        if (asrIdx === 1) {
+          // A 的 ASR 稍慢，模擬多人同時收尾時序交錯
+          return new Promise<string>((resolve) => {
+            releaseAsrA = resolve;
+          });
+        }
+        return Promise.resolve("我比較想吃燒肉");
+      },
+    },
+    tts: {
+      name: "fake-tts",
+      defaultVoice: "zh-TW-HsiaoYuNeural",
+      async synthesizeToPcm48k(text) {
+        return Buffer.from(text, "utf8");
+      },
+    },
+    multiSpeakerCoalesceMs: 300,
+    onLog: () => undefined,
+  });
+
+  const pcm = generateTestTonePcm(300, 0.2);
+  // A 先開口（startedAt=100）但 ASR 較慢；B 晚一點開口（startedAt=200）但 ASR 先結束
+  const pA = pipeline.handleSpeechSegment({
+    guildId: "g1",
+    channelId: "vc1",
+    userId: "u1",
+    speaker: "NICK",
+    pcm48kStereo: pcm,
+    durationMs: 300,
+    startedAt: 100,
+    endedAt: 400,
+  });
+  const pB = pipeline.handleSpeechSegment({
+    guildId: "g1",
+    channelId: "vc1",
+    userId: "u2",
+    speaker: "小明",
+    pcm48kStereo: pcm,
+    durationMs: 300,
+    startedAt: 200,
+    endedAt: 500,
+  });
+  await pB;
+  // B 完成時因 A 的 ASR 還在進行中，應先暫緩等待合併，尚未送 LLM
+  assert.equal(llmCalls.length, 0);
+
+  // A 完成 ASR 後，兩者立刻合併送出單一次 LLM 並按開口時間排序
+  releaseAsrA?.("今晚想吃拉麵");
+  await pA;
+
+  assert.equal(llmCalls.length, 1);
+  assert.equal(llmCalls[0]?.speaker, "NICK、小明");
+  assert.ok(
+    llmCalls[0]!.text.indexOf("[NICK]: 今晚想吃拉麵") <
+      llmCalls[0]!.text.indexOf("[小明]: 我比較想吃燒肉"),
+  );
+  assert.equal(played.length, 1);
+});
+
+test("VoiceChatPipeline 播音時他人順口搭話不中斷、播完接續回；喊打斷詞則立即插話", async () => {
+  const llmInputs: string[] = [];
+  const played: string[] = [];
+  let releaseFirstPlay: ((ok: boolean) => void) | undefined;
+  let playIndex = 0;
+
+  const fakeVoice: VoiceController = {
+    async join() {
+      return { channelName: "房", testTonePlayed: false };
+    },
+    leave: () => true,
+    stopPlayback() {
+      releaseFirstPlay?.(false);
+      return true;
+    },
+    playTestTone: () => true,
+    playPcmAndWait(_g, pcm, signal) {
+      playIndex += 1;
+      const text = pcm.toString("utf8");
+      if (playIndex === 1) {
+        return new Promise<boolean>((resolve) => {
+          releaseFirstPlay = (ok) => {
+            if (ok) played.push(text);
+            resolve(ok);
+          };
+          signal?.addEventListener("abort", () => resolve(false), { once: true });
+        });
+      }
+      played.push(text);
+      return Promise.resolve(true);
+    },
+    getStatus: () => null,
+    getActiveSpeakerCount: () => 0,
+    handleBotVoiceStateUpdate: () => undefined,
+    destroyAll: () => undefined,
+  };
+
+  const scripts = ["你覺得這場能贏嗎", "哈哈哈我也覺得", "大肥魚等一下先別說了"];
+  let idx = 0;
+  const pipeline = new VoiceChatPipeline({
+    voice: fakeVoice,
+    replier: {
+      async reply(_ch, text) {
+        llmInputs.push(text);
+        return `回第${llmInputs.length}輪`;
+      },
+      resetChannel: () => undefined,
+    },
+    asr: {
+      name: "fake-asr",
+      async transcribe() {
+        return scripts[idx++] ?? "";
+      },
+    },
+    tts: {
+      name: "fake-tts",
+      defaultVoice: "zh-TW-HsiaoYuNeural",
+      async synthesizeToPcm48k(text) {
+        return Buffer.from(text, "utf8");
+      },
+    },
+    multiSpeakerCoalesceMs: 50,
+    onLog: () => undefined,
+  });
+
+  const pcm = generateTestTonePcm(300, 0.2);
+  // 1. NICK 發問，進入第一輪播音中
+  const p1 = pipeline.handleSpeechSegment({
+    guildId: "g1",
+    channelId: "vc1",
+    userId: "u1",
+    speaker: "NICK",
+    pcm48kStereo: pcm,
+    durationMs: 300,
+    startedAt: 100,
+    endedAt: 400,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(llmInputs.length, 1);
+
+  // 2. 播音進行中，小明順口搭話（未含打斷詞）：不中斷第一輪
+  await pipeline.handleSpeechSegment({
+    guildId: "g1",
+    channelId: "vc1",
+    userId: "u2",
+    speaker: "小明",
+    pcm48kStereo: pcm,
+    durationMs: 300,
+    startedAt: 500,
+    endedAt: 800,
+  });
+  assert.equal(llmInputs.length, 1, "未含打斷詞不應中途打斷正在播音的第一輪");
+
+  // 3. 第一輪正常播完後，應自動接續回應小明剛才那句
+  releaseFirstPlay?.(true);
+  await p1;
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(llmInputs.length, 2);
+  assert.match(llmInputs[1] ?? "", /哈哈哈我也覺得/);
+  assert.deepEqual(played, ["回第1輪", "回第2輪"]);
+
+  // 4. 再測：明確喊出打斷詞時會立刻中斷正在播音的上一輪
+  scripts.push("再問一題", "大肥魚停一下換我");
+  idx = 3;
+  playIndex = 0; // 讓下一次播音卡在 gate
+  const p4 = pipeline.handleSpeechSegment({
+    guildId: "g1",
+    channelId: "vc1",
+    userId: "u1",
+    speaker: "NICK",
+    pcm48kStereo: pcm,
+    durationMs: 300,
+    startedAt: 1500,
+    endedAt: 1800,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  await pipeline.handleSpeechSegment({
+    guildId: "g1",
+    channelId: "vc1",
+    userId: "u2",
+    speaker: "小明",
+    pcm48kStereo: pcm,
+    durationMs: 300,
+    startedAt: 1600,
+    endedAt: 1900,
+  });
+  await p4;
+  assert.match(llmInputs[llmInputs.length - 1] ?? "", /大肥魚停一下換我/);
+});
+
+test("VoiceChatPipeline 另一人持續講話超過聚合上限時，先回已說完的人不無限等待", async () => {
+  const llmCalls: string[] = [];
+  let activeCount = 1; // 模擬另一個人還在長篇大論
+
+  const fakeVoice: VoiceController = {
+    async join() {
+      return { channelName: "房", testTonePlayed: false };
+    },
+    leave: () => true,
+    stopPlayback: () => true,
+    playTestTone: () => true,
+    playPcmAndWait: async () => true,
+    getStatus: () => null,
+    getActiveSpeakerCount: () => activeCount,
+    handleBotVoiceStateUpdate: () => undefined,
+    destroyAll: () => undefined,
+  };
+
+  const pipeline = new VoiceChatPipeline({
+    voice: fakeVoice,
+    replier: {
+      async reply(_ch, text) {
+        llmCalls.push(text);
+        return "先回你這句";
+      },
+      resetChannel: () => undefined,
+    },
+    asr: {
+      name: "fake-asr",
+      async transcribe() {
+        return "我先問完了";
+      },
+    },
+    tts: null,
+    multiSpeakerCoalesceMs: 40,
+    onLog: () => undefined,
+  });
+
+  await pipeline.handleSpeechSegment({
+    guildId: "g1",
+    channelId: "vc1",
+    userId: "u1",
+    speaker: "NICK",
+    pcm48kStereo: generateTestTonePcm(300, 0.2),
+    durationMs: 300,
+    startedAt: 100,
+    endedAt: 400,
+  });
+  // 當下因為另一個人還在說話，先暫緩等待
+  assert.equal(llmCalls.length, 0);
+
+  // 超過 40ms 上限後，即使另一個人還在講話也應自動先回 NICK
+  await new Promise((r) => setTimeout(r, 80));
+  activeCount = 0;
+  assert.equal(llmCalls.length, 1);
+  assert.match(llmCalls[0] ?? "", /我先問完了/);
+});
+
+test("VoiceChatPipeline 喚醒詞模式保留近 2 分鐘旁聽脈絡，並可由 clearGuildContext 清除", async () => {
+  const capturedExtraPrompts: Array<string | undefined> = [];
+  let fakeNow = 10_000;
+  const fakeVoice: VoiceController = {
+    async join() {
+      return { channelName: "房", testTonePlayed: false };
+    },
+    leave: () => true,
+    stopPlayback: () => true,
+    playTestTone: () => true,
+    playPcmAndWait: async () => true,
+    getStatus: () => null,
+    getActiveSpeakerCount: () => 0,
+    handleBotVoiceStateUpdate: () => undefined,
+    destroyAll: () => undefined,
+  };
+
+  const lines = [
+    "欸我剛剛抽卡大保底才中",
+    "你好非喔哈哈",
+    "大肥魚你幫我安慰一下他",
+    "這句會被重設清掉",
+    "大肥魚嗨",
+  ];
+  let i = 0;
+  const pipeline = new VoiceChatPipeline({
+    voice: fakeVoice,
+    replier: {
+      async reply(_ch, _text, _speaker, opts) {
+        capturedExtraPrompts.push(opts?.extraSystemPrompt);
+        return "拍拍你啦";
+      },
+      resetChannel: () => undefined,
+    },
+    asr: {
+      name: "fake-asr",
+      async transcribe() {
+        return lines[i++] ?? "";
+      },
+    },
+    tts: null,
+    wakeWords: ["大肥魚"],
+    now: () => fakeNow,
+    onLog: () => undefined,
+  });
+
+  const pcm = generateTestTonePcm(300, 0.2);
+  // 兩句未喊喚醒詞的聊天進入旁聽緩衝，不觸發 LLM
+  await pipeline.handleSpeechSegment({
+    guildId: "g1",
+    channelId: "vc1",
+    userId: "u1",
+    speaker: "NICK",
+    pcm48kStereo: pcm,
+    durationMs: 300,
+    startedAt: 100,
+    endedAt: 400,
+  });
+  fakeNow += 2000;
+  await pipeline.handleSpeechSegment({
+    guildId: "g1",
+    channelId: "vc1",
+    userId: "u2",
+    speaker: "小明",
+    pcm48kStereo: pcm,
+    durationMs: 300,
+    startedAt: 500,
+    endedAt: 800,
+  });
+  assert.equal(capturedExtraPrompts.length, 0);
+
+  // 第三句喊到喚醒詞：附帶剛才旁聽背景
+  fakeNow += 2000;
+  await pipeline.handleSpeechSegment({
+    guildId: "g1",
+    channelId: "vc1",
+    userId: "u2",
+    speaker: "小明",
+    pcm48kStereo: pcm,
+    durationMs: 300,
+    startedAt: 900,
+    endedAt: 1200,
+  });
+  assert.equal(capturedExtraPrompts.length, 1);
+  assert.match(capturedExtraPrompts[0] ?? "", /NICK：欸我剛剛抽卡大保底才中/);
+  assert.match(capturedExtraPrompts[0] ?? "", /小明：你好非喔哈哈/);
+
+  // 清除後不再殘留舊旁聽
+  await pipeline.handleSpeechSegment({
+    guildId: "g1",
+    channelId: "vc1",
+    userId: "u1",
+    speaker: "NICK",
+    pcm48kStereo: pcm,
+    durationMs: 300,
+    startedAt: 1500,
+    endedAt: 1800,
+  });
+  pipeline.clearGuildContext("g1");
+  await pipeline.handleSpeechSegment({
+    guildId: "g1",
+    channelId: "vc1",
+    userId: "u1",
+    speaker: "NICK",
+    pcm48kStereo: pcm,
+    durationMs: 300,
+    startedAt: 2000,
+    endedAt: 2300,
+  });
+  assert.equal(capturedExtraPrompts.length, 2);
+  assert.equal(capturedExtraPrompts[1], undefined);
 });

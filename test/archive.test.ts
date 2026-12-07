@@ -3,12 +3,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { ChannelArchiveStore, formatRagReference } from "../src/archive.js";
-import { deleteDatabaseFiles, resetExtractedMemory } from "../src/db-reset.js";
-import { openDatabase } from "../src/db.js";
-import { MemoryStore } from "../src/memory.js";
-import { parseRagPlan, planRagLookup } from "../src/rag.js";
-import { estimateTokens } from "../src/text.js";
+import { ChannelArchiveStore, formatRagReference } from "../src/memory/archive.js";
+import { deleteDatabaseFiles, resetExtractedMemory } from "../src/memory/db-reset.js";
+import { openDatabase } from "../src/memory/db.js";
+import { MemoryStore } from "../src/memory/memory.js";
+import { parseRagPlan, planRagLookup } from "../src/memory/rag.js";
+import { estimateTokens } from "../src/core/text.js";
 
 test("單一 SQLite DB 同時承載個人記憶與頻道歷史，支援 ±2 對話片段檢索與重疊合併", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "dafeiyu-single-db-"));

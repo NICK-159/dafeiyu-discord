@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { openDatabase } from "./db.js";
 import { MemoryError } from "./memory-errors.js";
-export { formatPersonalMemoryReference } from "./text.js";
+export { formatPersonalMemoryReference } from "../core/text.js";
 
 export type MemorySource = "manual" | "channel";
 

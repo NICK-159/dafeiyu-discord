@@ -6,16 +6,16 @@ import {
   QueueFullError,
   SerialQueue,
   describeError,
-} from "../src/chat.js";
-import { ChatCompletionsClient, LlmError, type ChatMessage } from "../src/llm.js";
+} from "../src/core/chat.js";
+import { ChatCompletionsClient, LlmError, type ChatMessage } from "../src/core/llm.js";
 import {
   estimateMessageTokens,
   estimateTokens,
   sanitizeMentions,
   splitMessage,
   truncateToTokens,
-} from "../src/text.js";
-import { toTraditionalTaiwan } from "../src/traditional.js";
+} from "../src/core/text.js";
+import { toTraditionalTaiwan } from "../src/core/traditional.js";
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -89,6 +89,30 @@ test("SerialQueue 依序執行且一次只跑一個", async () => {
   const results = await Promise.all([job(1, 20), job(2, 1), job(3, 1)]);
   assert.deepEqual(results, [1, 2, 3]);
   assert.deepEqual(order, [1, -1, 2, -2, 3, -3]);
+});
+
+test("SerialQueue 高優先權（語音）排在等待中的一般（文字）任務之前且維持單一執行", async () => {
+  const order: string[] = [];
+  const queue = new SerialQueue(10);
+  let releaseFirst: () => void = () => undefined;
+  const gate = new Promise<void>((r) => {
+    releaseFirst = r;
+  });
+
+  const p1 = queue.enqueue(async () => {
+    order.push("t1");
+    await gate;
+  }, "normal");
+  const p2 = queue.enqueue(async () => {
+    order.push("text-wait");
+  }, "normal");
+  const p3 = queue.enqueue(async () => {
+    order.push("voice-priority");
+  }, "high");
+
+  releaseFirst();
+  await Promise.all([p1, p2, p3]);
+  assert.deepEqual(order, ["t1", "voice-priority", "text-wait"]);
 });
 
 test("SerialQueue 任務失敗後仍可繼續處理", async () => {
@@ -486,4 +510,20 @@ test("ChatEngine：getSystemPromptAddon 動態附加系統提示，transformRepl
   assert.ok(!secondCall[0]!.content.includes("可用表情：臉紅"), "離線後不應再注入 Live2D 提示");
   const assistantHistory = secondCall.find((m) => m.role === "assistant");
   assert.equal(assistantHistory?.content, "哪有這回事", "歷史中不應殘留內聯標籤");
+
+  // skipLive2d=true（例如語音連線中的文字回覆）應略過 Live2D 注入與動作觸發
+  live2dOnline = true;
+  const skipEngine = makeEngine(completer, {
+    getSystemPromptAddon: (_ch, opts) => (opts?.skipLive2d ? undefined : "## Live2D\n可用表情：臉紅"),
+    transformReply: (raw, _ch, opts) => {
+      const m = raw.match(/^\[live2d:([^\]]+)\]\s*/);
+      if (m && !opts?.skipLive2d) triggered.push(m[1]!);
+      return raw.replace(/^\[live2d:[^\]]+\]\s*/, "");
+    },
+  });
+  const countBefore = triggered.length;
+  const replySkip = await skipEngine.reply("ch", "語音中文字提問", undefined, { skipLive2d: true });
+  assert.equal(replySkip, "哪有這回事");
+  assert.equal(triggered.length, countBefore, "skipLive2d=true 不應觸發 Live2D 動作");
+  assert.ok(!completer.calls.at(-1)![0]!.content.includes("可用表情：臉紅"), "skipLive2d=true 不應注入 Live2D 提示");
 });

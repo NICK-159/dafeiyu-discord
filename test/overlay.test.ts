@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ConfigError, loadAppConfig } from "../src/config.js";
-import { OverlayServer, renderOverlayHtml } from "../src/overlay.js";
+import { OverlayServer, renderOverlayHtml } from "../src/live2d/overlay.js";
 
 const BASE_ENV = {
   LLM_API_URL: "http://127.0.0.1:8081/v1/chat/completions",

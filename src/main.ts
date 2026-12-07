@@ -1,5 +1,5 @@
 import { createInterface } from "node:readline";
-import { ChatEngine } from "./chat.js";
+import { ChatEngine } from "./core/chat.js";
 import { runChatLoop } from "./cli.js";
 import {
   ConfigError,
@@ -8,17 +8,18 @@ import {
   loadEnv,
   loadPersona,
 } from "./config.js";
-import { ChatCompletionsClient } from "./llm.js";
-import { GuildPersonaStore } from "./guild-persona.js";
+import { ChatCompletionsClient } from "./core/llm.js";
+import { GuildPersonaStore } from "./discord/guild-persona.js";
 import {
   ChannelDiaryStore,
   ChannelDiaryWriter,
   LivenessTracker,
+  RecentGuildTextBridge,
   inferMoodFromLive2dDirectives,
   parseAndStripLivenessTags,
-} from "./liveness.js";
-import { createToolsFromConfig } from "./tools.js";
-import { toTraditionalTaiwan } from "./traditional.js";
+} from "./discord/liveness.js";
+import { createToolsFromConfig } from "./tools/tools.js";
+import { toTraditionalTaiwan } from "./core/traditional.js";
 
 async function main(): Promise<void> {
   loadEnv();
@@ -41,10 +42,10 @@ async function main(): Promise<void> {
 
   // Discord 分支若啟用 VTube Studio，先準備轉接層（驗證設定後才啟動連線）。
   // 表情與動作改以動態 system prompt 注入＋內聯 [live2d:名稱] 標籤零延遲觸發，不增加額外工具呼叫往返。
-  let vts: import("./vts.js").VtsAdapter | null = null;
-  let parseLive2dTags: typeof import("./vts.js").parseAndStripLive2dTags | null = null;
+  let vts: import("./live2d/vts.js").VtsAdapter | null = null;
+  let parseLive2dTags: typeof import("./live2d/vts.js").parseAndStripLive2dTags | null = null;
   if (!cliMode && config.vts.enabled) {
-    const vtsMod = await import("./vts.js");
+    const vtsMod = await import("./live2d/vts.js");
     vts = new vtsMod.VtsAdapter({ config: config.vts });
     parseLive2dTags = vtsMod.parseAndStripLive2dTags;
   }
@@ -57,9 +58,9 @@ async function main(): Promise<void> {
     historyMaxMessages: config.historyMaxMessages,
     queueMaxPending: config.queueMaxPending,
     budgetPercentages: config.budgetPercentages,
-    getSystemPromptAddon: (channelId: string) => {
+    getSystemPromptAddon: (channelId: string, opts?: { skipLive2d?: boolean }) => {
       const parts: string[] = [];
-      if (vts) {
+      if (vts && !opts?.skipLive2d) {
         const vtsSection = vts.getPromptCapabilitySection();
         if (vtsSection) parts.push(vtsSection);
       }
@@ -75,11 +76,11 @@ async function main(): Promise<void> {
       }
       return parts.length > 0 ? parts.join("\n\n") : undefined;
     },
-    transformReply: (raw: string, channelId: string) => {
+    transformReply: (raw: string, channelId: string, opts?: { skipLive2d?: boolean }) => {
       let current = raw;
       if (vts && parseLive2dTags) {
         const parsedLive2d = parseLive2dTags(current);
-        if (parsedLive2d.directives.length > 0) {
+        if (!opts?.skipLive2d && parsedLive2d.directives.length > 0) {
           void vts.applyDirectives(parsedLive2d.directives);
           if (config.liveness.moodEnabled) {
             const inferred = inferMoodFromLive2dDirectives(parsedLive2d.directives);
@@ -110,12 +111,12 @@ async function main(): Promise<void> {
   });
 
   if (cliMode) {
-    const { RememberingChat } = await import("./remembering-chat.js");
-    const db = config.memory.enabled ? (await import("./db.js")).openDatabase(config.dbPath) : null;
-    const store = db ? new (await import("./memory.js")).MemoryStore(db, config.memory.ttlDays) : null;
+    const { RememberingChat } = await import("./memory/remembering-chat.js");
+    const db = config.memory.enabled ? (await import("./memory/db.js")).openDatabase(config.dbPath) : null;
+    const store = db ? new (await import("./memory/memory.js")).MemoryStore(db, config.memory.ttlDays) : null;
     const autoMemory =
       store && config.memory.autoExtract
-        ? new (await import("./auto-memory.js")).AutoMemoryExtractor(completer, store, {
+        ? new (await import("./memory/auto-memory.js")).AutoMemoryExtractor(completer, store, {
             runWhenIdle: (task) => engine.runWhenIdle(task),
             ...(formatText ? { formatText } : {}),
           })
@@ -154,17 +155,17 @@ async function main(): Promise<void> {
 
   // Discord 設定與 discord.js 只在此分支才讀取／載入；缺少白名單或 Token 會直接中止。
   const discordConfig = loadDiscordConfig();
-  const { startDiscordBot } = await import("./discord.js");
-  const { planRagLookup } = await import("./rag.js");
-  const db = (await import("./db.js")).openDatabase(config.dbPath);
+  const { startDiscordBot } = await import("./discord/discord.js");
+  const { planRagLookup } = await import("./memory/rag.js");
+  const db = (await import("./memory/db.js")).openDatabase(config.dbPath);
   const guildPersonaStore = new GuildPersonaStore(db);
   const memoryStore =
     db && config.memory.enabled
-      ? new (await import("./memory.js")).MemoryStore(db, config.memory.ttlDays)
+      ? new (await import("./memory/memory.js")).MemoryStore(db, config.memory.ttlDays)
       : null;
   const autoMemory =
     memoryStore && config.memory.autoExtract
-      ? new (await import("./auto-memory.js")).AutoMemoryExtractor(completer, memoryStore, {
+      ? new (await import("./memory/auto-memory.js")).AutoMemoryExtractor(completer, memoryStore, {
           runWhenIdle: (task) => engine.runWhenIdle(task),
           ...(formatText ? { formatText } : {}),
           onSaved: (_scope, _owner, facts) => {
@@ -174,7 +175,7 @@ async function main(): Promise<void> {
       : null;
   const archiveStore =
     db && config.archive.enabled
-      ? new (await import("./archive.js")).ChannelArchiveStore(db)
+      ? new (await import("./memory/archive.js")).ChannelArchiveStore(db)
       : null;
   const diaryStore = db && config.liveness.diaryEnabled ? new ChannelDiaryStore(db) : null;
   const diaryWriter = diaryStore
@@ -187,9 +188,9 @@ async function main(): Promise<void> {
       })
     : null;
 
-  let overlay: import("./overlay.js").OverlayServer | null = null;
+  let overlay: import("./live2d/overlay.js").OverlayServer | null = null;
   if (config.overlay.enabled) {
-    const { OverlayServer } = await import("./overlay.js");
+    const { OverlayServer } = await import("./live2d/overlay.js");
     overlay = new OverlayServer({
       host: config.overlay.host,
       port: config.overlay.port,
@@ -205,27 +206,29 @@ async function main(): Promise<void> {
       overlay = null;
     }
   }
-  const onOverlayEvent =
+  // OBS 透明字幕專屬於語音；語音狀態同時驅動 OBS 字幕與 VTS 姿態
+  const onVoiceOverlayEvent =
     overlay || vts
-      ? (event: import("./overlay.js").OverlayUpdate) => {
+      ? (event: import("./live2d/overlay.js").OverlayUpdate) => {
           overlay?.update(event);
           vts?.setActivityState(event.state);
         }
       : undefined;
+  const recentTextBridge = new RecentGuildTextBridge();
 
   const voice = config.voice.enabled
-    ? new (await import("./voice.js")).DiscordVoiceManager({
+    ? new (await import("./voice/voice.js")).DiscordVoiceManager({
         silenceMs: config.voice.silenceMs,
         maxSegmentSec: config.voice.maxSegmentSec,
       })
     : null;
 
-  let voiceChat: import("./voice-chat.js").VoiceChatPipeline | null = null;
+  let voiceChat: import("./voice/voice-chat.js").VoiceChatPipeline | null = null;
   if (voice) {
     const [{ createAsrProvider }, { createTtsProvider }, { VoiceChatPipeline }] = await Promise.all([
-      import("./asr.js"),
-      import("./tts.js"),
-      import("./voice-chat.js"),
+      import("./voice/asr.js"),
+      import("./voice/tts.js"),
+      import("./voice/voice-chat.js"),
     ]);
     const asr = createAsrProvider(config.voice.asr, formatText);
     const tts = createTtsProvider(config.voice.tts);
@@ -236,12 +239,14 @@ async function main(): Promise<void> {
         asr,
         tts,
         wakeWords: config.voice.wakeWords,
-        ...(onOverlayEvent ? { onOverlayEvent } : {}),
+        ...(onVoiceOverlayEvent ? { onOverlayEvent: onVoiceOverlayEvent } : {}),
         getGuildPersonaSection: (guildId) => guildPersonaStore.getPromptSection(guildId),
+        getRecentTextContext: (guildId, voiceText) => recentTextBridge.getContextForVoice(guildId, voiceText),
       });
       voice.setHooks({
         onSpeechSegment: (segment) => voiceChat!.handleSpeechSegment(segment),
         onStopRequested: (guildId) => voiceChat!.cancelGuild(guildId),
+        onSessionClosed: (guildId) => voiceChat!.clearGuildContext(guildId),
       });
     }
   }
@@ -303,7 +308,9 @@ async function main(): Promise<void> {
       voice,
       voiceChat,
       vts,
-      ...(onOverlayEvent ? { onOverlayEvent } : {}),
+      ...(vts ? { onTextActivityState: (state) => vts.setActivityState(state) } : {}),
+      ...(voice ? { isVoiceActive: (guildId) => voice.hasActiveConnection(guildId) } : {}),
+      recentTextBridge,
       liveness: config.liveness,
       livenessTracker,
       diaryStore,
