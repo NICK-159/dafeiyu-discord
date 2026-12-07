@@ -92,13 +92,40 @@ export type ChatCompletionsClientConfig = Pick<
   reasoningEffort?: LlmConfig["reasoningEffort"];
 };
 
-/** 移除部分模型可能輸出的思考區塊。 */
+/**
+ * 移除部分模型可能輸出的思考區塊與對話角色外洩標籤
+ * （如 `<think>...</think>`、開頭的 `[user]...[/user]`、`[assistant]`、`<|im_start|>` 等），
+ * 同時不破壞回覆正文中的程式碼區塊。
+ */
 export function stripReasoning(text: string): string {
   let out = text.replace(/<think>[\s\S]*?<\/think>/gi, "");
+  out = out.replace(/\[(?:think|thought)\][\s\S]*?\[\/(?:think|thought)\]/gi, "");
   const closing = out.toLowerCase().lastIndexOf("</think>");
   if (closing >= 0) out = out.slice(closing + "</think>".length);
   out = out.replace(/<think>[\s\S]*$/i, "");
-  return out.trim();
+  out = out.trimStart();
+
+  // 清除模型開頭偶發外洩複誦的 [user]...[/user]、[system]...[/system] 或角色包裝標籤
+  let prev = "";
+  while (out !== prev) {
+    prev = out;
+    out = out
+      .replace(/^\s*\[(?:user|system)\][\s\S]*?\[\/(?:user|system)\]\s*/i, "")
+      .replace(/^\s*<(?:user|system)>[\s\S]*?<\/(?:user|system)>\s*/i, "")
+      .replace(/^\s*(?:\[\/?assistant\]|<\/?assistant>|<\|im_start\|>\s*(?:assistant|user|system)?)\s*/i, "");
+  }
+
+  // 清除結尾殘留的角色結束標記
+  out = out.replace(/\s*(?:\[\/assistant\]|<\/assistant>|<\|im_end\|>|<\|endoftext\|>)+\s*$/gi, "");
+
+  // 清除程式碼區塊外的特殊模板控制符（保留 ```...``` 內的範例不誤傷）
+  const parts = out.split(/(```[\s\S]*?```)/g);
+  for (let i = 0; i < parts.length; i += 2) {
+    parts[i] = parts[i]!
+      .replace(/<\|(?:im_start|im_end|endoftext)\|>/gi, "")
+      .replace(/\[\/?assistant\]/gi, "");
+  }
+  return parts.join("").trim();
 }
 
 function isAbortLike(error: unknown): boolean {

@@ -7,7 +7,7 @@ import {
   SerialQueue,
   describeError,
 } from "../src/core/chat.js";
-import { ChatCompletionsClient, LlmError, type ChatMessage } from "../src/core/llm.js";
+import { ChatCompletionsClient, LlmError, stripReasoning, type ChatMessage } from "../src/core/llm.js";
 import {
   estimateMessageTokens,
   estimateTokens,
@@ -298,6 +298,23 @@ test("ChatCompletionsClient 送出正確請求並解析內容、移除思考區�
   assert.equal(captured!.body.stream, false);
   assert.equal(captured!.body.max_tokens, 128);
   assert.equal("reasoning_effort" in captured!.body, false);
+});
+
+test("stripReasoning 清除思考區塊與開頭角色外洩標籤，但保留程式碼區塊內容", () => {
+  assert.equal(
+    stripReasoning("[user]就什麼[/user]\n 就……就什麼？我還在想欸"),
+    "就……就什麼？我還在想欸",
+  );
+  assert.equal(
+    stripReasoning("<think>思考</think>[user]嗨[/user][assistant]早安呀！[/assistant]"),
+    "早安呀！",
+  );
+  assert.equal(
+    stripReasoning("<|im_start|>assistant\n今天吃什麼<|im_end|>"),
+    "今天吃什麼",
+  );
+  const codeReply = "範例：\n```\n[assistant]保留[/assistant]\n```";
+  assert.equal(stripReasoning(codeReply), codeReply);
 });
 
 test("ChatCompletionsClient：設定 reasoningEffort 時送出 reasoning_effort", async () => {
