@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import type { TtsConfig } from "../config.js";
+import { FishRvcTtsProvider } from "./fish-rvc-tts.js";
 
 export interface TtsSynthesizeOptions {
   voice?: string;
@@ -11,6 +12,10 @@ export interface TtsProvider {
   readonly name: string;
   readonly defaultVoice: string;
   synthesizeToPcm48k(text: string, options?: TtsSynthesizeOptions): Promise<Buffer>;
+  /** 選填：預先啟動並載入常駐語音模型（不阻斷主啟動流程）。 */
+  warmUp?(): Promise<void>;
+  /** 選填：關閉常駐語音合成子程序並釋放顯存。 */
+  close?(): Promise<void>;
 }
 
 export interface PreviewVoiceInfo {
@@ -321,6 +326,15 @@ export function createTtsProvider(config: TtsConfig): TtsProvider | null {
       voice: config.voice,
       rate: config.rate,
       pitch: config.pitch,
+      timeoutMs: config.timeoutMs,
+    });
+  }
+  if (config.provider === "fish-rvc") {
+    if (!config.fishRvc) {
+      throw new Error("TTS_PROVIDER=fish-rvc 缺少必要路徑設定");
+    }
+    return new FishRvcTtsProvider({
+      config: config.fishRvc,
       timeoutMs: config.timeoutMs,
     });
   }

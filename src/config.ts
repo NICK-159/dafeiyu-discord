@@ -30,6 +30,8 @@ export interface LlmConfig {
   contextTokens: number;
   /** 選填；設定時以 reasoning_effort 送出（none / low / medium / high）。 */
   reasoningEffort: ReasoningEffort | undefined;
+  /** 選填；背景輔助任務（記憶整理、RAG 判斷、小日記）的思考強度（留空時若主設定有開思考則自動用 none）。 */
+  auxReasoningEffort: ReasoningEffort | undefined;
 }
 
 export interface BudgetPercentages {
@@ -71,7 +73,7 @@ export interface VisionConfig {
 }
 
 export type AsrProviderKind = "sherpa" | "openai" | "none";
-export type TtsProviderKind = "edge" | "openai" | "none";
+export type TtsProviderKind = "edge" | "openai" | "fish-rvc" | "none";
 
 export interface AsrConfig {
   provider: AsrProviderKind;
@@ -84,6 +86,32 @@ export interface AsrConfig {
   timeoutMs: number;
 }
 
+export interface FishRvcTtsConfig {
+  fishPython: string;
+  fishRepo: string;
+  fishCheckpointDir: string;
+  refAudioPath: string;
+  refTextPath: string;
+  rvcEnabled: boolean;
+  rvcPython: string;
+  rvcRepo: string;
+  rvcModelPath: string;
+  rvcIndexPath: string | undefined;
+  rvcSpeakerId: number;
+  rvcIndexRate: number;
+  rvcF0Method: string;
+  rvcRmsMixRate: number;
+  rvcProtect: number;
+  pitchZh: number;
+  pitchEn: number;
+  pitchJa: number;
+  seed: number;
+  device: string;
+  maxPending: number;
+  startupTimeoutMs: number;
+  warmUpOnStart: boolean;
+}
+
 export interface TtsConfig {
   provider: TtsProviderKind;
   voice: string;
@@ -93,6 +121,7 @@ export interface TtsConfig {
   model: string | undefined;
   apiKey: string | undefined;
   timeoutMs: number;
+  fishRvc: FishRvcTtsConfig | undefined;
 }
 
 export interface VoiceConfig {
@@ -146,7 +175,15 @@ export interface AppConfig {
   convertToTraditional: boolean;
   budgetPercentages: BudgetPercentages;
   dbPath: string;
-  memory: { enabled: boolean; autoExtract: boolean; ttlDays: number };
+  memory: {
+    enabled: boolean;
+    autoExtract: boolean;
+    autoExtractConcurrency: number;
+    ttlDays: number;
+    maxFactsPerOwner: number;
+    maxKeyChars: number;
+    maxValueChars: number;
+  };
   archive: { enabled: boolean; maxBackfill: number };
   tools: ToolsConfig;
   vision: VisionConfig;
@@ -286,8 +323,8 @@ function loadVoiceConfig(env: Env): VoiceConfig {
   const asrApiUrl = asrApiUrlRaw ? parseHttpUrl(asrApiUrlRaw, "ASR_API_URL") : undefined;
 
   const rawTts = (env.TTS_PROVIDER?.trim().toLowerCase() || "edge") as string;
-  if (rawTts !== "edge" && rawTts !== "openai" && rawTts !== "none") {
-    throw new ConfigError("TTS_PROVIDER 只支援 edge、openai 或 none");
+  if (rawTts !== "edge" && rawTts !== "openai" && rawTts !== "fish-rvc" && rawTts !== "none") {
+    throw new ConfigError("TTS_PROVIDER 只支援 edge、openai、fish-rvc 或 none");
   }
   const ttsApiUrlRaw = env.TTS_API_URL?.trim();
   const ttsModel = env.TTS_MODEL?.trim();
@@ -296,6 +333,71 @@ function loadVoiceConfig(env: Env): VoiceConfig {
     if (!ttsModel) throw new ConfigError("TTS_PROVIDER=openai 時必須設定 TTS_MODEL");
   }
   const ttsApiUrl = ttsApiUrlRaw ? parseHttpUrl(ttsApiUrlRaw, "TTS_API_URL") : undefined;
+
+  let fishRvc: FishRvcTtsConfig | undefined;
+  if (rawTts === "fish-rvc") {
+    const fishPythonRaw = env.TTS_FISH_PYTHON?.trim();
+    const fishRepoRaw = env.TTS_FISH_REPO?.trim();
+    const fishCheckpointRaw = env.TTS_FISH_CHECKPOINT_DIR?.trim();
+    const refAudioRaw = env.TTS_FISH_REF_AUDIO?.trim();
+    const refTextRaw = env.TTS_FISH_REF_TEXT?.trim();
+    const rvcEnabled = readBool(env, "TTS_FISH_RVC_ENABLED", true);
+    const rvcPythonRaw = env.TTS_RVC_PYTHON?.trim();
+    const rvcRepoRaw = env.TTS_RVC_REPO?.trim();
+    const rvcModelRaw = env.TTS_RVC_MODEL?.trim();
+    const rvcIndexRaw = env.TTS_RVC_INDEX?.trim();
+
+    if (enabled) {
+      if (!fishPythonRaw) throw new ConfigError("TTS_PROVIDER=fish-rvc 時必須設定 TTS_FISH_PYTHON");
+      if (!fishRepoRaw) throw new ConfigError("TTS_PROVIDER=fish-rvc 時必須設定 TTS_FISH_REPO");
+      if (!fishCheckpointRaw) {
+        throw new ConfigError("TTS_PROVIDER=fish-rvc 時必須設定 TTS_FISH_CHECKPOINT_DIR");
+      }
+      if (!refAudioRaw) throw new ConfigError("TTS_PROVIDER=fish-rvc 時必須設定 TTS_FISH_REF_AUDIO");
+      if (!refTextRaw) throw new ConfigError("TTS_PROVIDER=fish-rvc 時必須設定 TTS_FISH_REF_TEXT");
+      if (rvcEnabled) {
+        if (!rvcPythonRaw) throw new ConfigError("啟用 RVC 時必須設定 TTS_RVC_PYTHON");
+        if (!rvcRepoRaw) throw new ConfigError("啟用 RVC 時必須設定 TTS_RVC_REPO");
+        if (!rvcModelRaw) throw new ConfigError("啟用 RVC 時必須設定 TTS_RVC_MODEL");
+      }
+    }
+
+    const rvcF0Method = env.TTS_RVC_F0_METHOD?.trim() || "rmvpe";
+    const deviceRaw = (env.TTS_FISH_DEVICE?.trim().toLowerCase() || "cuda") as string;
+    if (deviceRaw !== "cuda" && deviceRaw !== "cpu") {
+      throw new ConfigError("TTS_FISH_DEVICE 只支援 cuda 或 cpu");
+    }
+
+    if (fishPythonRaw && fishRepoRaw && fishCheckpointRaw && refAudioRaw && refTextRaw) {
+      fishRvc = {
+        fishPython: resolvePersonaPath(fishPythonRaw),
+        fishRepo: resolvePersonaPath(fishRepoRaw),
+        fishCheckpointDir: resolvePersonaPath(fishCheckpointRaw),
+        refAudioPath: resolvePersonaPath(refAudioRaw),
+        refTextPath: resolvePersonaPath(refTextRaw),
+        rvcEnabled,
+        rvcPython: rvcPythonRaw ? resolvePersonaPath(rvcPythonRaw) : "",
+        rvcRepo: rvcRepoRaw ? resolvePersonaPath(rvcRepoRaw) : "",
+        rvcModelPath: rvcModelRaw ? resolvePersonaPath(rvcModelRaw) : "",
+        rvcIndexPath: rvcIndexRaw ? resolvePersonaPath(rvcIndexRaw) : undefined,
+        rvcSpeakerId: readInt(env, "TTS_RVC_SPEAKER_ID", 0, 0, 100),
+        rvcIndexRate: readFloat(env, "TTS_RVC_INDEX_RATE", 0.25, 0, 1),
+        rvcF0Method,
+        rvcRmsMixRate: readFloat(env, "TTS_RVC_RMS_MIX_RATE", 0.25, 0, 1),
+        rvcProtect: readFloat(env, "TTS_RVC_PROTECT", 0.33, 0, 0.5),
+        pitchZh: readInt(env, "TTS_FISH_PITCH_ZH", 0, -24, 24),
+        pitchEn: readInt(env, "TTS_FISH_PITCH_EN", 4, -24, 24),
+        pitchJa: readInt(env, "TTS_FISH_PITCH_JA", 6, -24, 24),
+        seed: readInt(env, "TTS_FISH_SEED", 42, 0, 2147483647),
+        device: deviceRaw,
+        maxPending: readInt(env, "TTS_FISH_MAX_PENDING", 6, 1, 32),
+        startupTimeoutMs: readInt(env, "TTS_FISH_STARTUP_TIMEOUT_MS", 120000, 10000, 300000),
+        warmUpOnStart: readBool(env, "TTS_FISH_WARMUP", false),
+      };
+    }
+  }
+
+  const defaultTtsTimeoutMs = rawTts === "fish-rvc" ? 45000 : 15000;
 
   return {
     enabled,
@@ -320,7 +422,8 @@ function loadVoiceConfig(env: Env): VoiceConfig {
       apiUrl: ttsApiUrl,
       model: ttsModel || undefined,
       apiKey: env.TTS_API_KEY?.trim() || undefined,
-      timeoutMs: readInt(env, "TTS_TIMEOUT_MS", 15000, 1000, 60000),
+      timeoutMs: readInt(env, "TTS_TIMEOUT_MS", defaultTtsTimeoutMs, 1000, 180000),
+      fishRvc,
     },
   };
 }
@@ -450,14 +553,16 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     nameTriggerCooldownMs: readInt(env, "NAME_TRIGGER_COOLDOWN_MS", 45000, 0, 3600000),
   };
 
-  const rawEffort = env.LLM_REASONING_EFFORT?.trim().toLowerCase() ?? "";
-  let reasoningEffort: ReasoningEffort | undefined;
-  if (rawEffort) {
-    if (rawEffort !== "none" && rawEffort !== "low" && rawEffort !== "medium" && rawEffort !== "high") {
-      throw new ConfigError("LLM_REASONING_EFFORT 只支援 none、low、medium 或 high（留空為預設）");
+  const parseReasoningEffort = (name: string): ReasoningEffort | undefined => {
+    const raw = env[name]?.trim().toLowerCase() ?? "";
+    if (!raw) return undefined;
+    if (raw !== "none" && raw !== "low" && raw !== "medium" && raw !== "high") {
+      throw new ConfigError(`${name} 只支援 none、low、medium 或 high（留空為預設）`);
     }
-    reasoningEffort = rawEffort;
-  }
+    return raw;
+  };
+  const reasoningEffort = parseReasoningEffort("LLM_REASONING_EFFORT");
+  const auxReasoningEffort = parseReasoningEffort("LLM_AUX_REASONING_EFFORT");
 
   return {
     llm: {
@@ -469,6 +574,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
       temperature: readFloat(env, "LLM_TEMPERATURE", 0.8, 0, 2),
       contextTokens,
       reasoningEffort,
+      auxReasoningEffort,
     },
     personaPath: resolvePersonaPath(env.PERSONA_PATH?.trim() || DEFAULT_PERSONA_PATH),
     historyMaxMessages: readInt(env, "HISTORY_MAX_MESSAGES", 16, 1, 100),
@@ -479,7 +585,11 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     memory: {
       enabled: memoryEnabled,
       autoExtract: autoMemoryEnabled,
+      autoExtractConcurrency: readInt(env, "AUTO_MEMORY_CONCURRENCY", 1, 1, 8),
       ttlDays: readInt(env, "MEMORY_TTL_DAYS", 0, 0, 3650),
+      maxFactsPerOwner: readInt(env, "MEMORY_MAX_FACTS_PER_USER", 50, 1, 500),
+      maxKeyChars: readInt(env, "MEMORY_MAX_KEY_CHARS", 20, 5, 60),
+      maxValueChars: readInt(env, "MEMORY_MAX_VALUE_CHARS", 160, 20, 1000),
     },
     archive: {
       enabled: archiveEnabled,

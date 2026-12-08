@@ -100,6 +100,60 @@ export function splitMessage(text: string, maxLength: number = DEFAULT_MAX_CHUNK
   return chunks;
 }
 
+export type SpeechLanguageTag = "zh" | "en" | "ja";
+
+export interface SpeechLanguageSpan {
+  /** null 表示未明確標記，交由後續規則判別。 */
+  lang: SpeechLanguageTag | null;
+  text: string;
+}
+
+const SPEECH_LANG_TAG_TOKEN_RE = /[\[［](\/?)(zh|en|ja)[\]］]/gi;
+
+/** 判斷文字中是否包含 [ja] / [en] / [zh] 語系標記。 */
+export function hasSpeechLanguageTags(text: string): boolean {
+  SPEECH_LANG_TAG_TOKEN_RE.lastIndex = 0;
+  return SPEECH_LANG_TAG_TOKEN_RE.test(text);
+}
+
+/** 剝除所有 [ja]、[/ja]、[en]、[/en]、[zh]、[/zh] 語系標記（含孤立或全形括號），確保絕不外洩到畫面或歷史。 */
+export function stripSpeechLanguageTags(text: string): string {
+  if (!text) return text;
+  return text.replace(SPEECH_LANG_TAG_TOKEN_RE, "");
+}
+
+/**
+ * 解析文字中的 [ja]...[/ja]、[en]...[/en]、[zh]...[/zh] 語系標記；
+ * 標記內區段保留明確語系，標記外區段 lang=null 交由預設規則處理；容忍未閉合標籤。
+ */
+export function parseSpeechLanguageTags(text: string): SpeechLanguageSpan[] {
+  if (!text) return [];
+  const spans: SpeechLanguageSpan[] = [];
+  let currentLang: SpeechLanguageTag | null = null;
+  let cursor = 0;
+
+  SPEECH_LANG_TAG_TOKEN_RE.lastIndex = 0;
+  for (const match of text.matchAll(SPEECH_LANG_TAG_TOKEN_RE)) {
+    const idx = match.index ?? 0;
+    if (idx > cursor) {
+      spans.push({ lang: currentLang, text: text.slice(cursor, idx) });
+    }
+    const isClosing = match[1] === "/";
+    const tagLang = (match[2] ?? "").toLowerCase() as SpeechLanguageTag;
+    if (isClosing) {
+      if (currentLang === tagLang) currentLang = null;
+    } else {
+      currentLang = tagLang;
+    }
+    cursor = idx + match[0].length;
+  }
+
+  if (cursor < text.length) {
+    spans.push({ lang: currentLang, text: text.slice(cursor) });
+  }
+  return spans;
+}
+
 /** 以第一人稱印象筆記格式組裝提問者的個人記憶區塊，降低查表感並嚴格遵守 token 上限。 */
 export function formatPersonalMemoryReference(
   facts: readonly { key: string; value: string }[],

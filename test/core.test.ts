@@ -7,7 +7,14 @@ import {
   SerialQueue,
   describeError,
 } from "../src/core/chat.js";
-import { ChatCompletionsClient, LlmError, stripReasoning, type ChatMessage } from "../src/core/llm.js";
+import {
+  ChatCompletionsClient,
+  LlmError,
+  createAuxiliaryLlmConfig,
+  stripReasoning,
+  type ChatMessage,
+} from "../src/core/llm.js";
+import { loadAppConfig } from "../src/config.js";
 import {
   estimateMessageTokens,
   estimateTokens,
@@ -328,6 +335,49 @@ test("ChatCompletionsClient：設定 reasoningEffort 時送出 reasoning_effort"
   );
   assert.equal(await client.complete([{ role: "user", content: "嗨" }]), "好喔");
   assert.equal(body!.reasoning_effort, "low");
+});
+
+test("createAuxiliaryLlmConfig：背景任務自動關閉思考鏈並壓低溫度，支援 LLM_AUX_REASONING_EFFORT 覆寫", async () => {
+  const withReasoning = createAuxiliaryLlmConfig({ ...clientConfig, temperature: 0.8, reasoningEffort: "low" });
+  assert.equal(withReasoning.reasoningEffort, "none");
+  assert.equal(withReasoning.temperature, 0.3);
+
+  const explicitOverride = createAuxiliaryLlmConfig(
+    { ...clientConfig, temperature: 0.8, reasoningEffort: "low" },
+    "medium",
+  );
+  assert.equal(explicitOverride.reasoningEffort, "medium");
+
+  const withoutReasoning = createAuxiliaryLlmConfig({ ...clientConfig, temperature: 0.2 });
+  assert.equal(withoutReasoning.reasoningEffort, undefined);
+  assert.equal(withoutReasoning.temperature, 0.2);
+
+  const baseEnv = { LLM_API_URL: "http://127.0.0.1:8081/v1/chat/completions", LLM_MODEL: "test-model" };
+  assert.equal(loadAppConfig(baseEnv).llm.auxReasoningEffort, undefined);
+  assert.equal(
+    loadAppConfig({ ...baseEnv, LLM_AUX_REASONING_EFFORT: "none" }).llm.auxReasoningEffort,
+    "none",
+  );
+  assert.equal(
+    loadAppConfig({ ...baseEnv, LLM_AUX_REASONING_EFFORT: "high" }).llm.auxReasoningEffort,
+    "high",
+  );
+  assert.throws(
+    () => loadAppConfig({ ...baseEnv, LLM_AUX_REASONING_EFFORT: "ultra" }),
+    /LLM_AUX_REASONING_EFFORT/,
+  );
+
+  let body: Record<string, unknown> | undefined;
+  const auxClient = new ChatCompletionsClient(
+    withReasoning,
+    asFetch(async (_url, init) => {
+      body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      return jsonResponse({ choices: [{ message: { content: "[]" } }] });
+    }),
+  );
+  assert.equal(await auxClient.complete([{ role: "user", content: "抽記憶" }]), "[]");
+  assert.equal(body!.reasoning_effort, "none");
+  assert.equal(body!.temperature, 0.3);
 });
 
 test("ChatCompletionsClient：設定 API 金鑰時送出 Bearer 認證，錯誤訊息不含金鑰", async () => {

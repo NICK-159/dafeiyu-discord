@@ -28,18 +28,53 @@ function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
  * 個人記憶資料表（facts），與頻道歷史共用同一個 SQLite 資料庫。
  * source='manual' 為手動私密記憶（僅本人可見）；source='channel' 為公開頻道自動整理（可被同伺服器點名引用）。
  */
+export const DEFAULT_MAX_FACTS_PER_OWNER = 50;
+export const DEFAULT_MAX_FACT_KEY_CHARS = 20;
+export const DEFAULT_MAX_FACT_VALUE_CHARS = 160;
+
+export interface MemoryStoreLimits {
+  maxFactsPerOwner?: number;
+  maxKeyChars?: number;
+  maxValueChars?: number;
+}
+
+export interface ResolvedMemoryStoreLimits {
+  maxFactsPerOwner: number;
+  maxKeyChars: number;
+  maxValueChars: number;
+}
+
 export class MemoryStore {
   private readonly db: DatabaseSync;
   private readonly ownsDb: boolean;
+  private readonly limits: ResolvedMemoryStoreLimits;
 
   constructor(
     target: string | DatabaseSync,
     private readonly ttlDays = 0,
     private readonly now: () => number = Date.now,
+    limitsOrMaxFacts: number | MemoryStoreLimits = DEFAULT_MAX_FACTS_PER_OWNER,
   ) {
     if (!Number.isInteger(ttlDays) || ttlDays < 0 || ttlDays > 3650) {
       throw new MemoryError("記憶保存天數必須介於 0 與 3650；0 代表永久保存。");
     }
+    const rawLimits: MemoryStoreLimits =
+      typeof limitsOrMaxFacts === "number"
+        ? { maxFactsPerOwner: limitsOrMaxFacts }
+        : limitsOrMaxFacts;
+    const maxFactsPerOwner = rawLimits.maxFactsPerOwner ?? DEFAULT_MAX_FACTS_PER_OWNER;
+    const maxKeyChars = rawLimits.maxKeyChars ?? DEFAULT_MAX_FACT_KEY_CHARS;
+    const maxValueChars = rawLimits.maxValueChars ?? DEFAULT_MAX_FACT_VALUE_CHARS;
+    if (!Number.isInteger(maxFactsPerOwner) || maxFactsPerOwner < 1 || maxFactsPerOwner > 500) {
+      throw new MemoryError("每人記憶上限必須介於 1 與 500 之間。");
+    }
+    if (!Number.isInteger(maxKeyChars) || maxKeyChars < 5 || maxKeyChars > 60) {
+      throw new MemoryError("記憶名稱字數上限必須介於 5 與 60 之間。");
+    }
+    if (!Number.isInteger(maxValueChars) || maxValueChars < 20 || maxValueChars > 1000) {
+      throw new MemoryError("單筆記憶內容字數上限必須介於 20 與 1000 之間。");
+    }
+    this.limits = { maxFactsPerOwner, maxKeyChars, maxValueChars };
     this.ownsDb = typeof target === "string";
     this.db = typeof target === "string" ? openDatabase(target) : target;
     try {
@@ -52,6 +87,7 @@ export class MemoryStore {
           expires_at INTEGER NOT NULL,
           source TEXT NOT NULL DEFAULT 'manual',
           owner_name TEXT NOT NULL DEFAULT '',
+          updated_at INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (scope, owner, key)
         );
       `);
@@ -61,11 +97,18 @@ export class MemoryStore {
       if (!hasColumn(this.db, "facts", "owner_name")) {
         this.db.exec("ALTER TABLE facts ADD COLUMN owner_name TEXT NOT NULL DEFAULT '';");
       }
+      if (!hasColumn(this.db, "facts", "updated_at")) {
+        this.db.exec("ALTER TABLE facts ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;");
+      }
       this.purge();
     } catch (error) {
       if (this.ownsDb) this.db.close();
       throw error;
     }
+  }
+
+  getLimits(): ResolvedMemoryStoreLimits {
+    return { ...this.limits };
   }
 
   private purge(): void {
@@ -75,7 +118,11 @@ export class MemoryStore {
   list(scope: string, owner: string): MemoryFact[] {
     this.purge();
     return this.db
-      .prepare("SELECT key, value FROM facts WHERE scope = ? AND owner = ? ORDER BY key")
+      .prepare(
+        `SELECT key, value FROM facts
+         WHERE scope = ? AND owner = ?
+         ORDER BY CASE WHEN source = 'manual' THEN 0 ELSE 1 END, updated_at DESC, key ASC`,
+      )
       .all(scope, owner)
       .map((row) => ({ key: String(row.key), value: String(row.value) }));
   }
@@ -90,14 +137,14 @@ export class MemoryStore {
     if (!/^[\p{L}\p{N}_-]+$/u.test(key)) {
       throw new MemoryError("名稱只能包含文字、數字、底線或連字號，且不可留空。");
     }
-    if (Buffer.byteLength(key) > 40) {
-      throw new MemoryError("名稱太長（約限 13 個中文字或 40 個英數字），請縮短一點。");
+    if (Array.from(key).length > this.limits.maxKeyChars) {
+      throw new MemoryError(`名稱太長（上限 ${this.limits.maxKeyChars} 字），請縮短一點。`);
     }
     if (!value.trim() || /[\x00-\x1f\x7f]/.test(value)) {
       throw new MemoryError("內容不可空白，也不可包含換行或控制字元。");
     }
-    if (Buffer.byteLength(value) > 240) {
-      throw new MemoryError("內容太長（約限 80 個中文字或 240 個英數字），請精簡一點。");
+    if (Array.from(value).length > this.limits.maxValueChars) {
+      throw new MemoryError(`內容太長（上限 ${this.limits.maxValueChars} 字），請精簡一點。`);
     }
     const source: MemorySource = options.source ?? "manual";
     const ownerName = (options.ownerName ?? "").replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 64);
@@ -105,28 +152,23 @@ export class MemoryStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const existing = this.list(scope, owner);
-      if (!existing.some((fact) => fact.key === key) && existing.length >= 12) {
-        throw new MemoryError("最多保存 12 項記憶，請先刪除舊項目。");
+      if (!existing.some((fact) => fact.key === key) && existing.length >= this.limits.maxFactsPerOwner) {
+        throw new MemoryError(`最多保存 ${this.limits.maxFactsPerOwner} 項記憶，請先刪除舊項目。`);
       }
+      const nowMs = this.now();
+      const expiresAt = this.ttlDays === 0 ? 0 : nowMs + this.ttlDays * 86_400_000;
       this.db
         .prepare(`
-          INSERT INTO facts (scope, owner, key, value, expires_at, source, owner_name)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO facts (scope, owner, key, value, expires_at, source, owner_name, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT (scope, owner, key) DO UPDATE SET
             value = excluded.value,
             expires_at = excluded.expires_at,
             source = CASE WHEN excluded.source = 'manual' THEN 'manual' ELSE facts.source END,
-            owner_name = CASE WHEN excluded.owner_name != '' THEN excluded.owner_name ELSE facts.owner_name END
+            owner_name = CASE WHEN excluded.owner_name != '' THEN excluded.owner_name ELSE facts.owner_name END,
+            updated_at = excluded.updated_at
         `)
-        .run(
-          scope,
-          owner,
-          key,
-          value,
-          this.ttlDays === 0 ? 0 : this.now() + this.ttlDays * 86400000,
-          source,
-          ownerName,
-        );
+        .run(scope, owner, key, value, expiresAt, source, ownerName, nowMs);
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -155,7 +197,7 @@ export class MemoryStore {
         SELECT owner, owner_name, key, value
         FROM facts
         WHERE scope = ? AND owner != ? AND source = 'channel'
-        ORDER BY owner, key
+        ORDER BY owner, updated_at DESC, key ASC
       `)
       .all(scope, excludeOwner) as Array<{
       owner: unknown;

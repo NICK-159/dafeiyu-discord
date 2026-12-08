@@ -348,6 +348,7 @@ export async function handleSlashCommand(
     voice?: VoiceController | null;
     voiceChat?: (Pick<VoiceChatPipeline, "cancelGuild" | "previewVoices"> & {
       clearGuildContext?: (guildId: string) => void;
+      warmUpTts?: () => void;
     }) | null;
     vts?: Pick<
       VtsAdapter,
@@ -496,6 +497,7 @@ export async function handleSlashCommand(
           : interaction.reply({ content, flags: MessageFlags.Ephemeral });
       try {
         const joined = await voice.join(voiceChannel);
+        options.voiceChat?.warmUpTts?.();
         const toneNote = joined.testTonePlayed ? "並已播放測試提示音" : "（測試音未播放）";
         await send(
           `已加入語音頻道「${joined.channelName}」${toneNote}。目前狀態：DAVE 端對端加密連線中、收音中（預設不保存原始錄音）。輸入 \`/stop\` 可中止播放、\`/leave\` 可離開。`,
@@ -793,6 +795,20 @@ function toArchivedMessage(
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * 判斷是否應執行頻道歷史往前回填：
+ * 若先前因權限尚未開通或暫無訊息而誤標 backfillDone=true，但實際一則都沒抓過（existingCount===0 且無 oldestMessageId），
+ * 自動允許重試，避免修好權限後仍永久卡在 0 則。
+ */
+export function shouldRunArchiveBackfill(
+  backfillDone: boolean,
+  existingCount: number,
+  oldestMessageId: string | null,
+): boolean {
+  if (!backfillDone) return true;
+  return existingCount === 0 && !oldestMessageId;
+}
+
 async function backfillChannel(
   client: Client,
   channelId: string,
@@ -807,6 +823,20 @@ async function backfillChannel(
   const guild = "guild" in channel ? channel.guild : null;
   const botRoleId = guild?.members.me?.roles.botRole?.id;
   const channelName = "name" in channel && channel.name ? `#${channel.name}` : channelId;
+
+  const me = guild?.members.me;
+  if (me && "permissionsFor" in channel && typeof channel.permissionsFor === "function") {
+    const perms = channel.permissionsFor(me);
+    if (
+      !perms?.has(PermissionFlagsBits.ViewChannel) ||
+      !perms?.has(PermissionFlagsBits.ReadMessageHistory)
+    ) {
+      console.warn(
+        `[discord] 頻道 ${channelName} 缺少「檢視頻道」或「讀取訊息歷史」權限，暫不標記同步完成（補上權限後重啟即可自動回填）`,
+      );
+      return { guildId: guild?.id ?? null, channelName };
+    }
+  }
 
   // 階段 A：若有既有紀錄，先補齊上次關機後到現在之間的新訊息，避免離線期間漏記。
   let caughtUp = 0;
@@ -836,11 +866,18 @@ async function backfillChannel(
     }
   }
 
-  // 階段 B：若尚未回溯到頻道開頭，繼續從最舊紀錄往前回填。
+  // 階段 B：若尚未回溯到頻道開頭（或先前 0 則空同步誤標完成），繼續從最舊紀錄往前回填。
   const state = store.getSyncState(channelId);
+  const existingCount = store.count(channelId);
+  const shouldBackfill = shouldRunArchiveBackfill(
+    state.backfillDone,
+    existingCount,
+    state.oldestMessageId,
+  );
   let imported = 0;
-  let reachedBeginning = state.backfillDone;
-  if (!state.backfillDone) {
+  let nextProgressMark = 1000;
+  let reachedBeginning = !shouldBackfill;
+  if (shouldBackfill) {
     let before = state.oldestMessageId ?? undefined;
     while (maxBackfill === 0 || imported < maxBackfill) {
       const remaining =
@@ -869,6 +906,14 @@ async function backfillChannel(
         before = oldestInBatch;
         store.setSyncState(channelId, { oldestMessageId: before, backfillDone: false });
       }
+      if (imported >= nextProgressMark) {
+        nextProgressMark = Math.floor(imported / 1000) * 1000 + 1000;
+        const pctLabel =
+          maxBackfill > 0
+            ? `${Math.min(100, Math.round((imported / maxBackfill) * 1000) / 10).toFixed(1)}%（${imported} / ${maxBackfill} 則）`
+            : `已回填 ${imported} 則（資料庫共 ${store.count(channelId)} 則）`;
+        console.log(`[discord] 頻道 ${channelName} 歷史回填中：${pctLabel}…`);
+      }
       if (batch.size < remaining) {
         reachedBeginning = true;
         break;
@@ -876,7 +921,8 @@ async function backfillChannel(
       await sleep(BACKFILL_DELAY_MS);
     }
 
-    if (reachedBeginning) {
+    // 只有真的曾取得訊息時才標記 backfillDone=true；完全 0 則時不永久鎖死，避免權限延遲或新頻道卡在 0 則。
+    if (reachedBeginning && (before || existingCount > 0 || imported > 0)) {
       store.setSyncState(channelId, { oldestMessageId: before ?? null, backfillDone: true });
     }
   }
@@ -1339,17 +1385,37 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
             if (autoMemory && info.guildId) {
               const pendingAuthors = store.listAuthorsPendingExtraction(channelId, ready.user.id);
               if (pendingAuthors.length > 0) {
+                const startStats = store.getExtractionStats(channelId, ready.user.id);
+                const startPct =
+                  startStats.totalMessages > 0
+                    ? ((startStats.processedMessages / startStats.totalMessages) * 100).toFixed(1)
+                    : "0.0";
                 console.log(
-                  `[memory] 開始從頻道 ${info.channelName} 的歷史紀錄背景整理個人記憶（待處理成員 ${pendingAuthors.length} 位）…`,
+                  `[memory] 開始從頻道 ${info.channelName} 的歷史紀錄背景整理個人記憶（目前 ${startPct}%｜待處理 ${startStats.pendingMessages} / ${startStats.totalMessages} 則｜待處理成員 ${pendingAuthors.length} 位）…`,
                 );
+                let lastLoggedKey = "";
                 const summary = await autoMemory.extractFromArchive(
                   store,
                   channelId,
                   guildMemoryScope(info.guildId),
                   ready.user.id,
+                  undefined,
+                  (progress) => {
+                    const key = `${progress.doneMessages}/${progress.completedAuthors}`;
+                    if (key === lastLoggedKey) return;
+                    lastLoggedKey = key;
+                    console.log(
+                      `[memory] 頻道 ${info.channelName} 記憶整理進度：${progress.percent.toFixed(1)}%（${progress.doneMessages} / ${progress.totalMessages} 則｜已完成 ${progress.completedAuthors} / ${progress.totalAuthors} 位成員｜本輪新增／更新 ${progress.savedFacts} 項）`,
+                    );
+                  },
                 );
+                const endStats = store.getExtractionStats(channelId, ready.user.id);
+                const endPct =
+                  endStats.totalMessages > 0
+                    ? ((endStats.processedMessages / endStats.totalMessages) * 100).toFixed(1)
+                    : "100.0";
                 console.log(
-                  `[memory] 頻道 ${info.channelName} 歷史記憶整理完成（處理 ${summary.processedMessages} 則訊息，新增／更新 ${summary.savedFacts} 項記憶）`,
+                  `[memory] 頻道 ${info.channelName} 歷史記憶整理結束：${endPct}%（本輪處理 ${summary.processedMessages} 則訊息，新增／更新 ${summary.savedFacts} 項記憶）`,
                 );
               }
             }

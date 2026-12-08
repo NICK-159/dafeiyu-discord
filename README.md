@@ -50,7 +50,8 @@ cp .env.example .env
 | `LLM_MAX_OUTPUT_TOKENS` | 每次回答的長度上限，不可超過 `LLM_CONTEXT_TOKENS` 的一半 | `512` |
 | `LLM_TIMEOUT_MS` | API 逾時（毫秒） | `60000` |
 | `LLM_TEMPERATURE` | 取樣溫度 | `0.8` |
-| `LLM_REASONING_EFFORT` | 選填，控制思考強度（`none`、`low`、`medium`、`high`） | 留空（由模型服務決定） |
+| `LLM_REASONING_EFFORT` | 選填，主對話思考強度（`none`、`low`、`medium`、`high`） | 留空（由模型服務決定） |
+| `LLM_AUX_REASONING_EFFORT` | 選填，背景輔助任務（記憶整理、RAG 判斷、頻道小日記）思考強度（`none`、`low`、`medium`、`high`） | 留空（主對話有開思考時自動用 `none`） |
 | `PERSONA_PATH` | 人設檔，相對路徑以專案根目錄為基準 | `personas/dafeiyu.md` |
 | `HISTORY_MAX_MESSAGES` | 每頻道保留訊息數 | `16` |
 | `QUEUE_MAX_PENDING` | 等待回覆的請求上限（含處理中） | `8` |
@@ -62,7 +63,10 @@ cp .env.example .env
 | `DB_PATH` | SQLite 資料庫路徑（個人記憶與頻道歷史共用，以專案根目錄為基準） | `data/dafeiyu.sqlite` |
 | `MEMORY_ENABLED` | 是否啟用個人記憶（終端機與 Discord 共用） | `true` |
 | `AUTO_MEMORY_ENABLED` | 是否從頻道歷史與對話回覆背景自動整理個人記憶（需同時啟用 `MEMORY_ENABLED`） | `true` |
+| `AUTO_MEMORY_CONCURRENCY` | 歷史記憶背景整理時同時處理的成員數（1～8；單槽本機模型建議維持 `1`，雲端或多併發服務可調至 `2`～`4`） | `1` |
 | `MEMORY_TTL_DAYS` | `0` 為永久保存；也可填入保存天數，更新同名項目重新起算 | `0` |
+| `MEMORY_MAX_FACTS_PER_USER` | 每位使用者在單一伺服器最多可保存的個人記憶筆數（1～500；超出對話預算時優先帶入手動與最新記憶） | `50` |
+| `MEMORY_MAX_KEY_CHARS` / `MEMORY_MAX_VALUE_CHARS` | 單筆記憶名稱（5～60 字）與內容（20～1000 字）的字數上限 | `20` / `160` |
 | `ARCHIVE_ENABLED` | Discord 是否將白名單頻道歷史存入資料庫供檢索 | `true` |
 | `ARCHIVE_MAX_BACKFILL` | 啟動時每頻道最多往回同步的既有訊息數（`0` 為全部同步） | `2000` |
 | `DISCORD_TOKEN` | 官方 Bot Token（僅 Discord 模式） | 無 |
@@ -88,10 +92,11 @@ cp .env.example .env
 | `ASR_LANGUAGE` | 辨識主要語言 | `zh` |
 | `ASR_THREADS` | 本機 CPU 辨識執行緒數（1～16） | `4` |
 | `ASR_API_URL` / `ASR_MODEL` / `ASR_API_KEY` | `ASR_PROVIDER=openai` 時的轉錄端點、模型與選填金鑰 | 無 |
-| `TTS_PROVIDER` | 語音合成來源：`edge`、`openai` 或 `none` | `edge` |
+| `TTS_PROVIDER` | 語音合成來源：`edge`、`openai`、`fish-rvc`（本機常駐 Fish Speech + RVC 多語聲線）或 `none` | `edge` |
 | `TTS_VOICE` | 語音聲線（預設 `zh-TW-HsiaoYuNeural`，另可選 `zh-TW-HsiaoChenNeural`、`zh-CN-YunxiNeural`、`zh-CN-YunjianNeural` 或自訂） | `zh-TW-HsiaoYuNeural` |
 | `TTS_RATE` / `TTS_PITCH` | Edge-TTS 語速與音調微調 | `+0%` / `+0Hz` |
 | `TTS_API_URL` / `TTS_MODEL` / `TTS_API_KEY` | `TTS_PROVIDER=openai` 時的語音合成端點、模型與選填金鑰 | 無 |
+| `TTS_FISH_*` / `TTS_RVC_*` | `TTS_PROVIDER=fish-rvc` 時的兩個 Python 環境、Fish Speech 與 RVC 模型／參考音訊路徑、各語系音高偏移與預熱開關（詳見 `.env.example`） | 留空 |
 | `VTS_ENABLED` | 是否啟用 VTube Studio Live2D 轉接層（註冊 `/live2d` 指令並連動語音嘴型） | `false` |
 | `VTS_WS_URL` | VTube Studio 本機 WebSocket API 位址 | `ws://127.0.0.1:8001` |
 | `VTS_TOKEN_PATH` | 外掛認證權杖存檔路徑（放本機，不提交） | `data/vts-token.txt` |
@@ -117,7 +122,18 @@ cp .env.example .env
 
 環境變數優先於 `.env`。`.env` 固定從專案根目錄讀取，不受目前工作目錄影響。
 
-`LLM_CONTEXT_TOKENS` 限制模型一次可處理的文字量（token 是模型計算文字長度的單位，不等於字數）。程式會先留出回答空間與人設，再依序填入個人記憶、相關歷史檢索、近期對話與本次提問；各區塊依比例分配且未用完的空間會自動流給後面區塊。
+### 模型輸入組成
+
+`LLM_CONTEXT_TOKENS` 限制模型一次可處理的文字總量（token 是模型計算文字長度的單位，不等於字數）。每次主對話送給模型的內容依序包含以下區塊：
+
+1. **系統提示詞（`system`）**：由核心人設（`PERSONA_PATH`）加上已啟用功能的動態脈絡組成——包含 Live2D 表情與動作規則（語音通話中文字頻道會略過，避免互搶表情）、伺服器 `/persona` 補充、台灣時間與頻道心情（文字模式另附互動規則與近期頻道小日記），以及啟用活動感知時的成員遊戲／分享狀態；語音模式另附旁聽脈絡、同伺服器近期文字與貼圖銜接，以及 `fish-rvc` 多語標記指引。
+2. **提問者個人記憶**：以第一人稱印象筆記列出該使用者在本伺服器的記憶（手動 `/remember` 與最新更新優先）。
+3. **相關歷史與成員參考（RAG）**：文字模式在需要回顧過往事件或提及成員時，帶入相關歷史對話片段與被提及成員的公開頻道記憶（不含他人手動 `/remember`）。
+4. **近期對話歷史**：帶入該頻道最新的來回對話（Discord 文字模式即時讀取最新訊息，語音與終端機模式使用記憶體短期歷史）。
+5. **本次提問**：附上發話者名稱與本次內容（回覆特定訊息時附帶原文摘要）；啟用圖片理解且有附圖時僅於本輪傳送圖片，不將圖片資料寫入對話歷史。
+6. **可用工具定義**：啟用工具呼叫時附上工具清單，模型需要時可先查詢日期時間或聯網搜尋再整理最終回覆。
+
+空間分配會先扣除回答長度、系統提示詞、工具與附圖預留，再依序填入本次提問、個人記憶、RAG 參考與近期對話；前面區塊未用完的空間會自動流給後續區塊。另外，RAG 查詢判斷、背景個人記憶整理與每日頻道小日記皆以獨立請求執行，不佔用主對話歷史。
 
 ## 終端機聊天
 

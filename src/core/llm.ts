@@ -93,6 +93,23 @@ export type ChatCompletionsClientConfig = Pick<
 };
 
 /**
+ * 建立背景輔助任務（個人記憶整理、RAG 檢索判斷、每日頻道小日記）專用模型設定：
+ * 壓低取樣溫度；若明確指定 auxReasoningEffort 則直接使用，否則在主設定有開啟思考時自動改送 none，
+ * 避免思考鏈吃光輸出額度造成 JSON 截斷或逾時，同時不影響主對話與語音設定。
+ */
+export function createAuxiliaryLlmConfig(
+  config: ChatCompletionsClientConfig,
+  auxReasoningEffort?: LlmConfig["auxReasoningEffort"],
+): ChatCompletionsClientConfig {
+  const resolvedEffort = auxReasoningEffort ?? (config.reasoningEffort ? ("none" as const) : undefined);
+  return {
+    ...config,
+    temperature: Math.min(config.temperature, 0.3),
+    ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}),
+  };
+}
+
+/**
  * 移除部分模型可能輸出的思考區塊與對話角色外洩標籤
  * （如 `<think>...</think>`、開頭的 `[user]...[/user]`、`[assistant]`、`<|im_start|>` 等），
  * 同時不破壞回覆正文中的程式碼區塊。

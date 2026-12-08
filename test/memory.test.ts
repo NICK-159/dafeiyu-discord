@@ -4,7 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { ChannelArchiveStore } from "../src/memory/archive.js";
-import { AutoMemoryExtractor, parseExtractedFacts } from "../src/memory/auto-memory.js";
+import {
+  AutoMemoryExtractor,
+  buildExtractionMessages,
+  computeBatchExtractionBudget,
+  parseExtractedFacts,
+} from "../src/memory/auto-memory.js";
 import { ChatEngine } from "../src/core/chat.js";
 import type { ChatMessage } from "../src/core/llm.js";
 import { MemoryStore, MemoryError } from "../src/memory/memory.js";
@@ -65,25 +70,78 @@ test("長度、控制字元與筆數有上限，拒絕後交易仍可使用", ()
   const db = new MemoryStore(":memory:");
   try {
     assert.throws(() => db.set("a", "u", "x x", "值"), /只能包含文字/);
-    assert.throws(() => db.set("a", "u", "長".repeat(14), "值"), (error: unknown) => {
+    assert.throws(() => db.set("a", "u", "長".repeat(21), "值"), (error: unknown) => {
       assert.ok(error instanceof MemoryError);
       assert.ok(!/UTF-8|bytes/i.test(error.message));
       return true;
     });
-    assert.throws(() => db.set("a", "u", "x", "長".repeat(81)), (error: unknown) => {
+    assert.throws(() => db.set("a", "u", "x", "長".repeat(161)), (error: unknown) => {
       assert.ok(error instanceof MemoryError);
       assert.ok(!/UTF-8|bytes/i.test(error.message));
       return true;
     });
     assert.throws(() => db.set("a", "u", "x", "一\n二"), MemoryError);
-    for (let i = 0; i < 12; i++) db.set("a", "u", `key${i}`, "值");
+    for (let i = 0; i < 50; i++) db.set("a", "u", `key${i}`, "值");
     assert.throws(() => db.set("a", "u", "extra", "值"), MemoryError);
     db.set("a", "u", "key0", "新值");
-    assert.equal(db.list("a", "u").length, 12);
+    assert.equal(db.list("a", "u").length, 50);
     assert.equal(db.list("a", "u").find((fact) => fact.key === "key0")?.value, "新值");
     db.forget("a", "u", "key1");
     db.set("a", "u", "extra", "可儲存");
   } finally { db.close(); }
+
+  // 驗證可自訂筆數與單筆字數上限，以及手動／最新優先排序與大量既有記憶抽取不爆上下文
+  let clock = 1000;
+  const customDb = new MemoryStore(":memory:", 0, () => (clock += 10), {
+    maxFactsPerOwner: 80,
+    maxKeyChars: 30,
+    maxValueChars: 300,
+  });
+  try {
+    for (let i = 0; i < 65; i++) {
+      customDb.set("a", "u", `auto${i}`, `公開內容${i}`, { source: "channel" });
+    }
+    customDb.set("a", "u", "長名稱".repeat(10), "長".repeat(300), { source: "manual" });
+    assert.throws(() => customDb.set("a", "u", "超長", "長".repeat(301)), MemoryError);
+    customDb.set("a", "u", "手動最重要", "一定要記住", { source: "manual" });
+    const listed = customDb.list("a", "u");
+    assert.equal(listed.length, 67);
+    assert.equal(listed[0]?.key, "手動最重要", "手動記憶應排在最前面優先注入");
+    assert.equal(listed[2]?.key, "auto64", "自動記憶應按最新更新時間排序");
+
+    const promptMsgs = buildExtractionMessages("小明", "我今天喝美式", "好喔", listed);
+    assert.ok(promptMsgs[1]!.content.length < 2200, "抽取 prompt 應限制既有記憶長度，避免撐爆上下文");
+  } finally { customDb.close(); }
+
+  // 驗證環境變數 MEMORY_MAX_FACTS_PER_USER / MEMORY_MAX_KEY_CHARS / MEMORY_MAX_VALUE_CHARS
+  const cfg = loadAppConfig({
+    LLM_API_URL: "http://127.0.0.1:8081/v1/chat/completions",
+    LLM_MODEL: "test-model",
+    MEMORY_MAX_FACTS_PER_USER: "120",
+    MEMORY_MAX_KEY_CHARS: "35",
+    MEMORY_MAX_VALUE_CHARS: "400",
+  });
+  assert.equal(cfg.memory.maxFactsPerOwner, 120);
+  assert.equal(cfg.memory.maxKeyChars, 35);
+  assert.equal(cfg.memory.maxValueChars, 400);
+  assert.throws(
+    () =>
+      loadAppConfig({
+        LLM_API_URL: "http://127.0.0.1:8081/v1/chat/completions",
+        LLM_MODEL: "test-model",
+        MEMORY_MAX_FACTS_PER_USER: "999",
+      }),
+    ConfigError,
+  );
+  assert.throws(
+    () =>
+      loadAppConfig({
+        LLM_API_URL: "http://127.0.0.1:8081/v1/chat/completions",
+        LLM_MODEL: "test-model",
+        MEMORY_MAX_VALUE_CHARS: "2000",
+      }),
+    ConfigError,
+  );
 });
 
 function setup(store: MemoryStore | null, complete?: (messages: ChatMessage[]) => Promise<string>) {
@@ -196,6 +254,10 @@ test("記憶設定必須合法，停用不需要資料庫", () => {
   assert.throws(() => loadAppConfig({ ...llm, AUTO_MEMORY_ENABLED: "yes" }), /AUTO_MEMORY_ENABLED/);
   assert.equal(loadAppConfig({ ...llm, MEMORY_TTL_DAYS: "0" }).memory.ttlDays, 0);
   assert.throws(() => loadAppConfig({ ...llm, MEMORY_TTL_DAYS: "-1" }), /MEMORY_TTL_DAYS/);
+  assert.equal(loadAppConfig(llm).memory.autoExtractConcurrency, 1);
+  assert.equal(loadAppConfig({ ...llm, AUTO_MEMORY_CONCURRENCY: "3" }).memory.autoExtractConcurrency, 3);
+  assert.throws(() => loadAppConfig({ ...llm, AUTO_MEMORY_CONCURRENCY: "0" }), /AUTO_MEMORY_CONCURRENCY/);
+  assert.throws(() => loadAppConfig({ ...llm, AUTO_MEMORY_CONCURRENCY: "9" }), /AUTO_MEMORY_CONCURRENCY/);
 });
 
 test("findPublicByMemberNames：只回傳公開頻道整理的記憶，絕不洩漏他人手動 /remember", () => {
@@ -210,8 +272,8 @@ test("findPublicByMemberNames：只回傳公開頻道整理的記憶，絕不洩
     assert.equal(found.length, 1);
     assert.equal(found[0]?.speaker, "NICK");
     assert.deepEqual(
-      found[0]?.facts.map((f) => f.key),
-      ["稱呼", "興趣"],
+      found[0]?.facts.map((f) => f.key).sort((a, b) => a.localeCompare(b)),
+      ["稱呼", "興趣"].sort((a, b) => a.localeCompare(b)),
     );
     assert.ok(!JSON.stringify(found).includes("不應被別人查到"));
 
@@ -248,13 +310,15 @@ test("parseExtractedFacts：解析 JSON、限制筆數並過濾敏感資訊", ()
       { key: "宵夜習慣", value: "每天凌晨四點都忍不住吃鹽酥雞" },
       { key: "密碼", value: "我的密碼是 123456" },
       { key: "外號", value: "自稱台中金城武" },
-      { key: "第三項應被忽略", value: "超過單輪上限" },
+      { key: "常玩遊戲", value: "最近在玩魔物獵人" },
+      { key: "第四項應被忽略", value: "超過單輪上限" },
     ]),
     "```",
   ].join("\n"));
   assert.deepEqual(parsed, [
     { key: "宵夜習慣", value: "每天凌晨四點都忍不住吃鹽酥雞" },
     { key: "外號", value: "自稱台中金城武" },
+    { key: "常玩遊戲", value: "最近在玩魔物獵人" },
   ]);
 });
 
@@ -293,15 +357,15 @@ test("AutoMemoryExtractor：閒置時寫入、忙碌或停用時安全略過、�
     assert.deepEqual(await extractor.schedule("guild:1", "u1", "阿明", "我最愛四季春無糖", "好喔"), []);
     assert.deepEqual(savedEvents, ["飲料"]);
 
-    // 12 項已滿時安靜略過新項目，不拋錯
-    for (let i = 0; i < 11; i++) db.set("guild:1", "u1", `k${i}`, "v");
+    // 50 項已滿時安靜略過新項目，不拋錯
+    for (let i = 0; i < 49; i++) db.set("guild:1", "u1", `k${i}`, "v");
     const fullExtractor = new AutoMemoryExtractor(
-      { complete: async () => JSON.stringify([{ key: "第13項", value: "滿了" }]) },
+      { complete: async () => JSON.stringify([{ key: "第51項", value: "滿了" }]) },
       db,
       { runWhenIdle: async (task) => task() },
     );
     assert.deepEqual(await fullExtractor.schedule("guild:1", "u1", "阿明", "順便記這個", "好"), []);
-    assert.equal(db.list("guild:1", "u1").length, 12);
+    assert.equal(db.list("guild:1", "u1").length, 50);
 
     // stop 後不再寫入
     extractor.stop();
@@ -350,7 +414,8 @@ test("AutoMemoryExtractor.extractFromArchive：分批抽取頻道歷史並記錄
     assert.equal(firstRun.processedMessages, 2);
     assert.equal(firstRun.savedFacts, 2);
     assert.equal(calls, 1);
-    assert.deepEqual(memory.list("guild:g1", "u1"), [
+    const savedList = memory.list("guild:g1", "u1").sort((a, b) => a.key.localeCompare(b.key));
+    assert.deepEqual(savedList, [
       { key: "外號", value: "鍋王" },
       { key: "食物偏好", value: "超愛吃麻辣鍋" },
     ]);
@@ -359,6 +424,91 @@ test("AutoMemoryExtractor.extractFromArchive：分批抽取頻道歷史並記錄
     const secondRun = await extractor.extractFromArchive(archive, "ch1", "guild:g1", "bot1", 5);
     assert.equal(secondRun.processedMessages, 0);
     assert.equal(calls, 1);
+  } finally {
+    archive.close();
+    memory.close();
+  }
+});
+
+test("computeBatchExtractionBudget：依上下文大小放大單批打包上限並保護 4096 小模型", () => {
+  const small = computeBatchExtractionBudget(4096, 160);
+  assert.equal(small.maxMessages, 25);
+  assert.equal(small.maxBatchBytes, 1800);
+  assert.equal(small.maxFactsPerBatch, 6);
+
+  const large = computeBatchExtractionBudget(16384, 480);
+  assert.equal(large.maxMessages, 80);
+  assert.equal(large.maxBatchBytes, 6400);
+  assert.equal(large.maxFactsPerBatch, 10);
+  assert.ok(large.maxExistingChars >= 3000 && large.maxExistingChars <= 4800);
+});
+
+test("AutoMemoryExtractor.extractFromArchive：支援不同成員併行處理、單成員保序、且前景忙碌時禮讓", async () => {
+  const archive = new ChannelArchiveStore(":memory:");
+  const memory = new MemoryStore(":memory:");
+  try {
+    archive.upsertMany([
+      { channelId: "ch1", messageId: "1", createdAt: 100, authorId: "u1", speaker: "阿甲", content: "我最愛玩 APEX" },
+      { channelId: "ch1", messageId: "2", createdAt: 200, authorId: "u2", speaker: "阿乙", content: "我最愛玩 Minecraft" },
+      { channelId: "ch1", messageId: "3", createdAt: 300, authorId: "u3", speaker: "阿丙", content: "我最愛看動畫" },
+    ]);
+
+    let idleChecks = 0;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const extractor = new AutoMemoryExtractor(
+      {
+        complete: async (messages) => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise((r) => setTimeout(r, 40));
+          inFlight -= 1;
+          const userMsg = messages[1]?.content ?? "";
+          if (userMsg.includes("阿甲")) return JSON.stringify([{ key: "遊戲", value: "APEX" }]);
+          if (userMsg.includes("阿乙")) return JSON.stringify([{ key: "遊戲", value: "Minecraft" }]);
+          return JSON.stringify([{ key: "興趣", value: "看動畫" }]);
+        },
+      },
+      memory,
+      {
+        runWhenIdle: async (task) => task(),
+        isIdle: () => {
+          idleChecks += 1;
+          // 第一次回報前景忙碌，驗證併行模式會禮讓等待
+          return idleChecks > 1;
+        },
+        concurrency: 3,
+        contextTokens: 16384,
+      },
+    );
+
+    const progressEvents: Array<{ done: number; total: number; percent: number; authors: number }> = [];
+    const res = await extractor.extractFromArchive(archive, "ch1", "guild:g1", "bot1", 10, (p) => {
+      progressEvents.push({
+        done: p.doneMessages,
+        total: p.totalMessages,
+        percent: p.percent,
+        authors: p.completedAuthors,
+      });
+    });
+    assert.equal(res.processedAuthors, 3);
+    assert.equal(res.processedMessages, 3);
+    assert.equal(res.savedFacts, 3);
+    assert.ok(maxInFlight >= 2, `預期至少 2 位成員併行，實際最高同時執行：${maxInFlight}`);
+    assert.ok(progressEvents.length > 0);
+    const lastProgress = progressEvents[progressEvents.length - 1]!;
+    assert.equal(lastProgress.done, 3);
+    assert.equal(lastProgress.total, 3);
+    assert.equal(lastProgress.percent, 100);
+    assert.equal(lastProgress.authors, 3);
+    assert.deepEqual(archive.getExtractionStats("ch1", "bot1"), {
+      totalMessages: 3,
+      pendingMessages: 0,
+      processedMessages: 3,
+    });
+    assert.deepEqual(memory.list("guild:g1", "u1"), [{ key: "遊戲", value: "APEX" }]);
+    assert.deepEqual(memory.list("guild:g1", "u2"), [{ key: "遊戲", value: "Minecraft" }]);
+    assert.deepEqual(memory.list("guild:g1", "u3"), [{ key: "興趣", value: "看動畫" }]);
   } finally {
     archive.close();
     memory.close();

@@ -209,6 +209,29 @@ export class ChannelArchiveStore {
       .run(channelId, state.oldestMessageId, state.backfillDone ? 1 : 0, now);
   }
 
+  /** 統計該頻道（排除機器人）的歷史記憶抽取總進度（含重啟前已完成部分）。 */
+  getExtractionStats(
+    channelId: string,
+    excludeAuthorId: string,
+  ): { totalMessages: number; pendingMessages: number; processedMessages: number } {
+    const row = this.db
+      .prepare(`
+        SELECT
+          COUNT(*) AS total_cnt,
+          COALESCE(SUM(CASE WHEN m.seq > COALESCE(s.last_seq, 0) THEN 1 ELSE 0 END), 0) AS pending_cnt
+        FROM channel_messages m
+        LEFT JOIN memory_extract_state s
+          ON s.channel_id = m.channel_id AND s.author_id = m.author_id
+        WHERE m.channel_id = ?
+          AND m.author_id != ?
+      `)
+      .get(channelId, excludeAuthorId);
+    const totalMessages = Number(row?.total_cnt ?? 0);
+    const pendingMessages = Number(row?.pending_cnt ?? 0);
+    const processedMessages = Math.max(0, totalMessages - pendingMessages);
+    return { totalMessages, pendingMessages, processedMessages };
+  }
+
   /** 列出該頻道仍有未抽取記憶訊息的成員（排除機器人本人）。 */
   listAuthorsPendingExtraction(
     channelId: string,

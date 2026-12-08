@@ -2,6 +2,10 @@ import type { AsrProvider } from "./asr.js";
 import type { Replier } from "../core/chat.js";
 import type { VoiceTextBridgeContext } from "../discord/liveness.js";
 import type { OverlayUpdate } from "../live2d/overlay.js";
+import {
+  SPEECH_LANG_TAG_PROMPT_SECTION,
+  splitTaggedSpeechSentences,
+} from "./multilingual-tts.js";
 import { TAIWAN_PREVIEW_VOICES, splitSpeechSentences, type TtsProvider } from "./tts.js";
 import type { VoiceController, VoiceSegment } from "./voice.js";
 
@@ -455,17 +459,24 @@ export class VoiceChatPipeline {
       replyText: "",
     });
 
+    const useFishRvcLangTags = tts?.name === "fish-rvc";
     const llmStart = Date.now();
     let answer: string;
+    let taggedAnswer: string | undefined;
     try {
       const guildPersonaSection = this.options.getGuildPersonaSection?.(guildId);
       const ambientNote = this.consumeAmbientNote(state);
       const textBridge = this.options.getRecentTextContext?.(guildId, batch.combinedText) ?? {};
       const extraSystemPrompt =
-        [guildPersonaSection, ambientNote, textBridge.systemNote,
+        [
+          guildPersonaSection,
+          ambientNote,
+          textBridge.systemNote,
           this.options.getActivityContext?.(guildId, batch.channelId),
-        ].filter(Boolean).join("\n\n") ||
-        undefined;
+          useFishRvcLangTags ? SPEECH_LANG_TAG_PROMPT_SECTION : undefined,
+        ]
+          .filter(Boolean)
+          .join("\n\n") || undefined;
       answer = await replier.reply(
         `voice:${batch.channelId}`,
         batch.userPrompt,
@@ -474,6 +485,13 @@ export class VoiceChatPipeline {
           priority: "high",
           ...(extraSystemPrompt ? { extraSystemPrompt } : {}),
           ...(textBridge.images && textBridge.images.length > 0 ? { images: textBridge.images } : {}),
+          ...(useFishRvcLangTags
+            ? {
+                onFormattedReply: (formatted) => {
+                  taggedAnswer = formatted;
+                },
+              }
+            : {}),
         },
       );
     } catch (error) {
@@ -492,8 +510,13 @@ export class VoiceChatPipeline {
       return;
     }
 
-    const sentences = splitSpeechSentences(answer).slice(0, MAX_SPOKEN_SENTENCES);
-    if (!tts || sentences.length === 0) {
+    // fish-rvc 推論時間與句長近似線性相關，縮短單句切分上限以壓低首音等待時間，並保留語系標記給 TTS
+    const spokenSentences = useFishRvcLangTags
+      ? splitTaggedSpeechSentences(taggedAnswer ?? answer, 45).slice(0, MAX_SPOKEN_SENTENCES)
+      : splitSpeechSentences(answer, 90)
+          .slice(0, MAX_SPOKEN_SENTENCES)
+          .map((s) => ({ displayText: s, ttsInput: s }));
+    if (!tts || spokenSentences.length === 0) {
       this.options.onOverlayEvent?.({
         state: "idle",
         speaker: batch.overlaySpeaker,
@@ -512,13 +535,13 @@ export class VoiceChatPipeline {
     let nextPcmPromise: Promise<Buffer> | null = null;
 
     try {
-      for (let i = 0; i < sentences.length; i++) {
+      for (let i = 0; i < spokenSentences.length; i++) {
         if (this.isStale(guildId, gen, signal)) return;
-        const currentSentence = sentences[i]!;
+        const currentSentence = spokenSentences[i]!;
         const ttsStart = Date.now();
         const pcm = nextPcmPromise
           ? await nextPcmPromise
-          : await tts.synthesizeToPcm48k(currentSentence, { signal });
+          : await tts.synthesizeToPcm48k(currentSentence.ttsInput, { signal });
         nextPcmPromise = null;
 
         if (i === 0) {
@@ -532,9 +555,9 @@ export class VoiceChatPipeline {
         if (this.isStale(guildId, gen, signal)) return;
 
         // 預先合成下一句，減少句間空檔（若插話中止則靜默吸收，避免成為未處理拒絕）
-        const upcoming = sentences[i + 1];
+        const upcoming = spokenSentences[i + 1];
         if (upcoming) {
-          nextPcmPromise = tts.synthesizeToPcm48k(upcoming, { signal }).catch((err) => {
+          nextPcmPromise = tts.synthesizeToPcm48k(upcoming.ttsInput, { signal }).catch((err) => {
             if (signal.aborted || isAbortError(err)) return Buffer.alloc(0);
             throw err;
           });
@@ -544,7 +567,7 @@ export class VoiceChatPipeline {
           state: "speaking",
           speaker: batch.overlaySpeaker,
           userText: batch.overlayUserText,
-          replyText: currentSentence,
+          replyText: currentSentence.displayText,
         });
         const played = await voice.playPcmAndWait(guildId, pcm, signal);
         if (!played || this.isStale(guildId, gen, signal)) return;
@@ -577,6 +600,15 @@ export class VoiceChatPipeline {
     }
   }
 
+  /** 背景預熱常駐 TTS 模型（例如加入語音頻道時先行載入，不阻斷互動流程）。 */
+  warmUpTts(): void {
+    const tts = this.options.tts;
+    if (!tts?.warmUp) return;
+    void tts.warmUp().catch((error: unknown) => {
+      this.log(`TTS 背景預熱失敗：${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
+
   /** 在目前語音頻道輪流或指定試聽中文聲線（可隨時以 /stop 中止；單一聲線異常時略過不中斷整輪）。 */
   async previewVoices(
     guildId: string,
@@ -590,13 +622,29 @@ export class VoiceChatPipeline {
       throw new Error("大肥魚目前不在語音頻道裡，請先使用 `/join`。");
     }
 
-    const targets = selectedVoiceId
-      ? TAIWAN_PREVIEW_VOICES.filter((v) => v.id === selectedVoiceId)
-      : [...TAIWAN_PREVIEW_VOICES];
     const list =
-      targets.length > 0
-        ? targets
-        : [{ id: selectedVoiceId!, label: selectedVoiceId!, sample: "哈囉，這是你指定聲線的大肥魚測試語音。" }];
+      tts.name === "fish-rvc" && !selectedVoiceId
+        ? [
+            {
+              id: tts.defaultVoice,
+              label: "大肥魚多語一致聲線（Fish Speech → RVC）",
+              sample: "你好，我是大肥魚。Hello, nice to meet you. こんにちは。",
+            },
+          ]
+        : (() => {
+            const targets = selectedVoiceId
+              ? TAIWAN_PREVIEW_VOICES.filter((v) => v.id === selectedVoiceId)
+              : [...TAIWAN_PREVIEW_VOICES];
+            return targets.length > 0
+              ? targets
+              : [
+                  {
+                    id: selectedVoiceId!,
+                    label: selectedVoiceId!,
+                    sample: "哈囉，這是你指定聲線的大肥魚測試語音。",
+                  },
+                ];
+          })();
 
     this.cancelGuild(guildId);
     const { gen, signal } = this.startNewGeneration(guildId, new Set());

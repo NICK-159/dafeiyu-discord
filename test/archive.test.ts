@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { shouldRunArchiveBackfill } from "../src/discord/discord.js";
 import { ChannelArchiveStore, formatRagReference } from "../src/memory/archive.js";
 import { deleteDatabaseFiles, resetExtractedMemory } from "../src/memory/db-reset.js";
 import { openDatabase } from "../src/memory/db.js";
@@ -193,4 +194,11 @@ test("resetExtractedMemory 與 deleteDatabaseFiles：只清自動記憶與進度
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("shouldRunArchiveBackfill：0 則且無 oldestMessageId 時即使曾誤標 backfillDone=true 也允許自動重試", () => {
+  assert.equal(shouldRunArchiveBackfill(false, 0, null), true);
+  assert.equal(shouldRunArchiveBackfill(true, 0, null), true);
+  assert.equal(shouldRunArchiveBackfill(true, 50, "123456"), false);
+  assert.equal(shouldRunArchiveBackfill(true, 0, "123456"), false);
 });

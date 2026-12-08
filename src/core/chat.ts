@@ -1,6 +1,11 @@
 import { DEFAULT_BUDGET_PERCENTAGES, type BudgetPercentages } from "../config.js";
 import { LlmError, type ChatCompleter, type ChatMessage, type LlmMessage } from "./llm.js";
-import { MESSAGE_OVERHEAD_TOKENS, estimateMessageTokens, truncateToTokens } from "./text.js";
+import {
+  MESSAGE_OVERHEAD_TOKENS,
+  estimateMessageTokens,
+  stripSpeechLanguageTags,
+  truncateToTokens,
+} from "./text.js";
 import type { ToolRegistry } from "../tools/tools.js";
 import type { ImageInput } from "./vision.js";
 
@@ -134,6 +139,8 @@ export interface ReplyContext {
   extraSystemPrompt?: string;
   /** 單次請求專用的原始回覆前處理（於寫入歷史與繁體轉換前執行，例如擷取 [react:...] 與 [followup:...]）。 */
   onRawReply?: (rawReply: string) => string;
+  /** 單次請求在繁體轉換後、剝除 [ja]/[en] 語音語系標記前呼叫（供多語 TTS 取得精準語系標記）。 */
+  onFormattedReply?: (formattedReply: string) => void;
   /** 佇列優先權：語音提問使用 high 排在一般文字請求之前。 */
   priority?: QueuePriority;
   /** 本次請求略過 Live2D 提示詞注入與動作觸發（例如語音連線中讓文字純回覆，不搶 Live2D）。 */
@@ -237,7 +244,9 @@ export class ChatEngine implements Replier {
         ? this.transformReply(afterContext, channelId, hookOpts)
         : afterContext;
       const safeText = transformed.trim() || "……";
-      const answer = this.formatReply ? this.formatReply(safeText) : safeText;
+      const formatted = this.formatReply ? this.formatReply(safeText) : safeText;
+      context?.onFormattedReply?.(formatted);
+      const answer = stripSpeechLanguageTags(formatted).trim() || "……";
       this.histories.append(channelId, historyUserMessage);
       this.histories.append(channelId, { role: "assistant", content: answer });
       return answer;
@@ -297,6 +306,11 @@ export class ChatEngine implements Replier {
   /** 將任務排入共用序列佇列（例如 LLM RAG 查詢判斷）。 */
   enqueue<T>(task: () => Promise<T>): Promise<T> {
     return this.queue.enqueue(task);
+  }
+
+  /** 目前前景對話與語音佇列是否閒置（供背景併行記憶整理禮讓使用）。 */
+  isIdle(): boolean {
+    return this.queue.size === 0;
   }
 
   /** 若目前佇列閒置，將背景任務排入共用序列佇列執行；若已有對話等待則直接略過。 */

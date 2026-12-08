@@ -8,7 +8,7 @@ import {
   loadEnv,
   loadPersona,
 } from "./config.js";
-import { ChatCompletionsClient } from "./core/llm.js";
+import { ChatCompletionsClient, createAuxiliaryLlmConfig } from "./core/llm.js";
 import { GuildPersonaStore } from "./discord/guild-persona.js";
 import { getChannelActivityContext } from "./discord/activity.js";
 import {
@@ -29,6 +29,9 @@ async function main(): Promise<void> {
   const config = loadAppConfig();
   const persona = await loadPersona(config.personaPath);
   const completer = new ChatCompletionsClient(config.llm);
+  const auxCompleter = new ChatCompletionsClient(
+    createAuxiliaryLlmConfig(config.llm, config.llm.auxReasoningEffort),
+  );
   const formatText = config.convertToTraditional ? toTraditionalTaiwan : undefined;
   const tools = createToolsFromConfig(config.tools, {
     onSearchError: (message) => {
@@ -114,11 +117,18 @@ async function main(): Promise<void> {
   if (cliMode) {
     const { RememberingChat } = await import("./memory/remembering-chat.js");
     const db = config.memory.enabled ? (await import("./memory/db.js")).openDatabase(config.dbPath) : null;
-    const store = db ? new (await import("./memory/memory.js")).MemoryStore(db, config.memory.ttlDays) : null;
+    const store = db
+      ? new (await import("./memory/memory.js")).MemoryStore(db, config.memory.ttlDays, undefined, {
+          maxFactsPerOwner: config.memory.maxFactsPerOwner,
+          maxKeyChars: config.memory.maxKeyChars,
+          maxValueChars: config.memory.maxValueChars,
+        })
+      : null;
     const autoMemory =
       store && config.memory.autoExtract
-        ? new (await import("./memory/auto-memory.js")).AutoMemoryExtractor(completer, store, {
+        ? new (await import("./memory/auto-memory.js")).AutoMemoryExtractor(auxCompleter, store, {
             runWhenIdle: (task) => engine.runWhenIdle(task),
+            contextTokens: config.llm.contextTokens,
             ...(formatText ? { formatText } : {}),
           })
         : null;
@@ -162,12 +172,19 @@ async function main(): Promise<void> {
   const guildPersonaStore = new GuildPersonaStore(db);
   const memoryStore =
     db && config.memory.enabled
-      ? new (await import("./memory/memory.js")).MemoryStore(db, config.memory.ttlDays)
+      ? new (await import("./memory/memory.js")).MemoryStore(db, config.memory.ttlDays, undefined, {
+          maxFactsPerOwner: config.memory.maxFactsPerOwner,
+          maxKeyChars: config.memory.maxKeyChars,
+          maxValueChars: config.memory.maxValueChars,
+        })
       : null;
   const autoMemory =
     memoryStore && config.memory.autoExtract
-      ? new (await import("./memory/auto-memory.js")).AutoMemoryExtractor(completer, memoryStore, {
+      ? new (await import("./memory/auto-memory.js")).AutoMemoryExtractor(auxCompleter, memoryStore, {
           runWhenIdle: (task) => engine.runWhenIdle(task),
+          isIdle: () => engine.isIdle(),
+          concurrency: config.memory.autoExtractConcurrency,
+          contextTokens: config.llm.contextTokens,
           ...(formatText ? { formatText } : {}),
           onSaved: (_scope, _owner, facts) => {
             console.log(`[memory] 背景已自動記錄：${facts.map((f) => f.key).join("、")}`);
@@ -180,7 +197,7 @@ async function main(): Promise<void> {
       : null;
   const diaryStore = db && config.liveness.diaryEnabled ? new ChannelDiaryStore(db) : null;
   const diaryWriter = diaryStore
-    ? new ChannelDiaryWriter(completer, diaryStore, {
+    ? new ChannelDiaryWriter(auxCompleter, diaryStore, {
         runWhenIdle: (task) => engine.runWhenIdle(task),
         ...(formatText ? { formatText } : {}),
         onUpdated: (_channelId, date, summary) => {
@@ -225,6 +242,7 @@ async function main(): Promise<void> {
     : null;
 
   let voiceChat: import("./voice/voice-chat.js").VoiceChatPipeline | null = null;
+  let ttsProvider: import("./voice/tts.js").TtsProvider | null = null;
   if (voice) {
     const [{ createAsrProvider }, { createTtsProvider }, { VoiceChatPipeline }] = await Promise.all([
       import("./voice/asr.js"),
@@ -233,6 +251,15 @@ async function main(): Promise<void> {
     ]);
     const asr = createAsrProvider(config.voice.asr, formatText);
     const tts = createTtsProvider(config.voice.tts);
+    ttsProvider = tts;
+    if (tts?.warmUp && config.voice.tts.fishRvc?.warmUpOnStart) {
+      void tts.warmUp().catch((error: unknown) => {
+        console.warn(
+          "[voice] TTS 啟動預熱失敗：",
+          error instanceof Error ? error.message : String(error),
+        );
+      });
+    }
     if (asr || tts) {
       voiceChat = new VoiceChatPipeline({
         voice,
@@ -292,8 +319,12 @@ async function main(): Promise<void> {
       config.voice.wakeWords.length > 0
         ? `喚醒詞：${config.voice.wakeWords.join("／")}`
         : "直聊模式";
+    const ttsLabel =
+      config.voice.tts.provider === "fish-rvc"
+        ? `fish-rvc（${config.voice.tts.fishRvc?.rvcEnabled ? "RVC 開" : "僅 Fish Speech"}｜pitch zh=${config.voice.tts.fishRvc?.pitchZh ?? 0}/en=${config.voice.tts.fishRvc?.pitchEn ?? 4}/ja=${config.voice.tts.fishRvc?.pitchJa ?? 6}）`
+        : `${config.voice.tts.provider}（${config.voice.tts.voice}）`;
     console.log(
-      `[voice] 語音已啟用（DAVE 加密｜ASR：${config.voice.asr.provider}｜TTS：${config.voice.tts.provider}（${config.voice.tts.voice}）｜${modeLabel}｜不保存原始錄音）`,
+      `[voice] 語音已啟用（DAVE 加密｜ASR：${config.voice.asr.provider}｜TTS：${ttsLabel}｜${modeLabel}｜不保存原始錄音）`,
     );
   }
 
@@ -310,7 +341,7 @@ async function main(): Promise<void> {
       archiveStore,
       archiveMaxBackfill: config.archive.maxBackfill,
       planRag: (speaker, userText, recentHistory) =>
-        planRagLookup(completer, speaker, userText, recentHistory, (task) => engine.enqueue(task)),
+        planRagLookup(auxCompleter, speaker, userText, recentHistory, (task) => engine.enqueue(task)),
       vision: config.vision,
       voice,
       voiceChat,
@@ -330,6 +361,7 @@ async function main(): Promise<void> {
     void overlay?.close();
     vts?.close();
     voice?.destroyAll();
+    void ttsProvider?.close?.();
     autoMemory?.stop();
     db?.close();
     throw error;
@@ -343,8 +375,9 @@ async function main(): Promise<void> {
     void overlay?.close();
     voice?.destroyAll();
     autoMemory?.stop();
+    const ttsCleanup = ttsProvider?.close ? ttsProvider.close().catch(() => undefined) : Promise.resolve();
     const vtsCleanup = vts ? vts.shutdown().catch(() => vts.close()) : Promise.resolve();
-    Promise.allSettled([vtsCleanup, client.destroy()])
+    Promise.allSettled([ttsCleanup, vtsCleanup, client.destroy()])
       .finally(() => {
         db?.close();
         process.exit(0);
