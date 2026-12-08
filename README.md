@@ -4,7 +4,7 @@
 
 ## 功能說明
 
-- 只在**明確列入白名單的伺服器頻道**中運作，被標記（mention）或被回覆（reply）時才會回應。
+- 公開文字回覆依 **Discord 頻道權限**（檢視頻道與傳送訊息）運作，被標記（mention）、被回覆（reply）或點到名字時才會回應；歷史存檔與自動記憶由 `MEMORY_CHANNELS` 獨立控制，斜線指令則支援黑／白名單模式。
 - 忽略所有機器人、Webhook、系統訊息與私訊。
 - 多則提問同時到達時會依序處理，等待數量設有上限；單一請求失敗不會影響後續對話。
 - 每個頻道分別參考近期對話；Discord 模式會同時讀取頻道最新既有訊息，並在啟用歷史資料庫時從過往紀錄檢索相關內容，重啟後仍能銜接。
@@ -67,11 +67,13 @@ cp .env.example .env
 | `MEMORY_TTL_DAYS` | `0` 為永久保存；也可填入保存天數，更新同名項目重新起算 | `0` |
 | `MEMORY_MAX_FACTS_PER_USER` | 每位使用者在單一伺服器最多可保存的個人記憶筆數（1～500；超出對話預算時優先帶入手動與最新記憶） | `50` |
 | `MEMORY_MAX_KEY_CHARS` / `MEMORY_MAX_VALUE_CHARS` | 單筆記憶名稱（5～60 字）與內容（20～1000 字）的字數上限 | `20` / `160` |
-| `ARCHIVE_ENABLED` | Discord 是否將白名單頻道歷史存入資料庫供檢索 | `true` |
-| `ARCHIVE_MAX_BACKFILL` | 啟動時每頻道最多往回同步的既有訊息數（`0` 為全部同步） | `2000` |
+| `ARCHIVE_ENABLED` | Discord 是否將記憶頻道（`MEMORY_CHANNELS`）歷史存入資料庫供檢索 | `true` |
+| `ARCHIVE_MAX_BACKFILL` | 啟動時每個記憶頻道最多往回同步的既有訊息數（`0` 為全部同步） | `2000` |
 | `DISCORD_TOKEN` | 官方 Bot Token（僅 Discord 模式） | 無 |
 | `DISCORD_ACTIVITY_AWARENESS_ENABLED` | 將當前頻道可見成員的遊戲／螢幕分享狀態加入文字與語音回答；需先開啟 Presence Intent | `false` |
-| `ALLOWED_CHANNELS` | 允許的頻道 ID，逗號分隔（Discord 模式必填） | 無 |
+| `MEMORY_CHANNELS` | 允許同步歷史、自動整理個人記憶與撰寫小日記的頻道 ID，逗號分隔（選填；舊版 `ALLOWED_CHANNELS` 仍會向下相容） | 留空（不自動存檔） |
+| `COMMAND_CHANNEL_MODE` | 斜線指令頻道控管模式：`blacklist`（預設，排除清單外全開）或 `whitelist`（僅開清單內頻道） | `blacklist` |
+| `COMMAND_CHANNELS` | 搭配 `COMMAND_CHANNEL_MODE` 的斜線指令黑／白名單頻道 ID，逗號分隔 | 留空 |
 | `USER_COOLDOWN_MS` | 同一使用者在 Discord 重複觸發的冷卻時間（毫秒，`0` 為不限制） | `3000` |
 | `TOOLS_ENABLED` | 是否啟用模型工具呼叫（含目前日期時間與聯網搜尋） | `true` |
 | `SEARCH_PROVIDER` | 聯網搜尋服務：`tavily`、`searxng`，或留空停用 | 留空（停用） |
@@ -207,7 +209,7 @@ npm run chat:dist
 2. 在 Bot 設定中啟用 **Message Content Intent**（特權 Intent）。
    若要讀取遊戲狀態，另啟用 **Presence Intent**，並設定 `DISCORD_ACTIVITY_AWARENESS_ENABLED=true`。此選項與機器人自己的作息狀態設定分開。活動資料僅使用 Discord 當下快取，不另存活動歷史；未公開或尚未收到的狀態無法判定。若應用程式需要特權 Intent 核准，須先完成 Discord 的核准程序。
 3. 以 OAuth2 邀請機器人進伺服器，勾選 `bot` 與 `applications.commands`，權限至少需要：檢視頻道、傳送訊息、讀取訊息歷史（若啟用語音功能，另需勾選「連線」與「說話」）。
-4. 開啟 Discord 開發者模式，複製要開放的頻道 ID，填入 `.env` 的 `ALLOWED_CHANNELS`，並填入 `DISCORD_TOKEN`。
+4. 填入 `.env` 的 `DISCORD_TOKEN`。若要讓特定頻道自動同步歷史與整理記憶，開啟 Discord 開發者模式複製頻道 ID 填入 `MEMORY_CHANNELS`（選填）；若需限制特定頻道不可用或僅能用斜線指令，可調整 `COMMAND_CHANNEL_MODE` 與 `COMMAND_CHANNELS`。
 5. 啟動：
 
    ```sh
@@ -216,13 +218,13 @@ npm run chat:dist
 
    自動建置後啟動 Discord 機器人。開發時可改用 `npm run dev`，直接執行原始碼。
 
-未設定 `ALLOWED_CHANNELS` 或 `DISCORD_TOKEN` 時，程式會直接中止並說明原因，不會登入。
+未設定 `DISCORD_TOKEN` 時，程式會直接中止並說明原因，不會登入。公開文字回覆範圍直接依大肥魚在各頻道的 Discord 權限（檢視頻道與傳送訊息）決定，不想讓大肥魚發言的頻道直接關閉傳送訊息權限即可。
 
 啟用活動感知後，`/join` 所在語音房的成員遊戲名稱、是否分享畫面或開啟攝影機，可成為語音回答的參考。**這不包含 Discord 直播影像**：正式 bot 的公開介面沒有提供訂閱他人 Go Live 畫面的方式，加入語音房不等於能觀看直播，也不能從遊戲狀態推斷實際分享內容。實際視覺問答仍使用成員貼入的圖片。此功能須經真實 Discord 驗收後，才能確認特定伺服器實際能收到哪些狀態。
 
-討論串有獨立的頻道 ID，需另外填入 `ALLOWED_CHANNELS`。多人對話會附上發言者的顯示名稱，協助模型辨認說話者。
+討論串有獨立的頻道 ID，若要將討論串納入歷史同步與自動記憶，需另外填入 `MEMORY_CHANNELS`。多人對話會附上發言者的顯示名稱，協助模型辨認說話者。
 
-在白名單頻道中可使用以下斜線指令（回覆皆僅發起者可見，不會洗版或暴露個人資料）：
+在開放斜線指令的伺服器頻道（預設為伺服器所有看得到的頻道，含語音房內建聊天室，可由 `COMMAND_CHANNEL_MODE` 與 `COMMAND_CHANNELS` 調整）可使用以下斜線指令（回覆皆僅發起者可見，不會洗版或暴露個人資料）：
 
 - `/reset`：從這個時間點重新起算對話上下文（不會刪除頻道訊息）。
 - `/remember`：儲存或更新你在這個伺服器的個人記憶。
@@ -277,7 +279,7 @@ npm run reset:db
 
 ## 疑難排解
 
-- 機器人不回應：確認頻道 ID 在 `ALLOWED_CHANNELS`、有標記機器人或回覆其訊息，且已啟用 Message Content Intent。
+- 機器人不回應：確認大肥魚在該頻道具備「檢視頻道」與「傳送訊息」（討論串為「在討論串中傳送訊息」）權限、有標記機器人或回覆其訊息，且已啟用 Message Content Intent；若無法使用斜線指令，另檢查 `COMMAND_CHANNEL_MODE` 與 `COMMAND_CHANNELS` 設定。
 - 回覆「無法連線」：確認模型服務可存取，且 `LLM_API_URL` 正確。
 - 回覆「模型服務回報錯誤」：確認 `LLM_MODEL` 與 `LLM_API_KEY` 正確。
 - 回覆「逾時」：調高 `LLM_TIMEOUT_MS`，或降低 `LLM_MAX_OUTPUT_TOKENS`。

@@ -11,6 +11,7 @@ import {
   loadPersona,
   parseChannelIds,
   resolvePersonaPath,
+  type CommandChannelPolicy,
 } from "../src/config.js";
 import { MessageFlags } from "discord.js";
 import {
@@ -19,6 +20,7 @@ import {
   buildChannelHistory,
   formatPersonalMemoryReference,
   handleSlashCommand,
+  isCommandChannelAllowed,
   shouldRespond,
   stripBotMention,
   type SlashCommandInteraction,
@@ -29,7 +31,10 @@ import { MemoryStore } from "../src/memory/memory.js";
 const ALLOWED_CHANNEL = "111111111111111111";
 const OTHER_CHANNEL = "333333333333333333";
 const GUILD = "222222222222222222";
-const allowed = new Set([ALLOWED_CHANNEL]);
+const whitelistPolicy: CommandChannelPolicy = {
+  mode: "whitelist",
+  channels: new Set([ALLOWED_CHANNEL]),
+};
 
 function ctx(overrides: Partial<TriggerContext> = {}): TriggerContext {
   return {
@@ -38,55 +43,56 @@ function ctx(overrides: Partial<TriggerContext> = {}): TriggerContext {
     isSystem: false,
     guildId: GUILD,
     channelId: ALLOWED_CHANNEL,
+    canReply: true,
     mentionsBot: true,
     isReplyToBot: async () => false,
     ...overrides,
   };
 }
 
-test("shouldRespond：白名單頻道中的標記會觸發", async () => {
-  assert.equal(await shouldRespond(ctx(), allowed), true);
+test("shouldRespond：具權限的伺服器頻道中被標記會觸發", async () => {
+  assert.equal(await shouldRespond(ctx()), true);
+  assert.equal(await shouldRespond(ctx({ channelId: OTHER_CHANNEL })), true);
 });
 
 test("shouldRespond：回覆機器人訊息會觸發", async () => {
   const result = await shouldRespond(
     ctx({ mentionsBot: false, isReplyToBot: async () => true }),
-    allowed,
   );
   assert.equal(result, true);
 });
 
 test("shouldRespond：沒有標記也沒有回覆則忽略", async () => {
-  assert.equal(await shouldRespond(ctx({ mentionsBot: false }), allowed), false);
+  assert.equal(await shouldRespond(ctx({ mentionsBot: false })), false);
 });
 
 test("shouldRespond：忽略機器人、Webhook、系統訊息", async () => {
-  assert.equal(await shouldRespond(ctx({ authorIsBot: true }), allowed), false);
-  assert.equal(await shouldRespond(ctx({ isWebhook: true }), allowed), false);
-  assert.equal(await shouldRespond(ctx({ isSystem: true }), allowed), false);
+  assert.equal(await shouldRespond(ctx({ authorIsBot: true })), false);
+  assert.equal(await shouldRespond(ctx({ isWebhook: true })), false);
+  assert.equal(await shouldRespond(ctx({ isSystem: true })), false);
 });
 
-test("shouldRespond：忽略私訊與非白名單頻道，且不多打 API", async () => {
-  assert.equal(await shouldRespond(ctx({ guildId: null }), allowed), false);
+test("shouldRespond：忽略私訊與無權限回覆的頻道，且不多打 API", async () => {
+  assert.equal(await shouldRespond(ctx({ guildId: null })), false);
 
   let fetched = 0;
   const result = await shouldRespond(
     ctx({
       channelId: OTHER_CHANNEL,
+      canReply: false,
       mentionsBot: false,
       isReplyToBot: async () => {
         fetched += 1;
         return true;
       },
     }),
-    allowed,
   );
   assert.equal(result, false);
   assert.equal(fetched, 0);
 });
 
-test("shouldRespond：空白名單一律不回應；取得被回覆訊息失敗視為不觸發", async () => {
-  assert.equal(await shouldRespond(ctx(), new Set()), false);
+test("shouldRespond：無回覆權限即使被標記也不回應；取得被回覆訊息失敗視為不觸發", async () => {
+  assert.equal(await shouldRespond(ctx({ canReply: false, mentionsBot: true })), false);
   const failing = await shouldRespond(
     ctx({
       mentionsBot: false,
@@ -94,7 +100,6 @@ test("shouldRespond：空白名單一律不回應；取得被回覆訊息失敗�
         throw new Error("Unknown Message");
       },
     }),
-    allowed,
   );
   assert.equal(failing, false);
 });
@@ -152,7 +157,23 @@ test("UserCooldown 限制同一使用者在冷卻內重複觸發，不影響他�
   assert.equal(disabled.allow("u1"), true);
 });
 
-test("handleSlashCommand：/reset 與個人記憶指令僅白名單頻道生效、隔離使用者、皆僅發起者可見", async () => {
+test("isCommandChannelAllowed 支援黑名單與白名單模式", () => {
+  const openBlacklist: CommandChannelPolicy = { mode: "blacklist", channels: new Set() };
+  assert.equal(isCommandChannelAllowed(ALLOWED_CHANNEL, openBlacklist), true);
+  assert.equal(isCommandChannelAllowed(OTHER_CHANNEL, openBlacklist), true);
+
+  const blockedOne: CommandChannelPolicy = { mode: "blacklist", channels: new Set([OTHER_CHANNEL]) };
+  assert.equal(isCommandChannelAllowed(ALLOWED_CHANNEL, blockedOne), true);
+  assert.equal(isCommandChannelAllowed(OTHER_CHANNEL, blockedOne), false);
+
+  assert.equal(isCommandChannelAllowed(ALLOWED_CHANNEL, whitelistPolicy), true);
+  assert.equal(isCommandChannelAllowed(OTHER_CHANNEL, whitelistPolicy), false);
+
+  const emptyWhitelist: CommandChannelPolicy = { mode: "whitelist", channels: new Set() };
+  assert.equal(isCommandChannelAllowed(ALLOWED_CHANNEL, emptyWhitelist), false);
+});
+
+test("handleSlashCommand：/reset 與個人記憶指令遵守黑／白名單策略、隔離使用者、皆僅發起者可見", async () => {
   const resets: string[] = [];
   const replier: Replier = {
     async reply() { return ""; },
@@ -180,17 +201,26 @@ test("handleSlashCommand：/reset 與個人記憶指令僅白名單頻道生效�
       },
     });
 
-    // 非白名單頻道與私訊皆拒絕
-    await handleSlashCommand(makeInteraction("reset", { channelId: OTHER_CHANNEL }), allowed, replier, { memoryStore: store });
-    await handleSlashCommand(makeInteraction("memories", { guildId: null }), allowed, replier, { memoryStore: store });
+    // 白名單模式：非白名單頻道與私訊皆拒絕
+    await handleSlashCommand(makeInteraction("reset", { channelId: OTHER_CHANNEL }), whitelistPolicy, replier, { memoryStore: store });
+    await handleSlashCommand(makeInteraction("memories", { guildId: null }), whitelistPolicy, replier, { memoryStore: store });
     assert.deepEqual(resets, []);
     assert.equal(replies.length, 2);
     assert.equal(replies[0]?.flags, MessageFlags.Ephemeral);
     assert.match(replies[0]!.content, /沒有開放/);
 
+    // 黑名單模式：預設全開，但列入黑名單的頻道會被拒絕
+    const blacklistPolicy: CommandChannelPolicy = {
+      mode: "blacklist",
+      channels: new Set([OTHER_CHANNEL]),
+    };
+    await handleSlashCommand(makeInteraction("reset", { channelId: OTHER_CHANNEL }), blacklistPolicy, replier, { memoryStore: store });
+    assert.deepEqual(resets, []);
+    assert.match(replies.at(-1)!.content, /沒有開放/);
+
     // /reset 記錄時間點並重設頻道
     const resetTimestamps = new Map<string, number>();
-    await handleSlashCommand(makeInteraction("reset"), allowed, replier, {
+    await handleSlashCommand(makeInteraction("reset"), blacklistPolicy, replier, {
       memoryStore: store,
       resetTimestamps,
       now: () => 12345,
@@ -202,22 +232,22 @@ test("handleSlashCommand：/reset 與個人記憶指令僅白名單頻道生效�
     // 個人記憶 CRUD 與跨使用者隔離
     await handleSlashCommand(
       makeInteraction("remember", { userId: "user-a", args: { 名稱: "飲料", 內容: "四季春無糖" } }),
-      allowed,
+      whitelistPolicy,
       replier,
       { memoryStore: store },
     );
     assert.match(replies.at(-1)!.content, /已儲存/);
 
-    await handleSlashCommand(makeInteraction("memories", { userId: "user-a" }), allowed, replier, { memoryStore: store });
+    await handleSlashCommand(makeInteraction("memories", { userId: "user-a" }), whitelistPolicy, replier, { memoryStore: store });
     assert.equal(replies.at(-1)!.content, "飲料=四季春無糖");
 
-    await handleSlashCommand(makeInteraction("memories", { userId: "user-b" }), allowed, replier, { memoryStore: store });
+    await handleSlashCommand(makeInteraction("memories", { userId: "user-b" }), whitelistPolicy, replier, { memoryStore: store });
     assert.match(replies.at(-1)!.content, /沒有儲存/);
 
     // 格式錯誤以白話 ephemeral 回覆，不拋出未捕捉例外
     await handleSlashCommand(
       makeInteraction("remember", { userId: "user-a", args: { 名稱: "bad name", 內容: "x" } }),
-      allowed,
+      whitelistPolicy,
       replier,
       { memoryStore: store },
     );
@@ -225,7 +255,7 @@ test("handleSlashCommand：/reset 與個人記憶指令僅白名單頻道生效�
 
     await handleSlashCommand(
       makeInteraction("forget", { userId: "user-a", args: { 名稱: "飲料" } }),
-      allowed,
+      whitelistPolicy,
       replier,
       { memoryStore: store },
     );
@@ -233,16 +263,16 @@ test("handleSlashCommand：/reset 與個人記憶指令僅白名單頻道生效�
 
     await handleSlashCommand(
       makeInteraction("remember", { userId: "user-a", args: { 名稱: "暱稱", 內容: "阿明" } }),
-      allowed,
+      whitelistPolicy,
       replier,
       { memoryStore: store },
     );
-    await handleSlashCommand(makeInteraction("forget-all", { userId: "user-a" }), allowed, replier, { memoryStore: store });
+    await handleSlashCommand(makeInteraction("forget-all", { userId: "user-a" }), whitelistPolicy, replier, { memoryStore: store });
     assert.match(replies.at(-1)!.content, /全部個人記憶/);
     assert.deepEqual(store.list(`guild:${GUILD}`, "user-a"), []);
 
     // 停用記憶時回覆停用提示
-    await handleSlashCommand(makeInteraction("memories"), allowed, replier, { memoryStore: null });
+    await handleSlashCommand(makeInteraction("memories"), whitelistPolicy, replier, { memoryStore: null });
     assert.match(replies.at(-1)!.content, /停用/);
 
     // 全部回覆都必須是 Ephemeral（僅發起者可見）
@@ -268,28 +298,65 @@ test("parseChannelIds 驗證格式並去重", () => {
   assert.throws(() => parseChannelIds("123"), ConfigError);
 });
 
-test("loadDiscordConfig 必須明確提供 ALLOWED_CHANNELS 與 Token，且錯誤不洩漏 Token", () => {
+test("loadDiscordConfig 支援 MEMORY_CHANNELS、舊版相容與斜線指令黑／白名單，且錯誤不洩漏 Token", () => {
   const fakeToken = "not-a-real-token-for-tests";
-  assert.throws(() => loadDiscordConfig({ DISCORD_TOKEN: fakeToken }), /ALLOWED_CHANNELS/);
-  assert.throws(() => loadDiscordConfig({ ALLOWED_CHANNELS: ALLOWED_CHANNEL }), /DISCORD_TOKEN/);
+  assert.throws(() => loadDiscordConfig({ MEMORY_CHANNELS: ALLOWED_CHANNEL }), /DISCORD_TOKEN/);
+
+  // 只給 Token 也能啟動：記憶頻道空集合、斜線指令預設黑名單全開
+  const minimal = loadDiscordConfig({ DISCORD_TOKEN: fakeToken });
+  assert.equal(minimal.token, fakeToken);
+  assert.equal(minimal.memoryChannels.size, 0);
+  assert.equal(minimal.usedLegacyAllowedChannels, false);
+  assert.equal(minimal.commandChannels.mode, "blacklist");
+  assert.equal(minimal.commandChannels.channels.size, 0);
+  assert.equal(minimal.userCooldownMs, 3000);
+
+  // 新版 MEMORY_CHANNELS 與斜線指令白名單
+  const configured = loadDiscordConfig({
+    DISCORD_TOKEN: fakeToken,
+    MEMORY_CHANNELS: ALLOWED_CHANNEL,
+    COMMAND_CHANNEL_MODE: " WHITELIST ",
+    COMMAND_CHANNELS: `${ALLOWED_CHANNEL}, ${OTHER_CHANNEL}`,
+    USER_COOLDOWN_MS: "0",
+  });
+  assert.ok(configured.memoryChannels.has(ALLOWED_CHANNEL));
+  assert.equal(configured.usedLegacyAllowedChannels, false);
+  assert.equal(configured.commandChannels.mode, "whitelist");
+  assert.deepEqual([...configured.commandChannels.channels], [ALLOWED_CHANNEL, OTHER_CHANNEL]);
+  assert.equal(configured.userCooldownMs, 0);
+
+  // 舊版 ALLOWED_CHANNELS 向下相容成 memoryChannels，但顯式設 MEMORY_CHANNELS 時優先
+  const legacy = loadDiscordConfig({ DISCORD_TOKEN: fakeToken, ALLOWED_CHANNELS: ALLOWED_CHANNEL });
+  assert.ok(legacy.memoryChannels.has(ALLOWED_CHANNEL));
+  assert.equal(legacy.usedLegacyAllowedChannels, true);
+
+  const explicitEmpty = loadDiscordConfig({
+    DISCORD_TOKEN: fakeToken,
+    MEMORY_CHANNELS: "",
+    ALLOWED_CHANNELS: ALLOWED_CHANNEL,
+  });
+  assert.equal(explicitEmpty.memoryChannels.size, 0);
+  assert.equal(explicitEmpty.usedLegacyAllowedChannels, false);
+
+  // 錯誤不洩漏 Token 且指出正確變數名稱
   try {
-    loadDiscordConfig({ DISCORD_TOKEN: fakeToken, ALLOWED_CHANNELS: "bad" });
+    loadDiscordConfig({ DISCORD_TOKEN: fakeToken, MEMORY_CHANNELS: "bad" });
     assert.fail("應該拋出錯誤");
   } catch (error) {
     assert.ok(error instanceof ConfigError);
+    assert.match(error.message, /MEMORY_CHANNELS/);
     assert.ok(!error.message.includes(fakeToken));
   }
-  const ok = loadDiscordConfig({ DISCORD_TOKEN: fakeToken, ALLOWED_CHANNELS: ALLOWED_CHANNEL });
-  assert.equal(ok.token, fakeToken);
-  assert.ok(ok.allowedChannels.has(ALLOWED_CHANNEL));
-  assert.equal(ok.userCooldownMs, 3000);
-  assert.equal(
-    loadDiscordConfig({ DISCORD_TOKEN: fakeToken, ALLOWED_CHANNELS: ALLOWED_CHANNEL, USER_COOLDOWN_MS: "0" })
-      .userCooldownMs,
-    0,
+  assert.throws(
+    () => loadDiscordConfig({ DISCORD_TOKEN: fakeToken, COMMAND_CHANNEL_MODE: "invalid" }),
+    /COMMAND_CHANNEL_MODE/,
   );
   assert.throws(
-    () => loadDiscordConfig({ DISCORD_TOKEN: fakeToken, ALLOWED_CHANNELS: ALLOWED_CHANNEL, USER_COOLDOWN_MS: "-1" }),
+    () => loadDiscordConfig({ DISCORD_TOKEN: fakeToken, COMMAND_CHANNELS: "bad" }),
+    /COMMAND_CHANNELS/,
+  );
+  assert.throws(
+    () => loadDiscordConfig({ DISCORD_TOKEN: fakeToken, USER_COOLDOWN_MS: "-1" }),
     /USER_COOLDOWN_MS/,
   );
 });
@@ -465,14 +532,8 @@ test("import discord 模組不會自動登入", async () => {
   await assert.rejects(
     mod.startDiscordBot({
       token: "",
-      allowedChannels: allowed,
-      replier: { reply: async () => "", resetChannel: () => undefined },
-    }),
-  );
-  await assert.rejects(
-    mod.startDiscordBot({
-      token: "placeholder",
-      allowedChannels: new Set(),
+      memoryChannels: new Set([ALLOWED_CHANNEL]),
+      commandChannels: whitelistPolicy,
       replier: { reply: async () => "", resetChannel: () => undefined },
     }),
   );

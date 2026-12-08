@@ -19,7 +19,7 @@ import {
 } from "../memory/archive.js";
 import type { AutoMemoryExtractor } from "../memory/auto-memory.js";
 import { describeError, type Replier } from "../core/chat.js";
-import type { LivenessConfig, VisionConfig } from "../config.js";
+import type { CommandChannelPolicy, LivenessConfig, VisionConfig } from "../config.js";
 import { GuildPersonaError, type GuildPersonaStore } from "./guild-persona.js";
 import type { ChatMessage } from "../core/llm.js";
 import {
@@ -229,27 +229,42 @@ export class UserCooldown {
   }
 }
 
+export const DEFAULT_COMMAND_CHANNEL_POLICY: CommandChannelPolicy = {
+  mode: "blacklist",
+  channels: new Set<string>(),
+};
+
+/** 判斷斜線指令或頻道互動是否符合黑／白名單策略。 */
+export function isCommandChannelAllowed(
+  channelId: string,
+  policy: CommandChannelPolicy,
+): boolean {
+  if (policy.mode === "whitelist") {
+    return policy.channels.has(channelId);
+  }
+  return !policy.channels.has(channelId);
+}
+
 export interface TriggerContext {
   authorIsBot: boolean;
   isWebhook: boolean;
   isSystem: boolean;
   guildId: string | null;
   channelId: string;
+  /** 大肥魚在此頻道是否具備檢視與發送訊息權限（預設 true，實際執行時依 Discord 頻道權限判斷）。 */
+  canReply?: boolean;
   mentionsBot: boolean;
   /** 延遲計算，避免對不相關頻道發出多餘的 API 請求。 */
   isReplyToBot: () => Promise<boolean>;
-  /** 選填：未 @ 也未回覆時，是否因白名單內提到名字而自然插嘴。 */
+  /** 選填：未 @ 也未回覆時，是否因提到名字而自然插嘴。 */
   matchesNameCall?: () => boolean;
 }
 
-/** 純函式：只有白名單伺服器頻道中，且被標記、被回覆或符合名字插嘴條件的非機器人訊息才會觸發。 */
-export async function shouldRespond(
-  ctx: TriggerContext,
-  allowedChannels: ReadonlySet<string>,
-): Promise<boolean> {
+/** 純函式：只要是在有權限回覆的伺服器頻道中，且被標記、被回覆或符合名字插嘴條件的非機器人訊息才會觸發。 */
+export async function shouldRespond(ctx: TriggerContext): Promise<boolean> {
   if (ctx.authorIsBot || ctx.isWebhook || ctx.isSystem) return false;
   if (!ctx.guildId) return false;
-  if (!allowedChannels.has(ctx.channelId)) return false;
+  if (ctx.canReply === false) return false;
   if (ctx.mentionsBot) return true;
   try {
     if (await ctx.isReplyToBot()) return true;
@@ -336,10 +351,10 @@ export interface SlashCommandInteraction {
   reply(options: { content: string; flags: MessageFlags.Ephemeral }): Promise<unknown>;
 }
 
-/** 處理 Discord 斜線指令；僅白名單伺服器頻道生效，所有回覆強制僅發起者可見。 */
+/** 處理 Discord 斜線指令；僅伺服器頻道且符合黑／白名單策略時生效，所有回覆強制僅發起者可見。 */
 export async function handleSlashCommand(
   interaction: SlashCommandInteraction,
-  allowedChannels: ReadonlySet<string>,
+  commandChannels: CommandChannelPolicy,
   replier: Replier,
   options: {
     memoryStore?: MemoryStore | null;
@@ -375,9 +390,11 @@ export async function handleSlashCommand(
   ]);
   if (!supported.has(commandName)) return;
 
-  if (!interaction.guildId || !allowedChannels.has(interaction.channelId)) {
+  if (!interaction.guildId || !isCommandChannelAllowed(interaction.channelId, commandChannels)) {
     await interaction.reply({
-      content: "這個頻道沒有開放大肥魚運作。",
+      content: interaction.guildId
+        ? "這個頻道沒有開放大肥魚的斜線指令。"
+        : "大肥魚沒有開放私訊使用斜線指令。",
       flags: MessageFlags.Ephemeral,
     });
     return;
@@ -718,7 +735,12 @@ export async function handleSlashCommand(
 export interface DiscordBotOptions {
   token: string;
   activityAwarenessEnabled?: boolean;
-  allowedChannels: ReadonlySet<string>;
+  /** 允許自動同步歷史、抽取記憶與撰寫小日記的頻道清單（空代表不自動存檔任何頻道）。 */
+  memoryChannels: ReadonlySet<string>;
+  /** 若由舊版 ALLOWED_CHANNELS 向下相容載入則為 true，啟動時輸出改名提醒。 */
+  usedLegacyAllowedChannels?: boolean;
+  /** 斜線指令的頻道黑／白名單策略（預設 blacklist + 空集合 = 所有看得到的頻道皆可用）。 */
+  commandChannels?: CommandChannelPolicy;
   replier: Replier;
   userCooldownMs?: number;
   historyMaxMessages?: number;
@@ -933,6 +955,24 @@ async function backfillChannel(
   return { guildId: guild?.id ?? null, channelName };
 }
 
+function canBotReplyInChannel(message: Message): boolean {
+  if (!message.guildId) return false;
+  const channel = message.channel;
+  if (!channel.isSendable()) return false;
+  const me = message.guild?.members.me;
+  if (me && "permissionsFor" in channel && typeof channel.permissionsFor === "function") {
+    const perms = channel.permissionsFor(me);
+    if (perms) {
+      if (!perms.has(PermissionFlagsBits.ViewChannel)) return false;
+      const sendBit = channel.isThread()
+        ? PermissionFlagsBits.SendMessagesInThreads
+        : PermissionFlagsBits.SendMessages;
+      if (!perms.has(sendBit)) return false;
+    }
+  }
+  return true;
+}
+
 async function handleMessage(
   message: Message,
   botId: string,
@@ -942,9 +982,10 @@ async function handleMessage(
   resetTimestamps: Map<string, number>,
 ): Promise<void> {
   const botRoleId = message.guild?.members.me?.roles.botRole?.id;
+  const isMemoryChannel = options.memoryChannels.has(message.channelId);
 
-  // 白名單頻道內的新訊息即時寫入歷史資料庫（包含未標記大肥魚的聊天與大肥魚自己的回覆）。
-  if (options.archiveStore && message.guildId && options.allowedChannels.has(message.channelId)) {
+  // 記憶頻道內的新訊息即時寫入歷史資料庫（包含未標記大肥魚的聊天與大肥魚自己的回覆）。
+  if (options.archiveStore && message.guildId && isMemoryChannel) {
     const archived = toArchivedMessage(message, botId, botRoleId);
     if (archived) {
       try {
@@ -974,26 +1015,25 @@ async function handleMessage(
     return cachedReference;
   };
 
-  const allowed = await shouldRespond(
-    {
-      authorIsBot: message.author.bot,
-      isWebhook: message.webhookId !== null,
-      isSystem: message.system,
-      guildId: message.guildId,
-      channelId: message.channelId,
-      mentionsBot,
-      isReplyToBot: async () => (await getReference())?.author.id === botId,
-      matchesNameCall: () => {
-        const words = options.liveness?.nameTriggerWords ?? [];
-        if (words.length === 0) return false;
-        if (!matchesNameTrigger(message.content, words)) return false;
-        return options.livenessTracker ? options.livenessTracker.allowNameTrigger(message.channelId) : true;
-      },
+  const canReply = canBotReplyInChannel(message);
+  const allowed = await shouldRespond({
+    authorIsBot: message.author.bot,
+    isWebhook: message.webhookId !== null,
+    isSystem: message.system,
+    guildId: message.guildId,
+    channelId: message.channelId,
+    canReply,
+    mentionsBot,
+    isReplyToBot: async () => (await getReference())?.author.id === botId,
+    matchesNameCall: () => {
+      const words = options.liveness?.nameTriggerWords ?? [];
+      if (words.length === 0) return false;
+      if (!matchesNameTrigger(message.content, words)) return false;
+      return options.livenessTracker ? options.livenessTracker.allowNameTrigger(message.channelId) : true;
     },
-    options.allowedChannels,
-  );
+  });
   if (!allowed) {
-    // 若大肥魚正在同伺服器語音房中、且成員直接把圖片貼進白名單文字頻道（未 @ 大肥魚），
+    // 若大肥魚正在同伺服器語音房中、且成員直接把圖片貼進大肥魚看得到且可運作的文字頻道（未 @ 大肥魚），
     // 先快取至純記憶體橋接器，讓成員可立刻開麥克風直接問「剛貼的那張圖」。
     if (
       options.recentTextBridge &&
@@ -1002,7 +1042,7 @@ async function handleMessage(
       !message.author.bot &&
       !message.system &&
       message.webhookId === null &&
-      options.allowedChannels.has(message.channelId) &&
+      canReply &&
       options.isVoiceActive?.(message.guildId)
     ) {
       const atts = extractAttachments(message);
@@ -1135,9 +1175,10 @@ async function handleMessage(
 
   let archiveSnippets: ArchiveSnippet[] = [];
   let memberMemories: MemberPublicFacts[] = [];
-  if (options.planRag && (options.archiveStore || options.memoryStore)) {
+  const canSearchArchive = isMemoryChannel && Boolean(options.archiveStore);
+  if (options.planRag && (canSearchArchive || options.memoryStore)) {
     const plan = await options.planRag(speaker, baseText, historyOverride ?? []);
-    if (options.archiveStore && plan.queries.length > 0) {
+    if (canSearchArchive && options.archiveStore && plan.queries.length > 0) {
       try {
         const excludeIds = new Set<string>(fetchedIds ?? []);
         excludeIds.add(message.id);
@@ -1172,7 +1213,7 @@ async function handleMessage(
   const livenessCfg = options.liveness;
   const tracker = options.livenessTracker ?? null;
   const recentDiaries =
-    livenessCfg?.diaryEnabled && options.diaryStore
+    isMemoryChannel && livenessCfg?.diaryEnabled && options.diaryStore
       ? options.diaryStore.listRecent(message.channelId, 2)
       : [];
   const guildPersonaSection =
@@ -1287,8 +1328,8 @@ async function handleMessage(
     }
   }
 
-  // 回覆已送出後才在背景嘗試自動抽取記憶與更新今日頻道小日記，不拖慢對話回應。
-  if (repliedOk && options.autoMemory && message.guildId) {
+  // 回覆已送出後，僅於記憶頻道內在背景嘗試自動抽取記憶與更新今日頻道小日記，不拖慢對話回應。
+  if (repliedOk && isMemoryChannel && options.autoMemory && message.guildId) {
     void options.autoMemory.schedule(
       guildMemoryScope(message.guildId),
       message.author.id,
@@ -1297,7 +1338,7 @@ async function handleMessage(
       answer,
     );
   }
-  if (repliedOk && options.diaryWriter) {
+  if (repliedOk && isMemoryChannel && options.diaryWriter) {
     options.diaryWriter.recordTurn(message.channelId, speaker, baseText, answer);
   }
 }
@@ -1305,7 +1346,13 @@ async function handleMessage(
 /** 只有明確呼叫此函式才會登入；單純 import 本模組不會連線。 */
 export async function startDiscordBot(options: DiscordBotOptions): Promise<Client> {
   if (!options.token) throw new Error("缺少 Discord Token");
-  if (options.allowedChannels.size === 0) throw new Error("allowedChannels 不可為空");
+
+  const commandChannels = options.commandChannels ?? DEFAULT_COMMAND_CHANNEL_POLICY;
+  if (options.usedLegacyAllowedChannels) {
+    console.warn(
+      "[discord] 偵測到舊版設定 ALLOWED_CHANNELS，已暫時當作 MEMORY_CHANNELS 使用；建議改名為 MEMORY_CHANNELS。",
+    );
+  }
 
   const recentIds = new RecentIdSet();
   const cooldown = new UserCooldown(options.userCooldownMs ?? DEFAULT_USER_COOLDOWN_MS);
@@ -1333,8 +1380,14 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
   });
 
   client.once(Events.ClientReady, (ready) => {
+    const commandLabel =
+      commandChannels.mode === "whitelist"
+        ? `白名單（僅限 ${commandChannels.channels.size} 個頻道）`
+        : commandChannels.channels.size > 0
+          ? `黑名單（排除 ${commandChannels.channels.size} 個頻道）`
+          : "黑名單（全頻道可用）";
     console.log(
-      `[discord] 已登入為 ${ready.user.tag}，允許頻道數：${options.allowedChannels.size}`,
+      `[discord] 已登入為 ${ready.user.tag}｜文字回覆：依 Discord 頻道權限｜記憶頻道數：${options.memoryChannels.size}｜斜線指令：${commandLabel}`,
     );
 
     if (options.liveness?.presenceEnabled) {
@@ -1374,12 +1427,12 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
       }),
     );
 
-    if (options.archiveStore) {
+    if (options.archiveStore && options.memoryChannels.size > 0) {
       const store = options.archiveStore;
       const autoMemory = options.autoMemory ?? null;
       const limit = options.archiveMaxBackfill ?? DEFAULT_ARCHIVE_BACKFILL_LIMIT;
       void (async () => {
-        for (const channelId of options.allowedChannels) {
+        for (const channelId of options.memoryChannels) {
           try {
             const info = await backfillChannel(client, channelId, ready.user.id, store, limit);
             if (autoMemory && info.guildId) {
@@ -1488,7 +1541,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
         editReply: (opts) => interaction.editReply(opts),
         reply: (opts) => interaction.reply(opts),
       },
-      options.allowedChannels,
+      commandChannels,
       options.replier,
       {
         memoryStore: options.memoryStore ?? null,

@@ -193,10 +193,22 @@ export interface AppConfig {
   liveness: LivenessConfig;
 }
 
+export type CommandChannelMode = "blacklist" | "whitelist";
+
+export interface CommandChannelPolicy {
+  mode: CommandChannelMode;
+  channels: ReadonlySet<string>;
+}
+
 export interface DiscordConfig {
   token: string;
   activityAwarenessEnabled: boolean;
-  allowedChannels: ReadonlySet<string>;
+  /** 允許自動同步歷史、抽取記憶與撰寫小日記的頻道清單（空代表不自動存檔任何頻道）。 */
+  memoryChannels: ReadonlySet<string>;
+  /** 若由舊版 ALLOWED_CHANNELS 向下相容載入則為 true，供啟動時提示改名。 */
+  usedLegacyAllowedChannels: boolean;
+  /** 斜線指令的頻道黑／白名單策略（預設 blacklist + 空集合 = 所有看得到的頻道皆可用）。 */
+  commandChannels: CommandChannelPolicy;
   userCooldownMs: number;
 }
 
@@ -604,32 +616,58 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
   };
 }
 
-export function parseChannelIds(raw: string | undefined): Set<string> {
+export function parseChannelIds(
+  raw: string | undefined,
+  envName: string = "MEMORY_CHANNELS",
+): Set<string> {
   const ids = new Set<string>();
   for (const part of (raw ?? "").split(/[\s,]+/)) {
     if (!part) continue;
     if (!/^\d{17,20}$/.test(part)) {
-      throw new ConfigError(`ALLOWED_CHANNELS 含有無效的頻道 ID：${part}`);
+      throw new ConfigError(`${envName} 含有無效的頻道 ID：${part}`);
     }
     ids.add(part);
   }
   return ids;
 }
 
-/** 只有在 Discord 模式才會呼叫；Token 與頻道白名單都是必填。 */
+function readCommandChannelMode(env: Env): CommandChannelMode {
+  const raw = env.COMMAND_CHANNEL_MODE?.trim().toLowerCase();
+  if (!raw) return "blacklist";
+  if (raw === "blacklist" || raw === "whitelist") return raw;
+  throw new ConfigError("COMMAND_CHANNEL_MODE 必須是 blacklist 或 whitelist");
+}
+
+/** 只有在 Discord 模式才會呼叫；僅 DISCORD_TOKEN 必填，文字回覆由 Discord 頻道權限控制。 */
 export function loadDiscordConfig(env: Env = process.env): DiscordConfig {
-  const allowedChannels = parseChannelIds(env.ALLOWED_CHANNELS);
-  if (allowedChannels.size === 0) {
-    throw new ConfigError("必須明確設定 ALLOWED_CHANNELS（以逗號分隔的頻道 ID），否則不會啟動 Discord 機器人");
-  }
   const token = env.DISCORD_TOKEN?.trim();
   if (!token) {
     throw new ConfigError("缺少 DISCORD_TOKEN（請在 .env 設定；終端機聊天不需要）");
   }
+
+  let memoryChannels: Set<string>;
+  let usedLegacyAllowedChannels = false;
+  if (env.MEMORY_CHANNELS !== undefined) {
+    memoryChannels = parseChannelIds(env.MEMORY_CHANNELS, "MEMORY_CHANNELS");
+  } else if (env.ALLOWED_CHANNELS !== undefined && env.ALLOWED_CHANNELS.trim() !== "") {
+    memoryChannels = parseChannelIds(env.ALLOWED_CHANNELS, "ALLOWED_CHANNELS");
+    usedLegacyAllowedChannels = true;
+  } else {
+    memoryChannels = new Set<string>();
+  }
+
+  const commandMode = readCommandChannelMode(env);
+  const commandChannelIds = parseChannelIds(env.COMMAND_CHANNELS, "COMMAND_CHANNELS");
+
   return {
     token,
     activityAwarenessEnabled: readBool(env, "DISCORD_ACTIVITY_AWARENESS_ENABLED", false),
-    allowedChannels,
+    memoryChannels,
+    usedLegacyAllowedChannels,
+    commandChannels: {
+      mode: commandMode,
+      channels: commandChannelIds,
+    },
     userCooldownMs: readInt(env, "USER_COOLDOWN_MS", 3000, 0, 60000),
   };
 }

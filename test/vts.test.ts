@@ -224,7 +224,7 @@ test("VtsAdapter 完成首次取 Token、重連免授權、PCM 嘴型驅動與�
 });
 
 test("handleSlashCommand 處理 /live2d 狀態、嘴型測試、表情切換與重設（強制 Ephemeral）", async () => {
-  const allowed = new Set(["111111111111111111"]);
+  const allowed = { mode: "whitelist" as const, channels: new Set(["111111111111111111"]) };
   const replies: Array<{ content: string; ephemeral: boolean }> = [];
   let mouthed = false;
   let resetDone = false;

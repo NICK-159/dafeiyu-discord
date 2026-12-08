@@ -124,7 +124,7 @@ test("FadeablePcmStream 插話中斷時平滑淡出至零並補靜音收尾幀�
 });
 
 test("handleSlashCommand 處理 /join、/leave、/stop、/voice-test（白名單與 Ephemeral 強制隔離）", async () => {
-  const allowed = new Set(["111111111111111111"]);
+  const allowed = { mode: "whitelist" as const, channels: new Set(["111111111111111111"]) };
   const replies: Array<{ content: string; ephemeral: boolean }> = [];
   let joinedStatus: VoiceGuildStatus | null = null;
   let stoppedCount = 0;

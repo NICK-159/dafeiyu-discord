@@ -164,7 +164,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Discord 設定與 discord.js 只在此分支才讀取／載入；缺少白名單或 Token 會直接中止。
+  // Discord 設定與 discord.js 只在此分支才讀取／載入；缺少 Token 會直接中止。
   const discordConfig = loadDiscordConfig();
   const { startDiscordBot } = await import("./discord/discord.js");
   const { planRagLookup } = await import("./memory/rag.js");
@@ -333,7 +333,9 @@ async function main(): Promise<void> {
     client = await startDiscordBot({
       token: discordConfig.token,
       activityAwarenessEnabled: discordConfig.activityAwarenessEnabled,
-      allowedChannels: discordConfig.allowedChannels,
+      memoryChannels: discordConfig.memoryChannels,
+      usedLegacyAllowedChannels: discordConfig.usedLegacyAllowedChannels,
+      commandChannels: discordConfig.commandChannels,
       userCooldownMs: discordConfig.userCooldownMs,
       historyMaxMessages: config.historyMaxMessages,
       memoryStore,

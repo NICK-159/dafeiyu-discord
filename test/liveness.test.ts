@@ -95,44 +95,39 @@ test("splitBurstMessages 拆出 2～3 則短訊，且保護程式碼區塊、條
   assert.deepEqual(splitBurstMessages(longExplain), [longExplain]);
 });
 
-test("matchesNameTrigger 與 shouldRespond 支援白名單內繁簡名字插嘴且遵守邊界", async () => {
+test("matchesNameTrigger 與 shouldRespond 支援有權限頻道內繁簡名字插嘴且遵守邊界", async () => {
   assert.equal(matchesNameTrigger("大肥魚你在幹嘛", ["大肥魚", "肥魚"]), true);
   assert.equal(matchesNameTrigger("大肥鱼快出來", ["大肥魚", "肥魚"]), true);
   assert.equal(matchesNameTrigger("今天晚餐吃拉麵", ["大肥魚", "肥魚"]), false);
   assert.equal(matchesNameTrigger("大肥魚" + "長".repeat(320), ["大肥魚"]), false);
 
-  const allowed = new Set(["ch-ok"]);
   assert.equal(
-    await shouldRespond(
-      {
-        authorIsBot: false,
-        isWebhook: false,
-        isSystem: false,
-        guildId: "g1",
-        channelId: "ch-ok",
-        mentionsBot: false,
-        isReplyToBot: async () => false,
-        matchesNameCall: () => true,
-      },
-      allowed,
-    ),
+    await shouldRespond({
+      authorIsBot: false,
+      isWebhook: false,
+      isSystem: false,
+      guildId: "g1",
+      channelId: "ch-ok",
+      canReply: true,
+      mentionsBot: false,
+      isReplyToBot: async () => false,
+      matchesNameCall: () => true,
+    }),
     true,
   );
-  // 非白名單頻道即使喊名字也絕不觸發
+  // 無回覆權限頻道即使喊名字也絕不觸發
   assert.equal(
-    await shouldRespond(
-      {
-        authorIsBot: false,
-        isWebhook: false,
-        isSystem: false,
-        guildId: "g1",
-        channelId: "ch-other",
-        mentionsBot: false,
-        isReplyToBot: async () => false,
-        matchesNameCall: () => true,
-      },
-      allowed,
-    ),
+    await shouldRespond({
+      authorIsBot: false,
+      isWebhook: false,
+      isSystem: false,
+      guildId: "g1",
+      channelId: "ch-other",
+      canReply: false,
+      mentionsBot: false,
+      isReplyToBot: async () => false,
+      matchesNameCall: () => true,
+    }),
     false,
   );
 });
@@ -265,7 +260,7 @@ test("GuildPersonaStore 以單一 SQLite 隔離各伺服器專屬人設補充並
 test("handleSlashCommand 處理 /persona 查看、權限隔離、設定與重設（強制 Ephemeral）", async () => {
   const db = openDatabase(":memory:");
   const store = new GuildPersonaStore(db);
-  const allowed = new Set(["111111111111111111"]);
+  const allowed = { mode: "whitelist" as const, channels: new Set(["111111111111111111"]) };
   const dummyReplier: Replier = {
     async reply() {
       return "ok";
