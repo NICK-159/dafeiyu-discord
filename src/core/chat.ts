@@ -135,8 +135,18 @@ export interface ReplyContext {
   historyOverride?: ChatMessage[];
   /** 本輪隨提問一起送出的圖片（不會把 base64 存進短期對話歷史）。 */
   images?: readonly ImageInput[];
-  /** 單次請求額外附加到 system prompt 尾端的動態脈絡（例如目前時間、心情、日記與 Discord 互動規則）。 */
-  extraSystemPrompt?: string;
+  /**
+   * 單次請求額外附加到 system prompt 尾端的動態脈絡（例如目前時間、心情、日記與 Discord 互動規則）。
+   * 傳入陣列時每個元素各自獨立計算預算並依序附加，單一過長段落只會略過自己，不會連帶丟掉其他段落。
+   */
+  extraSystemPrompt?: string | readonly string[];
+  /**
+   * 多段使用者發言（例如語音頻道多人輪流發言）：非空時取代 `text` 與 `speaker`，
+   * 每段各自成為一則依序排列的 `role:user` 訊息並原樣使用（呼叫端需自行加上「名字：」標示，不再自動加前綴）。
+   * 圖片附在最後一段；超出本次訊息預算時先整段丟棄最舊的發言，僅最後一段單獨過長時才截斷；
+   * 每段都會寫入短期歷史，之後才寫入助理回覆。
+   */
+  userTurns?: readonly string[];
   /** 單次請求專用的原始回覆前處理（於寫入歷史與繁體轉換前執行，例如擷取 [react:...] 與 [followup:...]）。 */
   onRawReply?: (rawReply: string) => string;
   /** 單次請求在繁體轉換後、剝除 [ja]/[en] 語音語系標記前呼叫（供多語 TTS 取得精準語系標記）。 */
@@ -172,7 +182,8 @@ export interface ChatEngineOptions {
   onToolCall?: (name: string, args: string) => void;
 }
 
-function sanitizeSpeaker(speaker: string): string {
+/** 將發話者名稱整理為 prompt 標籤（移除換行與冒號並限制長度）；語音模式也用它產生與 ChatEngine 一致的名字。 */
+export function sanitizeSpeaker(speaker: string): string {
   const cleaned = speaker.replace(/[\r\n\t：:]+/g, " ").trim();
   return Array.from(cleaned).slice(0, MAX_SPEAKER_LENGTH).join("");
 }
@@ -262,10 +273,12 @@ export class ChatEngine implements Replier {
 
   /** 所有請求（不分頻道）都經由同一個序列佇列；失敗時不寫入歷史。 */
   reply(channelId: string, text: string, speaker?: string, context?: ReplyContext): Promise<string> {
-    const label = speaker ? sanitizeSpeaker(speaker) : "";
-    const userContent = label ? `${label}：${text}` : text;
+    const turns = context?.userTurns?.filter((turn) => turn.trim().length > 0) ?? [];
+    // 多段 userTurns 時不使用 speaker，因此也不做發話者標籤剝除（label 為空字串）
+    const label = turns.length === 0 && speaker ? sanitizeSpeaker(speaker) : "";
+    const userContents = turns.length > 0 ? [...turns] : [label ? `${label}：${text}` : text];
     return this.queue.enqueue(async () => {
-      const { messages, historyUserMessage } = this.buildPrompt(channelId, userContent, context);
+      const { messages, historyUserMessages } = this.buildPrompt(channelId, userContents, context);
       const rawAnswer = await this.completeTurn(messages);
       const afterContext = context?.onRawReply ? context.onRawReply(rawAnswer) : rawAnswer;
       const hookOpts = context?.skipLive2d ? { skipLive2d: true } : undefined;
@@ -277,7 +290,9 @@ export class ChatEngine implements Replier {
       const formatted = this.formatReply ? this.formatReply(safeText) : safeText;
       context?.onFormattedReply?.(formatted);
       const answer = stripSpeechLanguageTags(formatted).trim() || "……";
-      this.histories.append(channelId, historyUserMessage);
+      for (const userMessage of historyUserMessages) {
+        this.histories.append(channelId, userMessage);
+      }
       this.histories.append(channelId, { role: "assistant", content: answer });
       return answer;
     }, context?.priority ?? "normal");
@@ -351,15 +366,20 @@ export class ChatEngine implements Replier {
 
   private buildPrompt(
     channelId: string,
-    userContent: string,
+    userContents: readonly string[],
     context?: ReplyContext,
-  ): { messages: LlmMessage[]; historyUserMessage: ChatMessage } {
+  ): { messages: LlmMessage[]; historyUserMessages: ChatMessage[] } {
     const images = context?.images ?? [];
     const hookOpts = context?.skipLive2d ? { skipLive2d: true } : undefined;
+    const extra = context?.extraSystemPrompt;
+    const extraParts: readonly (string | undefined)[] =
+      typeof extra === "string" ? [extra] : (extra ?? []);
     const addonParts = [
-      this.getSystemPromptAddon?.(channelId, hookOpts)?.trim(),
-      context?.extraSystemPrompt?.trim(),
-    ].filter((s): s is string => Boolean(s));
+      this.getSystemPromptAddon?.(channelId, hookOpts),
+      ...extraParts,
+    ]
+      .map((s) => s?.trim())
+      .filter((s): s is string => Boolean(s));
     let systemContent = this.persona;
     let systemTokens = this.systemTokens;
     for (const part of addonParts) {
@@ -383,8 +403,18 @@ export class ChatEngine implements Replier {
     // 方案 B 第一步：本次提問採彈性上限（預設 40%），短問句只扣實際用量，長貼文不易被截斷。
     const userMaxTokens = Math.floor((dynamicBudget * this.budgetPercentages.userMax) / 100);
     const maxUserContentTokens = Math.max(1, userMaxTokens - MESSAGE_OVERHEAD_TOKENS);
-    const content = truncateToTokens(userContent, maxUserContentTokens);
-    const userUsed = estimateMessageTokens(content);
+    // 多段發言共用本次訊息預算：最新一段必留（單獨過長才截斷），再由新到舊整段納入，放不下就丟棄更舊的發言。
+    const lastIndex = userContents.length - 1;
+    const content = truncateToTokens(userContents[lastIndex] ?? "", maxUserContentTokens);
+    let userUsed = estimateMessageTokens(content);
+    const earlierContents: string[] = [];
+    for (let i = lastIndex - 1; i >= 0; i--) {
+      const turn = userContents[i]!;
+      const cost = estimateMessageTokens(turn);
+      if (userUsed + cost > userMaxTokens) break;
+      userUsed += cost;
+      earlierContents.unshift(turn);
+    }
 
     // 方案 B 第二步：剩餘空間按 記憶 / RAG / 近期對話 百分比分配，未用完自動流給下一塊。
     const rest = Math.max(0, dynamicBudget - userUsed);
@@ -442,21 +472,29 @@ export class ChatEngine implements Replier {
           }
         : { role: "user", content };
 
-    const historyUserMessage: ChatMessage = {
+    const earlierUserMessages: ChatMessage[] = earlierContents.map((turn) => ({
       role: "user",
-      content: images.length > 0 ? `${content}（附圖 ${images.length} 張）` : content,
-    };
+      content: turn,
+    }));
+    const historyUserMessages: ChatMessage[] = [
+      ...earlierUserMessages,
+      {
+        role: "user",
+        content: images.length > 0 ? `${content}（附圖 ${images.length} 張）` : content,
+      },
+    ];
 
-    // 順序 1：system prompt（含動態補充段）→ 提問者個人記憶 → RAG 結果 → 近期頻道對話 → 使用者這次的訊息
+    // 順序 1：system prompt（含動態補充段）→ 提問者個人記憶 → RAG 結果 → 近期頻道對話 → 使用者這次的訊息（多段發言依序排列）
     return {
       messages: [
         { role: "system", content: systemContent },
         ...memoryMessages,
         ...archiveMessages,
         ...selected,
+        ...earlierUserMessages,
         finalUserMessage,
       ],
-      historyUserMessage,
+      historyUserMessages,
     };
   }
 }

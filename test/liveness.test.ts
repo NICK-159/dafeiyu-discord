@@ -353,6 +353,7 @@ test("RecentGuildTextBridge 銜接同伺服器文字脈絡與 3 分鐘內暫存�
   const chatCtx = bridge.getContextForVoice("g1", "你剛剛說別躺地板是什麼意思");
   assert.match(chatCtx.systemNote ?? "", /我等下要打副本/);
   assert.equal(chatCtx.images, undefined);
+  assert.deepEqual(chatCtx.speakers, ["阿明"]);
 
   // 語音問圖：在 3 分鐘內直接附上暫存圖
   const imgCtx = bridge.getContextForVoice("g1", "幫我看這張圖裡面的字");

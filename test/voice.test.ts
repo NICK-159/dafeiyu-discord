@@ -8,7 +8,8 @@ import {
   encodePcm16kMonoWav,
   isSilenceOrNoise,
 } from "../src/voice/asr.js";
-import type { Replier } from "../src/core/chat.js";
+import { ChatEngine, type Replier } from "../src/core/chat.js";
+import type { ChatMessage } from "../src/core/llm.js";
 import { ConfigError, loadAppConfig } from "../src/config.js";
 import { handleSlashCommand, type SlashCommandInteraction } from "../src/discord/discord.js";
 import { OpenAiTtsProvider, splitSpeechSentences } from "../src/voice/tts.js";
@@ -17,6 +18,8 @@ import {
   formatVoiceBatchPrompt,
   isExplicitInterrupt,
   matchWakeWord,
+  unwrapSpeakerBrackets,
+  voiceSpeakerName,
 } from "../src/voice/voice-chat.js";
 import {
   FadeablePcmStream,
@@ -547,7 +550,11 @@ test("isExplicitInterrupt 與 formatVoiceBatchPrompt 正確分辨打斷詞並依
   assert.equal(single.speakerLabel, "NICK");
   assert.equal(single.overlaySpeaker, "NICK");
   assert.equal(single.overlayUserText, "今晚吃什麼");
-  assert.match(single.userPrompt, /今晚吃什麼/);
+  assert.equal(single.userPrompt, "今晚吃什麼", "使用者內容只含發言，不含風格指示");
+  assert.equal(single.replySpeaker, "NICK");
+  assert.equal(single.userTurns, undefined);
+  assert.match(single.styleInstruction, /語音頻道對話中/);
+  assert.deepEqual(single.speakerNames, ["NICK"]);
 
   const multi = formatVoiceBatchPrompt([
     {
@@ -574,12 +581,111 @@ test("isExplicitInterrupt 與 formatVoiceBatchPrompt 正確分辨打斷詞並依
   assert.equal(multi.speakerLabel, "NICK、小明");
   assert.equal(multi.overlaySpeaker, "");
   assert.equal(multi.maxAsrMs, 150);
-  assert.ok(multi.userPrompt.indexOf("[NICK]: 今晚想吃拉麵") < multi.userPrompt.indexOf("[小明]: 我比較想吃燒肉"));
+  assert.deepEqual(multi.userTurns, ["NICK：今晚想吃拉麵", "小明：我比較想吃燒肉"]);
+  assert.equal(multi.replySpeaker, undefined, "多人時不再由 ChatEngine 加上合併的發話者前綴");
+  assert.equal(multi.userPrompt, "NICK：今晚想吃拉麵\n小明：我比較想吃燒肉");
+  assert.ok(!multi.userPrompt.includes("["), "使用者內容不應出現方括號名字");
+  assert.match(multi.styleInstruction, /多人對話中.*直接用名字稱呼對方/);
+  assert.ok(!multi.styleInstruction.includes("[名字"), "風格指示不應含方括號標記的否定句");
+  assert.deepEqual(multi.speakerNames, ["NICK", "小明"]);
   assert.equal(multi.overlayUserText, "NICK：今晚想吃拉麵\n小明：我比較想吃燒肉");
 });
 
+test("formatVoiceBatchPrompt 同一人多段片段以「，」串接，多人則同一人連續發言合併並列出完整名單", () => {
+  const base = { guildId: "g1", channelId: "vc1", endedAt: 0, asrMs: 50 };
+  const sameSpeaker = formatVoiceBatchPrompt([
+    { ...base, userId: "u1", speaker: "NICK", text: "等等", startedAt: 200 },
+    { ...base, userId: "u1", speaker: "NICK", text: "我想問一下", startedAt: 100 },
+  ]);
+  assert.equal(sameSpeaker.userPrompt, "我想問一下，等等");
+  assert.equal(sameSpeaker.combinedText, "我想問一下，等等");
+  assert.equal(sameSpeaker.replySpeaker, "NICK");
+  assert.equal(sameSpeaker.userTurns, undefined);
+  assert.equal(sameSpeaker.speakerLabel, "NICK");
+  assert.match(sameSpeaker.styleInstruction, /語音頻道對話中/);
+  assert.ok(!sameSpeaker.userPrompt.includes("語音頻道"));
+
+  const crowd = formatVoiceBatchPrompt([
+    { ...base, userId: "u1", speaker: "NICK", text: "早安", startedAt: 100 },
+    { ...base, userId: "u1", speaker: "NICK", text: "大家好", startedAt: 150 },
+    { ...base, userId: "u2", speaker: "小明", text: "早啊", startedAt: 200 },
+    { ...base, userId: "u3", speaker: "阿華:\n", text: "嗨", startedAt: 300 },
+    { ...base, userId: "u4", speaker: "小美", text: "安安", startedAt: 400 },
+    { ...base, userId: "u1", speaker: "NICK", text: "吃飯了嗎", startedAt: 500 },
+  ]);
+  assert.deepEqual(crowd.userTurns, [
+    "NICK：早安，大家好",
+    "小明：早啊",
+    "阿華：嗨",
+    "小美：安安",
+    "NICK：吃飯了嗎",
+  ]);
+  assert.equal(crowd.replySpeaker, undefined);
+  assert.deepEqual(crowd.speakerNames, ["NICK", "小明", "阿華", "小美"]);
+  assert.match(crowd.speakerLabel, /等$/);
+  for (const turn of crowd.userTurns ?? []) {
+    assert.ok(!turn.includes("[") && !turn.includes("語音頻道"));
+  }
+});
+
+test("unwrapSpeakerBrackets 拆除方括號名字、移除複誦與情境摘要，且不誤傷保留標記與一般括號", () => {
+  const names = ["NICK", "小明", "大肥魚", "大肥鱼"];
+  assert.equal(unwrapSpeakerBrackets("[NICK] 早～[小明] 你也早", names), "NICK 早～小明 你也早");
+  assert.equal(unwrapSpeakerBrackets("[NICK, 小明] 早安～", names), "NICK、小明 早安～");
+  assert.equal(unwrapSpeakerBrackets("[NICK]、[小明] 早", names), "NICK、小明 早");
+  assert.equal(unwrapSpeakerBrackets("［NICK］早", names), "NICK早");
+  assert.equal(unwrapSpeakerBrackets("【NICK】早", names), "NICK早");
+  assert.equal(unwrapSpeakerBrackets("[nick] 早", names), "nick 早");
+  assert.equal(unwrapSpeakerBrackets("[大肥魚] 好啦好啦", names), "好啦好啦");
+  assert.equal(unwrapSpeakerBrackets("[大肥鱼]好啦", ["NICK"]), "好啦");
+  assert.equal(unwrapSpeakerBrackets("[NICK：早安]\n早啊～", names), "早啊～");
+  assert.equal(unwrapSpeakerBrackets("[NICK: hi]\n[小明：哈囉]\n大家早安！", names), "大家早安！");
+  assert.equal(unwrapSpeakerBrackets("[NICK 输牌了, 小明 甩锅] 欸不是我", names), "欸不是我");
+  assert.equal(unwrapSpeakerBrackets("欸 [NICK 输牌了] 不是我", names), "欸 不是我");
+  assert.equal(unwrapSpeakerBrackets("[ja]こんにちは[/ja]早安", names), "[ja]こんにちは[/ja]早安");
+  assert.equal(unwrapSpeakerBrackets("[live2d:smile] 嗨", names), "[live2d:smile] 嗨");
+  assert.equal(unwrapSpeakerBrackets("[mood:開心] 嗨", names), "[mood:開心] 嗨");
+  assert.equal(unwrapSpeakerBrackets("[笑] 你好", names), "[笑] 你好");
+  assert.equal(unwrapSpeakerBrackets("看這個 [NICK](https://x)", names), "看這個 [NICK](https://x)");
+  assert.equal(
+    unwrapSpeakerBrackets("[ja]こんにちは[/ja][JA] 你好", ["ja", "NICK"]),
+    "[ja]こんにちは[/ja][JA] 你好",
+    "與語系標記同名的發話者不應被當成名字處理",
+  );
+  assert.equal(unwrapSpeakerBrackets("[大肥魚]", names), "[大肥魚]", "清除後為空時回傳原文");
+  assert.equal(unwrapSpeakerBrackets("[NICK：早安]", names), "[NICK：早安]");
+  assert.equal(unwrapSpeakerBrackets("沒有任何括號", names), "沒有任何括號");
+  assert.equal(unwrapSpeakerBrackets("[大肥魚] 好", ["NICK"]), "好", "大肥魚自己的名字預設即視為已知");
+  assert.equal(
+    unwrapSpeakerBrackets("a\u0000b [大肥魚] 好", ["NICK"]),
+    "a\u0000b 好",
+    "輸入中的控制字元不應與移除機制衝突",
+  );
+  assert.equal(unwrapSpeakerBrackets("早 [NICK：早安]\n下一行", names), "早\n下一行");
+});
+
+test("voiceSpeakerName 將暱稱中的方括號換成空白，輸入不會自帶方括號且仍能比對回覆", () => {
+  assert.equal(voiceSpeakerName("[NICK]"), "NICK");
+  assert.equal(voiceSpeakerName("【公會】 小明"), "公會 小明");
+  assert.equal(voiceSpeakerName("阿華:\n"), "阿華");
+  const base = { guildId: "g1", channelId: "vc1", endedAt: 0, asrMs: 10 };
+  const batch = formatVoiceBatchPrompt([
+    { ...base, userId: "u1", speaker: "[NICK]", text: "hi", startedAt: 100 },
+    { ...base, userId: "u2", speaker: "小明", text: "早", startedAt: 200 },
+  ]);
+  assert.deepEqual(batch.userTurns, ["NICK：hi", "小明：早"]);
+  assert.deepEqual(batch.speakerNames, ["NICK", "小明"]);
+  assert.equal(unwrapSpeakerBrackets("[NICK] 早", batch.speakerNames), "NICK 早");
+});
+
 test("VoiceChatPipeline 多人同時說話時合併成一輪按開口時間回覆，不互砍也無多餘等待", async () => {
-  const llmCalls: Array<{ text: string; speaker: string }> = [];
+  const llmCalls: Array<{
+    text: string;
+    speaker: string | undefined;
+    userTurns: readonly string[] | undefined;
+    extraSystemPrompt: string | readonly string[] | undefined;
+    cleaned: string | undefined;
+  }> = [];
   const played: string[] = [];
   let releaseAsrA: ((text: string) => void) | undefined;
 
@@ -604,8 +710,14 @@ test("VoiceChatPipeline 多人同時說話時合併成一輪按開口時間回�
   const pipeline = new VoiceChatPipeline({
     voice: fakeVoice,
     replier: {
-      async reply(_ch, text, speaker) {
-        llmCalls.push({ text, speaker });
+      async reply(_ch, text, speaker, opts) {
+        llmCalls.push({
+          text,
+          speaker,
+          userTurns: opts?.userTurns,
+          extraSystemPrompt: opts?.extraSystemPrompt,
+          cleaned: opts?.onRawReply?.("[NICK, 小明] 那就猜拳啦！[大肥魚] 我當裁判"),
+        });
         return "NICK想吃拉麵、小明想吃燒肉，那就猜拳啦！";
       },
       resetChannel: () => undefined,
@@ -665,11 +777,13 @@ test("VoiceChatPipeline 多人同時說話時合併成一輪按開口時間回�
   await pA;
 
   assert.equal(llmCalls.length, 1);
-  assert.equal(llmCalls[0]?.speaker, "NICK、小明");
-  assert.ok(
-    llmCalls[0]!.text.indexOf("[NICK]: 今晚想吃拉麵") <
-      llmCalls[0]!.text.indexOf("[小明]: 我比較想吃燒肉"),
-  );
+  assert.equal(llmCalls[0]?.speaker, undefined, "多人時不帶合併的發話者前綴");
+  assert.deepEqual(llmCalls[0]?.userTurns, ["NICK：今晚想吃拉麵", "小明：我比較想吃燒肉"]);
+  assert.ok(!llmCalls[0]!.text.includes("語音頻道"), "使用者內容不應含風格指示");
+  const extra = llmCalls[0]!.extraSystemPrompt;
+  assert.ok(Array.isArray(extra), "extraSystemPrompt 應以陣列分段傳入");
+  assert.match((extra as readonly string[]).at(-1) ?? "", /語音頻道多人對話中.*直接用名字稱呼對方/);
+  assert.equal(llmCalls[0]!.cleaned, "NICK、小明 那就猜拳啦！我當裁判");
   assert.equal(played.length, 1);
 });
 
@@ -862,7 +976,10 @@ test("VoiceChatPipeline 另一人持續講話超過聚合上限時，先回已�
 });
 
 test("VoiceChatPipeline 喚醒詞模式保留近 2 分鐘旁聽脈絡，並可由 clearGuildContext 清除", async () => {
-  const capturedExtraPrompts: Array<string | undefined> = [];
+  const capturedExtraPrompts: Array<readonly string[]> = [];
+  const cleanedReplies: Array<string | undefined> = [];
+  const ambientBlock = (parts: readonly string[] | undefined): string =>
+    parts?.find((part) => part.includes("剛才語音頻道大家聊到的背景")) ?? "";
   let fakeNow = 10_000;
   const fakeVoice: VoiceController = {
     async join() {
@@ -890,7 +1007,9 @@ test("VoiceChatPipeline 喚醒詞模式保留近 2 分鐘旁聽脈絡，並可�
     voice: fakeVoice,
     replier: {
       async reply(_ch, _text, _speaker, opts) {
-        capturedExtraPrompts.push(opts?.extraSystemPrompt);
+        const extra = opts?.extraSystemPrompt;
+        capturedExtraPrompts.push(typeof extra === "string" ? [extra] : (extra ?? []));
+        cleanedReplies.push(opts?.onRawReply?.("[NICK] 你也別難過啦"));
         return "拍拍你啦";
       },
       resetChannel: () => undefined,
@@ -945,8 +1064,9 @@ test("VoiceChatPipeline 喚醒詞模式保留近 2 分鐘旁聽脈絡，並可�
     endedAt: 1200,
   });
   assert.equal(capturedExtraPrompts.length, 1);
-  assert.match(capturedExtraPrompts[0] ?? "", /NICK：欸我剛剛抽卡大保底才中/);
-  assert.match(capturedExtraPrompts[0] ?? "", /小明：你好非喔哈哈/);
+  assert.match(ambientBlock(capturedExtraPrompts[0]), /NICK：欸我剛剛抽卡大保底才中/);
+  assert.match(ambientBlock(capturedExtraPrompts[0]), /小明：你好非喔哈哈/);
+  assert.equal(cleanedReplies[0], "NICK 你也別難過啦", "旁聽背景中的發話者名字也應能被拆除方括號");
 
   // 清除後不再殘留舊旁聽
   await pipeline.handleSpeechSegment({
@@ -971,5 +1091,120 @@ test("VoiceChatPipeline 喚醒詞模式保留近 2 分鐘旁聽脈絡，並可�
     endedAt: 2300,
   });
   assert.equal(capturedExtraPrompts.length, 2);
-  assert.equal(capturedExtraPrompts[1], undefined);
+  assert.equal(ambientBlock(capturedExtraPrompts[1]), "", "清除後不應再附旁聽背景");
+  assert.match(capturedExtraPrompts[1]?.at(-1) ?? "", /語音頻道對話中/, "仍應附上語音回覆風格指示");
+});
+
+test("VoiceChatPipeline 搭配真實 ChatEngine：多人發言分段送出，方括號名字在 TTS 與短期歷史前即被清除", async () => {
+  const completerCalls: ChatMessage[][] = [];
+  const engine = new ChatEngine({
+    persona: "你是大肥魚",
+    completer: {
+      async complete(messages: ChatMessage[]) {
+        completerCalls.push(messages);
+        return completerCalls.length === 1 ? "[NICK] 早～[小明] 你也早" : "好喔";
+      },
+    },
+    contextTokens: 4000,
+    maxOutputTokens: 200,
+    historyMaxMessages: 20,
+    queueMaxPending: 10,
+  });
+  const ttsInputs: string[] = [];
+  let activeCount = 1;
+  const fakeVoice: VoiceController = {
+    async join() {
+      return { channelName: "房", testTonePlayed: false };
+    },
+    leave: () => true,
+    stopPlayback: () => true,
+    playTestTone: () => true,
+    playPcmAndWait: async () => true,
+    getStatus: () => null,
+    getActiveSpeakerCount: () => activeCount,
+    handleBotVoiceStateUpdate: () => undefined,
+    destroyAll: () => undefined,
+  };
+  const scripts = ["早安", "早啊大肥魚", "再來一句"];
+  let idx = 0;
+  const pipeline = new VoiceChatPipeline({
+    voice: fakeVoice,
+    replier: engine,
+    asr: {
+      name: "fake-asr",
+      async transcribe() {
+        return scripts[idx++] ?? "";
+      },
+    },
+    tts: {
+      name: "fake-tts",
+      defaultVoice: "zh-TW-HsiaoYuNeural",
+      async synthesizeToPcm48k(text) {
+        ttsInputs.push(text);
+        return Buffer.from(text, "utf8");
+      },
+    },
+    multiSpeakerCoalesceMs: 500,
+    onLog: () => undefined,
+  });
+
+  const pcm = generateTestTonePcm(300, 0.2);
+  // 暱稱自帶方括號的 [NICK] 先開口，小明還在講話所以先暫緩合併
+  await pipeline.handleSpeechSegment({
+    guildId: "g1",
+    channelId: "vc1",
+    userId: "u1",
+    speaker: "[NICK]",
+    pcm48kStereo: pcm,
+    durationMs: 300,
+    startedAt: 100,
+    endedAt: 400,
+  });
+  assert.equal(completerCalls.length, 0);
+  activeCount = 0;
+  await pipeline.handleSpeechSegment({
+    guildId: "g1",
+    channelId: "vc1",
+    userId: "u2",
+    speaker: "小明",
+    pcm48kStereo: pcm,
+    durationMs: 300,
+    startedAt: 200,
+    endedAt: 500,
+  });
+
+  assert.equal(completerCalls.length, 1);
+  const first = completerCalls[0]!;
+  assert.match(first[0]!.content, /語音頻道多人對話中.*直接用名字稱呼對方/);
+  assert.deepEqual(
+    first.slice(1).map((m) => [m.role, m.content]),
+    [
+      ["user", "NICK：早安"],
+      ["user", "小明：早啊大肥魚"],
+    ],
+  );
+  assert.equal(ttsInputs.join(""), "NICK 早～小明 你也早");
+
+  // 下一輪送出的短期歷史中，助理回覆已是清除方括號後的版本
+  await pipeline.handleSpeechSegment({
+    guildId: "g1",
+    channelId: "vc1",
+    userId: "u1",
+    speaker: "[NICK]",
+    pcm48kStereo: pcm,
+    durationMs: 300,
+    startedAt: 1000,
+    endedAt: 1300,
+  });
+  assert.equal(completerCalls.length, 2);
+  const second = completerCalls[1]!;
+  assert.deepEqual(
+    second.slice(1).map((m) => [m.role, m.content]),
+    [
+      ["user", "NICK：早安"],
+      ["user", "小明：早啊大肥魚"],
+      ["assistant", "NICK 早～小明 你也早"],
+      ["user", "NICK：再來一句"],
+    ],
+  );
 });

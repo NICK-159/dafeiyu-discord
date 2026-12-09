@@ -1,5 +1,5 @@
 import type { AsrProvider } from "./asr.js";
-import type { Replier } from "../core/chat.js";
+import { sanitizeSpeaker, type Replier } from "../core/chat.js";
 import type { VoiceTextBridgeContext } from "../discord/liveness.js";
 import type { OverlayUpdate } from "../live2d/overlay.js";
 import {
@@ -16,10 +16,14 @@ const DEFAULT_AMBIENT_TTL_MS = 2 * 60 * 1000;
 const MAX_AMBIENT_ENTRIES = 6;
 const MAX_PENDING_UTTERANCES = 8;
 
+// 語音回覆風格指示：附加在 system prompt 最尾端（不放進使用者訊息，避免模型把它當成對話內容複誦）。
 const VOICE_STYLE_PREFIX =
-  "（語音頻道對話中，請用 1 到 2 句自然台灣口語直接回答，不超過 80 字，不要條列、不要附網址，也不要複誦對方台詞或加上 [名字：...] 標記）";
+  "（語音頻道對話中，請用 1 到 2 句自然台灣口語簡短直接回答，不超過 80 字，不要條列、不要附網址）";
 const VOICE_MULTI_STYLE_PREFIX =
-  "（語音頻道多人對話中，請一次自然回應大家剛才說的話，用 1 到 3 句台灣口語簡短回答，不超過 100 字，點出名字讓大家知道你在回誰，不要條列、不要附網址，也不要加上 [名字：...] 標記）";
+  "（語音頻道多人對話中，請一次自然回應大家剛才說的話，用 1 到 3 句台灣口語簡短回答，不超過 100 字，直接用名字稱呼對方，讓大家知道你在回誰，不要條列、不要附網址）";
+
+/** 大肥魚自己的名字（含簡體寫法）；語音回覆中單獨以方括號標出時整段移除。 */
+export const VOICE_BOT_NAMES: readonly string[] = ["大肥魚", "大肥鱼"];
 
 export const DEFAULT_VOICE_INTERRUPT_WORDS: readonly string[] = [
   "大肥魚",
@@ -80,8 +84,18 @@ export interface VoiceUtterance {
 
 export interface FormattedVoiceBatch {
   channelId: string;
+  /** 日誌用的發話者摘要（超過 3 人時以「等」省略）。 */
   speakerLabel: string;
+  /** 純發言內容（不含風格指示）；單人時為各片段以「，」串接的文字，多人時為「名字：內容」逐行。 */
   userPrompt: string;
+  /** 傳給 replier 的發話者（已經 voiceSpeakerName 整理）；多人時為 undefined，改由 userTurns 每段自帶「名字：」標示。 */
+  replySpeaker: string | undefined;
+  /** 多人時一段發言一則使用者訊息（同一人連續發言以「，」合併）；單人時為 undefined。 */
+  userTurns: string[] | undefined;
+  /** 附加在 system prompt 最尾端的語音回覆風格指示。 */
+  styleInstruction: string;
+  /** 本批所有發話者經 voiceSpeakerName 整理後的完整名單（不省略），供清除回覆中的方括號名字。 */
+  speakerNames: string[];
   /** 傳給 OBS 字幕的發話者前綴（多人合併時為空字串，改由 overlayUserText 一人一行標示名字，避免重複）。 */
   overlaySpeaker: string;
   overlayUserText: string;
@@ -101,12 +115,22 @@ export function formatVoiceBatchPrompt(utterances: readonly VoiceUtterance[]): F
   const channelId = sorted[sorted.length - 1]!.channelId;
   const maxAsrMs = sorted.reduce((acc, u) => Math.max(acc, u.asrMs), 0);
 
+  const speakerNames: string[] = [];
+  for (const item of sorted) {
+    const name = voiceSpeakerName(item.speaker);
+    if (name && !speakerNames.includes(name)) speakerNames.push(name);
+  }
+
   if (sorted.length === 1) {
     const only = sorted[0]!;
     return {
       channelId,
       speakerLabel: only.speaker,
-      userPrompt: `${VOICE_STYLE_PREFIX}\n${only.text}`,
+      userPrompt: only.text,
+      replySpeaker: speakerNames[0],
+      userTurns: undefined,
+      styleInstruction: VOICE_STYLE_PREFIX,
+      speakerNames,
       overlaySpeaker: only.speaker,
       overlayUserText: only.text,
       logUserText: only.text,
@@ -125,10 +149,25 @@ export function formatVoiceBatchPrompt(utterances: readonly VoiceUtterance[]): F
       ? uniqueSpeakers.join("、")
       : `${uniqueSpeakers.slice(0, 3).join("、")}等`;
 
-  const lines = sorted.map((u) => `[${u.speaker}]: ${u.text}`);
-  const combinedText = lines.join("\n");
   const isMultiUser = userIds.size > 1;
-  const prefix = isMultiUser ? VOICE_MULTI_STYLE_PREFIX : VOICE_STYLE_PREFIX;
+  // 多人：一段發言一則使用者訊息（同一人連續說的片段合併），每段以「名字：」標示、不加方括號
+  const merged: Array<{ userId: string; speaker: string; texts: string[] }> = [];
+  for (const item of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && last.userId === item.userId) {
+      last.texts.push(item.text);
+    } else {
+      merged.push({ userId: item.userId, speaker: item.speaker, texts: [item.text] });
+    }
+  }
+  const userTurns = isMultiUser
+    ? merged.map((turn) => {
+        const name = voiceSpeakerName(turn.speaker);
+        const text = turn.texts.join("，");
+        return name ? `${name}：${text}` : text;
+      })
+    : undefined;
+  const combinedText = userTurns ? userTurns.join("\n") : sorted.map((u) => u.text).join("，");
 
   let overlaySpeaker: string;
   let overlayUserText: string;
@@ -153,7 +192,11 @@ export function formatVoiceBatchPrompt(utterances: readonly VoiceUtterance[]): F
   return {
     channelId,
     speakerLabel,
-    userPrompt: `${prefix}\n${combinedText}`,
+    userPrompt: combinedText,
+    replySpeaker: isMultiUser ? undefined : speakerNames[0],
+    userTurns,
+    styleInstruction: isMultiUser ? VOICE_MULTI_STYLE_PREFIX : VOICE_STYLE_PREFIX,
+    speakerNames,
     overlaySpeaker,
     overlayUserText,
     logUserText,
@@ -161,6 +204,106 @@ export function formatVoiceBatchPrompt(utterances: readonly VoiceUtterance[]): F
     userIds,
     maxAsrMs,
   };
+}
+
+const RESERVED_BRACKET_TAGS = new Set(["ja", "en", "zh", "live2d", "mood", "react", "followup"]);
+const RESERVED_BRACKET_TAG_RE = /^\/?(?:ja|en|zh|live2d|mood|react|followup)(?:$|[\s:：])/i;
+const SPEAKER_BRACKET_RE = /\[([^[\]\r\n]{1,120})\]|［([^［］\r\n]{1,120})］|【([^【】\r\n]{1,120})】/g;
+const NAME_LIST_SEPARATOR_RE = /[、,，]/;
+const AFTER_NAME_SEPARATOR_RE = /^[\s:：,，、]/;
+const NAME_BRACKET_CHARS_RE = /[[\]［］【】]+/g;
+
+/**
+ * 語音模式使用的發話者名字：先把暱稱中的方括號換成空白並合併多餘空白，再交給 sanitizeSpeaker，
+ * 確保送進模型的「名字：」標示不會自帶方括號，也能與回覆中的方括號名字比對。
+ */
+export function voiceSpeakerName(speaker: string): string {
+  return sanitizeSpeaker(speaker.replace(NAME_BRACKET_CHARS_RE, " ").replace(/\s+/g, " "));
+}
+
+type BracketAction = { kind: "keep" } | { kind: "replace"; text: string } | { kind: "remove" };
+
+/**
+ * 清除語音回覆中模型偶發加上的方括號發話者名字（支援 []、［］、【】）：
+ * - 括號內只有已知名字（以「、」「,」「，」分隔）→ 拆掉括號留下名字並以「、」串接；只剩大肥魚自己則整段移除。
+ * - 括號內以已知名字開頭、接著冒號／空白／逗號與其他文字（複誦台詞或情境摘要）→ 整段移除。
+ * - 語系、Live2D、心情、反應與追問等保留標記、Markdown 連結 `[..](..)` 與未知括號（如 `[笑]`）一律不動。
+ * 名字比對不分大小寫；botNames（預設為大肥魚自己的名字）一律視為已知名字，呼叫端只需傳入其他人名。
+ * 清除後若只剩空白則回傳原文。
+ * 已知限制：本函式在繁體轉換（OpenCC）之前執行，模型若把名字寫成與名單不同的簡繁字形（例如名單為「小華」、回覆寫「小华」）則不會被比對到。
+ */
+export function unwrapSpeakerBrackets(
+  text: string,
+  knownNames: readonly string[],
+  botNames: readonly string[] = VOICE_BOT_NAMES,
+): string {
+  const botSet = new Set(botNames.map((name) => name.trim().toLowerCase()).filter(Boolean));
+  // 與語系／Live2D 等保留標記同名的名字一律忽略，避免誤傷 [ja]…[/ja] 之類標記
+  const known = new Set<string>();
+  for (const raw of [...knownNames, ...botNames]) {
+    const lower = raw.trim().toLowerCase();
+    if (lower && !RESERVED_BRACKET_TAGS.has(lower)) known.add(lower);
+  }
+  if (known.size === 0) return text;
+
+  const classify = (inner: string): BracketAction => {
+    if (!inner || RESERVED_BRACKET_TAG_RE.test(inner)) return { kind: "keep" };
+    const parts = inner
+      .split(NAME_LIST_SEPARATOR_RE)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    if (parts.length > 0 && parts.every((part) => known.has(part.toLowerCase()))) {
+      const speakers = parts.filter((part) => !botSet.has(part.toLowerCase()));
+      return speakers.length > 0 ? { kind: "replace", text: speakers.join("、") } : { kind: "remove" };
+    }
+    const lowerInner = inner.toLowerCase();
+    for (const name of known) {
+      if (!lowerInner.startsWith(name)) continue;
+      const rest = lowerInner.slice(name.length);
+      if (rest.trim() && AFTER_NAME_SEPARATOR_RE.test(rest)) return { kind: "remove" };
+    }
+    return { kind: "keep" };
+  };
+
+  // 逐段重組：只處理被判定的括號，其餘原文照搬，不使用任何可能與輸入衝突的佔位字元
+  let result = "";
+  let cursor = 0;
+  let changed = false;
+  for (const match of text.matchAll(SPEAKER_BRACKET_RE)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (start < cursor || text[end] === "(") continue;
+    const action = classify((match[1] ?? match[2] ?? match[3] ?? "").trim());
+    if (action.kind === "keep") continue;
+
+    changed = true;
+    result += text.slice(cursor, start);
+    cursor = end;
+    if (action.kind === "replace") {
+      result += action.text;
+      continue;
+    }
+
+    // 整段移除：處理前後空白，避免殘留空行或多餘空格
+    const trimmedResult = result.replace(/[ \t]+$/, "");
+    const hadSpaceBefore = trimmedResult.length !== result.length;
+    result = trimmedResult;
+    while (cursor < text.length && (text[cursor] === " " || text[cursor] === "\t")) cursor += 1;
+    const atLineStart = result === "" || result.endsWith("\n");
+    const atLineEnd = cursor >= text.length || text[cursor] === "\n" || text[cursor] === "\r";
+    if (atLineStart) {
+      // 獨佔一行：連同換行一起拿掉；位於行首：連同後方空白拿掉
+      if (text.startsWith("\r\n", cursor)) cursor += 2;
+      else if (text[cursor] === "\n") cursor += 1;
+    } else if (hadSpaceBefore && !atLineEnd) {
+      // 位於行中：前方原有空白只保留一個（避免「！ 我」多出空格）
+      result += " ";
+    }
+  }
+  if (!changed) return text;
+  result += text.slice(cursor);
+  const cleaned = result.replace(/^\s+/, "");
+  return cleaned.trim() ? cleaned : text;
 }
 
 export interface VoiceChatPipelineOptions {
@@ -286,17 +429,21 @@ export class VoiceChatPipeline {
     }
   }
 
-  private consumeAmbientNote(state: GuildTurnState): string | undefined {
+  /** 取出並清空旁聽暫存，回傳背景段落與其中出現的發話者名字（供清除回覆中的方括號名字）。 */
+  private consumeAmbientNote(state: GuildTurnState): { note: string; speakers: string[] } | undefined {
     const now = this.now();
     this.pruneAmbient(state, now);
     if (state.ambient.length === 0) return undefined;
     const sorted = [...state.ambient].sort((a, b) => a.startedAt - b.startedAt);
     state.ambient = [];
-    const lines = sorted.map((item) => `- ${item.speaker}：${item.text}`);
-    return (
-      "【剛才語音頻道大家聊到的背景（僅供銜接話題，未對你說的話不必逐句回應）】\n" +
-      lines.join("\n")
-    );
+    const named = sorted.map((item) => ({ name: voiceSpeakerName(item.speaker), text: item.text }));
+    const lines = named.map((item) => (item.name ? `- ${item.name}：${item.text}` : `- ${item.text}`));
+    return {
+      note:
+        "【剛才語音頻道大家聊到的背景（僅供銜接話題，未對你說的話不必逐句回應）】\n" +
+        lines.join("\n"),
+      speakers: named.map((item) => item.name).filter(Boolean),
+    };
   }
 
   private enqueuePending(state: GuildTurnState, utterance: VoiceUtterance): void {
@@ -467,25 +614,32 @@ export class VoiceChatPipeline {
     let taggedAnswer: string | undefined;
     try {
       const guildPersonaSection = this.options.getGuildPersonaSection?.(guildId);
-      const ambientNote = this.consumeAmbientNote(state);
+      const ambient = this.consumeAmbientNote(state);
       const textBridge = this.options.getRecentTextContext?.(guildId, batch.combinedText) ?? {};
-      const extraSystemPrompt =
-        [
-          guildPersonaSection,
-          ambientNote,
-          textBridge.systemNote,
-          this.options.getActivityContext?.(guildId, batch.channelId),
-          useFishRvcLangTags ? SPEECH_LANG_TAG_PROMPT_SECTION : undefined,
-        ]
-          .filter(Boolean)
-          .join("\n\n") || undefined;
+      // 各段獨立計算預算；語音回覆風格指示固定放在最後，緊貼生成位置
+      const extraSystemPrompt = [
+        guildPersonaSection,
+        ambient?.note,
+        textBridge.systemNote,
+        this.options.getActivityContext?.(guildId, batch.channelId),
+        useFishRvcLangTags ? SPEECH_LANG_TAG_PROMPT_SECTION : undefined,
+        batch.styleInstruction,
+      ].filter((part): part is string => Boolean(part));
+      // 本輪模型看得到的人名：發話者、旁聽背景與文字頻道銜接的作者（大肥魚自己的名字由 unwrapSpeakerBrackets 預設加入）
+      const knownNames = [
+        ...batch.speakerNames,
+        ...(ambient?.speakers ?? []),
+        ...(textBridge.speakers ?? []).map(voiceSpeakerName),
+      ];
       answer = await replier.reply(
         `voice:${batch.channelId}`,
         batch.userPrompt,
-        batch.speakerLabel,
+        batch.replySpeaker,
         {
           priority: "high",
-          ...(extraSystemPrompt ? { extraSystemPrompt } : {}),
+          extraSystemPrompt,
+          ...(batch.userTurns ? { userTurns: batch.userTurns } : {}),
+          onRawReply: (raw) => unwrapSpeakerBrackets(raw, knownNames),
           ...(textBridge.images && textBridge.images.length > 0 ? { images: textBridge.images } : {}),
           ...(useFishRvcLangTags
             ? {

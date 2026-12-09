@@ -550,6 +550,8 @@ const VOICE_IMAGE_REF_RE = /圖|照片|截圖|畫面|這張|那張|上面|看看
 export interface VoiceTextBridgeContext {
   systemNote?: string;
   images?: readonly ImageInput[];
+  /** systemNote 中出現的文字頻道發話者名字（供語音回覆清除方括號名字）。 */
+  speakers?: readonly string[];
 }
 
 interface GuildTextBridgeEntry {
@@ -646,7 +648,9 @@ export class RecentGuildTextBridge {
     }
 
     const lines: string[] = [];
+    const speakers = new Set<string>();
     for (const t of entry.turns) {
+      speakers.add(t.speaker);
       const part = t.replyText
         ? `- ${t.speaker}：「${t.userText}」→ 大肥魚：「${t.replyText}」`
         : `- ${t.speaker}：「${t.userText}」`;
@@ -656,6 +660,7 @@ export class RecentGuildTextBridge {
     let attachedImages: readonly ImageInput[] | undefined;
     if (entry.lastImages && voiceMentionsImage(voiceText)) {
       attachedImages = entry.lastImages.images;
+      speakers.add(entry.lastImages.speaker);
       const cap = entry.lastImages.caption ? `（附言：「${entry.lastImages.caption}」）` : "";
       lines.push(
         `- ${entry.lastImages.speaker} 剛在文字頻道貼了 ${attachedImages.length} 張圖片${cap}，已隨本輪附上供你直接查看回答。`,
@@ -673,6 +678,7 @@ export class RecentGuildTextBridge {
         ...lines,
       ].join("\n"),
       ...(attachedImages ? { images: attachedImages } : {}),
+      speakers: [...speakers],
     };
   }
 }

@@ -297,6 +297,72 @@ test("stripLeakedSpeakerEcho 剝除開頭複誦發話者的方括號標籤且不
   assert.equal(formattedObserved, "早啊～有沒有吃早餐？");
 });
 
+test("ChatEngine：extraSystemPrompt 陣列各段獨立計算預算，過長段落略過但保留後續小段落並維持順序", async () => {
+  const completer = new FakeCompleter(() => "好");
+  const engine = makeEngine(completer);
+  await engine.reply("c1", "哈囉", "NICK", {
+    extraSystemPrompt: ["第一段補充", "長".repeat(400), "  ", "最後的風格指示"],
+  });
+  const system = completer.calls[0]![0]!;
+  assert.equal(system.role, "system");
+  assert.ok(!system.content.includes("長長長長"), "過長段落應被略過");
+  assert.match(system.content, /第一段補充\n\n最後的風格指示$/);
+
+  // 字串寫法維持原行為
+  await engine.reply("c2", "哈囉", undefined, { extraSystemPrompt: "  單一補充  " });
+  assert.match(completer.calls[1]![0]!.content, /\n\n單一補充$/);
+});
+
+test("ChatEngine：userTurns 每段各自成為使用者訊息、不加發話者前綴並全部寫入短期歷史", async () => {
+  const completer = new FakeCompleter(() => "NICK、小明早安～");
+  const engine = makeEngine(completer);
+  const reply = await engine.reply("voice:1", "忽略的合併文字", undefined, {
+    userTurns: ["NICK：早安", "  ", "小明：早啊大肥魚"],
+  });
+  assert.equal(reply, "NICK、小明早安～");
+  const first = completer.calls[0]!;
+  assert.deepEqual(
+    first.slice(1).map((m) => [m.role, m.content]),
+    [
+      ["user", "NICK：早安"],
+      ["user", "小明：早啊大肥魚"],
+    ],
+  );
+  assert.ok(!first.some((m) => m.content.includes("忽略的合併文字")));
+
+  await engine.reply("voice:1", "下一句", "NICK");
+  const second = completer.calls[1]!;
+  assert.deepEqual(
+    second.slice(1).map((m) => [m.role, m.content]),
+    [
+      ["user", "NICK：早安"],
+      ["user", "小明：早啊大肥魚"],
+      ["assistant", "NICK、小明早安～"],
+      ["user", "NICK：下一句"],
+    ],
+  );
+});
+
+test("ChatEngine：userTurns 超出本次訊息預算時先整段丟棄最舊發言，最後一段過長才截斷", async () => {
+  const completer = new FakeCompleter(() => "好");
+  const engine = makeEngine(completer);
+  const turns = ["甲：" + "一".repeat(60), "乙：" + "二".repeat(60), "丙：" + "三".repeat(60)];
+  await engine.reply("c1", "", undefined, { userTurns: turns });
+  const call = completer.calls[0]!;
+  const userMessages = call.filter((m) => m.role === "user").map((m) => m.content);
+  assert.ok(userMessages.length >= 1 && userMessages.length < turns.length, "應丟棄部分舊發言");
+  assert.deepEqual(userMessages, turns.slice(turns.length - userMessages.length), "保留的是最新且完整的發言");
+  const total = call.reduce((sum, m) => sum + estimateMessageTokens(m.content), 0);
+  assert.ok(total <= 1000 - 200 - 128);
+
+  await engine.reply("c2", "", undefined, { userTurns: ["甲：短短一句", "乙：" + "長".repeat(5000)] });
+  const longCall = completer.calls[1]!;
+  const longUsers = longCall.filter((m) => m.role === "user");
+  assert.equal(longUsers.length, 1, "最後一段單獨過長時只保留截斷後的最後一段");
+  assert.match(longUsers[0]!.content, /^乙：長+$/);
+  assert.ok(longUsers[0]!.content.length < 5000);
+});
+
 const clientConfig = {
   apiUrl: "https://llm.example.test/v1/chat/completions",
   model: "test-model",
