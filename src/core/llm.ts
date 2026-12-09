@@ -149,6 +149,16 @@ function isAbortLike(error: unknown): boolean {
   return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
 }
 
+/** 連線被對端關閉或重設時的錯誤代碼：通常是閒置連線已被伺服器或中間代理關掉。 */
+const CONNECTION_CLOSED_CODES = new Set(["UND_ERR_SOCKET", "ECONNRESET", "EPIPE"]);
+
+/** 只認 error.cause.code；沒有 cause 的錯誤、逾時與中止都不算。 */
+function isConnectionClosedError(error: unknown): boolean {
+  if (!(error instanceof Error) || isAbortLike(error)) return false;
+  const code = (error.cause as { code?: unknown } | null | undefined)?.code;
+  return typeof code === "string" && CONNECTION_CLOSED_CODES.has(code);
+}
+
 function toLlmError(error: unknown, fallback: "network" | "invalid_response", timeoutMs: number): LlmError {
   if (isAbortLike(error)) {
     return new LlmError("timeout", `模型 API 在 ${timeoutMs} 毫秒內沒有完成回應`, { cause: error });
@@ -264,14 +274,24 @@ export class ChatCompletionsClient implements ChatCompleter {
       body.tool_choice = "auto";
     }
 
-    let response: Response;
-    try {
-      response = await this.fetchImpl(this.config.apiUrl, {
+    const send = (): Promise<Response> =>
+      this.fetchImpl(this.config.apiUrl, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
         signal,
       });
+
+    let response: Response;
+    try {
+      try {
+        response = await send();
+      } catch (error) {
+        // 長時間保持的閒置連線可能已被對端關閉，送出時才發現；換新連線重試一次。
+        // 沿用同一個 signal，總逾時不變。
+        if (!isConnectionClosedError(error) || signal.aborted) throw error;
+        response = await send();
+      }
     } catch (error) {
       throw toLlmError(error, "network", timeoutMs);
     }

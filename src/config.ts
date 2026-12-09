@@ -25,6 +25,8 @@ export interface LlmConfig {
   /** 選填；設定時以 Bearer 認證送出。 */
   apiKey: string | undefined;
   timeoutMs: number;
+  /** LLM 連線池的閒置連線保持時間（毫秒）。 */
+  keepAliveMs: number;
   maxOutputTokens: number;
   temperature: number;
   contextTokens: number;
@@ -688,6 +690,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
       model,
       apiKey: env.LLM_API_KEY?.trim() || undefined,
       timeoutMs: readInt(env, "LLM_TIMEOUT_MS", 60000, 1000, 600000),
+      keepAliveMs: readInt(env, "LLM_KEEPALIVE_MS", 600000, 1000, 3600000),
       maxOutputTokens,
       temperature: readFloat(env, "LLM_TEMPERATURE", 0.8, 0, 2),
       contextTokens,

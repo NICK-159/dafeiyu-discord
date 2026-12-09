@@ -379,6 +379,13 @@ test("loadAppConfig 預設值與驗證", () => {
   assert.throws(() => loadAppConfig({ ...LLM_ENV, LLM_REASONING_EFFORT: "minimal" }), /LLM_REASONING_EFFORT/);
 
   assert.throws(() => loadAppConfig({ ...LLM_ENV, LLM_TIMEOUT_MS: "abc" }), /LLM_TIMEOUT_MS/);
+
+  assert.equal(config.llm.keepAliveMs, 600000);
+  assert.equal(loadAppConfig({ ...LLM_ENV, LLM_KEEPALIVE_MS: "1000" }).llm.keepAliveMs, 1000);
+  assert.equal(loadAppConfig({ ...LLM_ENV, LLM_KEEPALIVE_MS: "3600000" }).llm.keepAliveMs, 3600000);
+  assert.throws(() => loadAppConfig({ ...LLM_ENV, LLM_KEEPALIVE_MS: "999" }), /LLM_KEEPALIVE_MS/);
+  assert.throws(() => loadAppConfig({ ...LLM_ENV, LLM_KEEPALIVE_MS: "3600001" }), /LLM_KEEPALIVE_MS/);
+  assert.throws(() => loadAppConfig({ ...LLM_ENV, LLM_KEEPALIVE_MS: "abc" }), /LLM_KEEPALIVE_MS/);
   assert.throws(() => loadAppConfig({ ...LLM_ENV, LLM_API_URL: "ftp://x" }), /LLM_API_URL/);
   assert.throws(() => loadAppConfig({ ...LLM_ENV, LLM_API_URL: "not a url" }), /LLM_API_URL/);
   assert.throws(

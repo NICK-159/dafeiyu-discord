@@ -9,6 +9,7 @@ import {
   loadPersona,
 } from "./config.js";
 import { ChatCompletionsClient, createAuxiliaryLlmConfig } from "./core/llm.js";
+import { createKeepAliveFetch, type KeepAliveFetch } from "./core/keepAliveFetch.js";
 import { GuildPersonaStore } from "./discord/guild-persona.js";
 import { getChannelActivityContext } from "./discord/activity.js";
 import {
@@ -22,15 +23,22 @@ import {
 import { createToolsFromConfig } from "./tools/tools.js";
 import { toTraditionalTaiwan } from "./core/traditional.js";
 
+/** LLM 專用連線池；放在模組層，讓啟動失敗的收尾也能關閉。 */
+let llmPool: KeepAliveFetch | undefined;
+
 async function main(): Promise<void> {
   loadEnv();
   const cliMode = process.argv.slice(2).includes("--cli");
 
   const config = loadAppConfig();
   const persona = await loadPersona(config.personaPath);
-  const completer = new ChatCompletionsClient(config.llm);
+  // 主對話與背景輔助任務共用同一個 LLM 連線池，閒置連線保持 LLM_KEEPALIVE_MS。
+  const pool = createKeepAliveFetch(config.llm.keepAliveMs);
+  llmPool = pool;
+  const completer = new ChatCompletionsClient(config.llm, pool.fetchImpl);
   const auxCompleter = new ChatCompletionsClient(
     createAuxiliaryLlmConfig(config.llm, config.llm.auxReasoningEffort),
+    pool.fetchImpl,
   );
   const formatText = config.convertToTraditional ? toTraditionalTaiwan : undefined;
   const tools = createToolsFromConfig(config.tools, {
@@ -198,6 +206,7 @@ async function main(): Promise<void> {
       autoMemory?.stop();
       rl.close();
       db?.close();
+      await pool.close().catch(() => undefined);
     }
     return;
   }
@@ -510,7 +519,7 @@ async function main(): Promise<void> {
     autoMemory?.stop();
     const ttsCleanup = ttsProvider?.close ? ttsProvider.close().catch(() => undefined) : Promise.resolve();
     const vtsCleanup = vts ? vts.shutdown().catch(() => vts.close()) : Promise.resolve();
-    Promise.allSettled([activityCleanup, ttsCleanup, vtsCleanup, client.destroy()])
+    Promise.allSettled([activityCleanup, ttsCleanup, vtsCleanup, client.destroy(), pool.close()])
       .finally(() => {
         db?.close();
         process.exit(0);
@@ -527,4 +536,6 @@ main().catch((error: unknown) => {
     console.error("啟動失敗：", error instanceof Error ? error.message : error);
   }
   process.exitCode = 1;
+  // 啟動失敗時關閉 LLM 連線池，避免殘留連線讓程序無法結束。
+  void llmPool?.close().catch(() => undefined);
 });

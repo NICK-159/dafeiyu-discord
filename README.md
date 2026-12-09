@@ -50,6 +50,7 @@ cp .env.example .env
 | `LLM_CONTEXT_TOKENS` | 模型一次能處理的文字總量，包含角色設定、對話與回答；依模型設定填寫 | `4096` |
 | `LLM_MAX_OUTPUT_TOKENS` | 每次回答的長度上限，不可超過 `LLM_CONTEXT_TOKENS` 的一半 | `512` |
 | `LLM_TIMEOUT_MS` | API 逾時（毫秒） | `60000` |
+| `LLM_KEEPALIVE_MS` | 模型 API 閒置連線的保持時間（毫秒，`1000`～`3600000`）；保持連線可省去每輪對話重新握手的延遲，連線若已被對端關閉會自動重試一次 | `600000`（10 分鐘） |
 | `LLM_TEMPERATURE` | 取樣溫度 | `0.8` |
 | `LLM_REASONING_EFFORT` | 選填，主對話思考強度（`none`、`low`、`medium`、`high`） | 留空（由模型服務決定） |
 | `LLM_AUX_REASONING_EFFORT` | 選填，背景輔助任務（記憶整理、RAG 判斷、頻道小日記）思考強度（`none`、`low`、`medium`、`high`） | 留空（主對話有開思考時自動用 `none`） |

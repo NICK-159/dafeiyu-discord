@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import test from "node:test";
 import {
   ChannelHistories,
@@ -15,6 +17,7 @@ import {
   stripReasoning,
   type ChatMessage,
 } from "../src/core/llm.js";
+import { createKeepAliveFetch } from "../src/core/keepAliveFetch.js";
 import { loadAppConfig } from "../src/config.js";
 import {
   estimateMessageTokens,
@@ -539,6 +542,145 @@ test("ChatCompletionsClient：逾時", async () => {
     client.complete([]),
     (error: unknown) => error instanceof LlmError && error.kind === "timeout",
   );
+});
+
+const okBody = { choices: [{ message: { content: "好" } }] };
+const socketError = (code: string): TypeError =>
+  new TypeError("fetch failed", { cause: Object.assign(new Error("other side closed"), { code }) });
+
+test("ChatCompletionsClient：連線被對端關閉時重試一次並沿用同一個 signal", async () => {
+  for (const code of ["UND_ERR_SOCKET", "ECONNRESET", "EPIPE"]) {
+    const signals: Array<AbortSignal | null | undefined> = [];
+    const client = new ChatCompletionsClient(
+      clientConfig,
+      asFetch(async (_url, init) => {
+        signals.push(init.signal);
+        if (signals.length === 1) throw socketError(code);
+        return jsonResponse(okBody);
+      }),
+    );
+    assert.equal(await client.complete([]), "好");
+    assert.equal(signals.length, 2);
+    assert.ok(signals[0] instanceof AbortSignal);
+    assert.equal(signals[0], signals[1]);
+  }
+});
+
+test("ChatCompletionsClient：連續兩次連線被關閉只重試一次，丟出 network 錯誤", async () => {
+  let calls = 0;
+  const client = new ChatCompletionsClient(
+    clientConfig,
+    asFetch(async () => {
+      calls += 1;
+      throw socketError("UND_ERR_SOCKET");
+    }),
+  );
+  await assert.rejects(client.complete([]), (error: unknown) => {
+    assert.ok(error instanceof LlmError);
+    assert.equal(error.kind, "network");
+    assert.equal(error.message, "無法連線到模型 API：fetch failed");
+    return true;
+  });
+  assert.equal(calls, 2);
+});
+
+test("ChatCompletionsClient：沒有 cause 或非連線關閉的錯誤不重試", async () => {
+  const failures: unknown[] = [
+    new TypeError("fetch failed"),
+    new TypeError("fetch failed", { cause: Object.assign(new Error("refused"), { code: "ECONNREFUSED" }) }),
+    new TypeError("fetch failed", { cause: Object.assign(new Error("dns"), { code: "ENOTFOUND" }) }),
+  ];
+  for (const failure of failures) {
+    let calls = 0;
+    const client = new ChatCompletionsClient(
+      clientConfig,
+      asFetch(async () => {
+        calls += 1;
+        throw failure;
+      }),
+    );
+    await assert.rejects(
+      client.complete([]),
+      (error: unknown) => error instanceof LlmError && error.kind === "network",
+    );
+    assert.equal(calls, 1);
+  }
+});
+
+test("ChatCompletionsClient：逾時與 HTTP 錯誤不重試", async () => {
+  let timeoutCalls = 0;
+  const slow = new ChatCompletionsClient(
+    { ...clientConfig, timeoutMs: 30 },
+    asFetch((_url, init) => {
+      timeoutCalls += 1;
+      return new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      });
+    }),
+  );
+  await assert.rejects(
+    slow.complete([]),
+    (error: unknown) => error instanceof LlmError && error.kind === "timeout",
+  );
+  assert.equal(timeoutCalls, 1);
+
+  let httpCalls = 0;
+  const busy = new ChatCompletionsClient(
+    clientConfig,
+    asFetch(async () => {
+      httpCalls += 1;
+      return jsonResponse("伺服器忙碌", 503);
+    }),
+  );
+  await assert.rejects(
+    busy.complete([]),
+    (error: unknown) => error instanceof LlmError && error.kind === "http" && error.status === 503,
+  );
+  assert.equal(httpCalls, 1);
+});
+
+test("ChatCompletionsClient：signal 已中止時不重試連線被關閉的錯誤", async () => {
+  let calls = 0;
+  const client = new ChatCompletionsClient(
+    { ...clientConfig, timeoutMs: 30 },
+    asFetch(async (_url, init) => {
+      calls += 1;
+      await new Promise<void>((resolve) => init.signal?.addEventListener("abort", () => resolve()));
+      throw socketError("ECONNRESET");
+    }),
+  );
+  await assert.rejects(
+    client.complete([]),
+    (error: unknown) => error instanceof LlmError && error.kind === "network",
+  );
+  assert.equal(calls, 1);
+});
+
+test("createKeepAliveFetch：重用閒置連線，close 後連線全部關閉", async () => {
+  const sockets = new Set<unknown>();
+  const server = createServer((req, res) => {
+    sockets.add(req.socket);
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(okBody));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const pool = createKeepAliveFetch(60000);
+  try {
+    const client = new ChatCompletionsClient(
+      { ...clientConfig, apiUrl: `http://127.0.0.1:${port}/v1/chat/completions` },
+      pool.fetchImpl,
+    );
+    assert.equal(await client.complete([]), "好");
+    // 連線在回應讀完後的下一輪事件迴圈才歸還連線池；緊接著送會另開一條。
+    await sleep(10);
+    assert.equal(await client.complete([]), "好");
+    assert.equal(sockets.size, 1);
+  } finally {
+    await pool.close();
+    await pool.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 
 test("ChatCompletionsClient：無效 JSON 與空內容", async () => {
