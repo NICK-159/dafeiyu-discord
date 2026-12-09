@@ -86,12 +86,30 @@ export interface AsrConfig {
   timeoutMs: number;
 }
 
+/** 可設定專屬 Fish Speech 參考音訊的語言（日後要支援其他語言，只需在此陣列加一個元素）。 */
+export const FISH_LANG_REF_LANGUAGES = ["zh", "ja"] as const;
+export type FishLangRefLanguage = (typeof FISH_LANG_REF_LANGUAGES)[number];
+
+/** 單一語言的專屬參考音訊與逐字稿（TTS_FISH_REF_AUDIO_<語言>／TTS_FISH_REF_TEXT_<語言>，須成對設定）。 */
+export interface FishLangRefConfig {
+  lang: FishLangRefLanguage;
+  audioPath: string;
+  textPath: string;
+  /** 是否明確設定了該語言的 TTS_FISH_PITCH_*（音高須隨參考音訊重新量測，未設定時啟動會警告）。 */
+  pitchExplicit: boolean;
+}
+
 export interface FishRvcTtsConfig {
   fishPython: string;
   fishRepo: string;
   fishCheckpointDir: string;
+  /** 預設參考音訊與逐字稿；沒有專屬參考的語言一律使用這一組。 */
   refAudioPath: string;
   refTextPath: string;
+  /** 各語言的專屬參考（選填）；未列出的語言退回預設參考。 */
+  langRefs: FishLangRefConfig[];
+  /** 送進 Fish Speech 前，是否把中文段的台灣語氣詞換成較易唸對的寫法（只影響 TTS 文字）。 */
+  twParticles: boolean;
   rvcEnabled: boolean;
   rvcPython: string;
   rvcRepo: string;
@@ -404,6 +422,25 @@ function loadVoiceConfig(env: Env): VoiceConfig {
       throw new ConfigError("TTS_FISH_DEVICE 只支援 cuda 或 cpu");
     }
 
+    const langRefs: FishLangRefConfig[] = [];
+    for (const lang of FISH_LANG_REF_LANGUAGES) {
+      const suffix = lang.toUpperCase();
+      const audioName = `TTS_FISH_REF_AUDIO_${suffix}`;
+      const textName = `TTS_FISH_REF_TEXT_${suffix}`;
+      const audioRaw = env[audioName]?.trim();
+      const textRaw = env[textName]?.trim();
+      if (!audioRaw && !textRaw) continue;
+      if (!audioRaw || !textRaw) {
+        throw new ConfigError(`${audioName} 與 ${textName} 必須成對設定（或同時留空）`);
+      }
+      langRefs.push({
+        lang,
+        audioPath: resolvePersonaPath(audioRaw),
+        textPath: resolvePersonaPath(textRaw),
+        pitchExplicit: Boolean(env[`TTS_FISH_PITCH_${suffix}`]?.trim()),
+      });
+    }
+
     const fishCompile = readBool(env, "TTS_FISH_COMPILE", false);
     // 首次編譯（無快取）可能需要一分鐘以上；未明確設定啟動逾時時改用上限值。
     const defaultStartupTimeoutMs = fishCompile ? 300000 : 120000;
@@ -415,6 +452,8 @@ function loadVoiceConfig(env: Env): VoiceConfig {
         fishCheckpointDir: resolvePersonaPath(fishCheckpointRaw),
         refAudioPath: resolvePersonaPath(refAudioRaw),
         refTextPath: resolvePersonaPath(refTextRaw),
+        langRefs,
+        twParticles: readBool(env, "TTS_FISH_TW_PARTICLES", false),
         rvcEnabled,
         rvcPython: rvcPythonRaw ? resolvePersonaPath(rvcPythonRaw) : "",
         rvcRepo: rvcRepoRaw ? resolvePersonaPath(rvcRepoRaw) : "",

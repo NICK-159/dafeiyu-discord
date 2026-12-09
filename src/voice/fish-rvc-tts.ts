@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { PROJECT_ROOT, type FishRvcTtsConfig } from "../config.js";
+import { PROJECT_ROOT, type FishLangRefConfig, type FishRvcTtsConfig } from "../config.js";
 import {
   concatPcmSegmentsWithGap,
   segmentMultilingualTts,
@@ -25,6 +25,8 @@ export interface WorkerReadyInfo {
   compiled?: boolean;
   vramAllocatedMb?: number;
   sampleRate?: number;
+  /** Fish worker 已載入專屬參考的語言清單（未設定專屬參考時為空陣列；舊版 worker 無此欄位）。 */
+  langRefs?: string[];
 }
 
 /** 解析 worker 的 ready 訊息；型別不符的欄位一律忽略。 */
@@ -39,6 +41,9 @@ export function parseReadyInfo(parsed: Record<string, unknown>): WorkerReadyInfo
       ? { vramAllocatedMb: parsed.vramAllocatedMb }
       : {}),
     ...(typeof parsed.sampleRate === "number" ? { sampleRate: parsed.sampleRate } : {}),
+    ...(Array.isArray(parsed.langRefs) && parsed.langRefs.every((v) => typeof v === "string")
+      ? { langRefs: parsed.langRefs as string[] }
+      : {}),
   };
 }
 
@@ -51,6 +56,8 @@ export interface WorkerResponse {
   elapsedSeconds?: number;
   vramAllocatedMb?: number;
   sampleRate?: number;
+  /** Fish worker 本次實際使用的參考：語言代碼，或 "default"（預設參考）。 */
+  refLang?: string;
 }
 
 /** 可抽換的常駐 Worker 介面（便於單元測試與真實子程序切換）。 */
@@ -238,8 +245,12 @@ export class NdjsonPythonWorker implements PersistentWorkerClient {
                 ? `（含預熱 ${info.warmupSeconds}s）`
                 : "";
             const compiledNote = info.compiled === true ? "｜已編譯加速" : "";
+            const langRefNote =
+              info.langRefs && info.langRefs.length > 0
+                ? `｜專屬參考：${info.langRefs.join("/")}`
+                : "";
             this.log(
-              `模型已常駐就緒（裝置：${info.device ?? "unknown"}｜載入：${info.loadSeconds ?? "?"}s${warmupNote}${compiledNote}｜PyTorch 顯存：${info.vramAllocatedMb ?? "?"} MB）`,
+              `模型已常駐就緒（裝置：${info.device ?? "unknown"}｜載入：${info.loadSeconds ?? "?"}s${warmupNote}${compiledNote}${langRefNote}｜PyTorch 顯存：${info.vramAllocatedMb ?? "?"} MB）`,
             );
             finishStart(() => resolve(info));
             continue;
@@ -439,8 +450,92 @@ export class NdjsonPythonWorker implements PersistentWorkerClient {
   }
 }
 
-/** 組出 Fish Speech worker 的命令列參數；compile 為 true 時附加 --compile。 */
-export function buildFishWorkerArgs(cfg: FishRvcTtsConfig, refTextFile: string): string[] {
+/** 已備妥（逐字稿已正規化並寫入暫存檔）的語言專屬參考。 */
+export interface PreparedFishLangRef {
+  lang: FishLangRefConfig["lang"];
+  audioPath: string;
+  textFile: string;
+}
+
+export interface PreparedFishReferences {
+  /** 存放正規化逐字稿的暫存目錄；須保留到 worker 關閉後才可刪除。 */
+  dir: string;
+  defaultTextFile: string;
+  langRefs: PreparedFishLangRef[];
+}
+
+function isSamePath(a: string, b: string): boolean {
+  const ra = path.resolve(a);
+  const rb = path.resolve(b);
+  return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
+
+/** 實際生效的語言專屬參考：音檔與逐字稿路徑都與預設參考相同者視為重複，直接略過（該語言沿用預設）。 */
+export function effectiveFishLangRefs(cfg: FishRvcTtsConfig): FishLangRefConfig[] {
+  return cfg.langRefs.filter(
+    (ref) =>
+      !(isSamePath(ref.audioPath, cfg.refAudioPath) && isSamePath(ref.textPath, cfg.refTextPath)),
+  );
+}
+
+/**
+ * 設了語言專屬參考卻沒有明確設定該語言 TTS_FISH_PITCH_* 時的警告訊息（不含任何路徑）。
+ * RVC 音高偏移與參考音訊綁定，換了參考就必須重新量測。
+ */
+export function fishLangRefPitchWarnings(cfg: FishRvcTtsConfig): string[] {
+  return effectiveFishLangRefs(cfg)
+    .filter((ref) => !ref.pitchExplicit)
+    .map((ref) => {
+      const suffix = ref.lang.toUpperCase();
+      return `已設定 ${ref.lang} 專屬參考音訊，但未明確設定 TTS_FISH_PITCH_${suffix}；音高偏移與參考音訊綁定，請依新參考重新量測後設定`;
+    });
+}
+
+/**
+ * 讀取所有參考逐字稿、去除頭尾空白並檢查非空後，重寫到新的暫存目錄：
+ * - 預設參考與中文（zh）專屬參考：轉為簡體（僅送 Fish Speech 用，不改動原始檔案）。
+ * - 日文（ja）專屬參考：原樣寫入，絕不做繁轉簡（會把日文漢字改壞）。
+ * 參考逐字稿一律不套用台灣語氣詞換字。任何讀寫失敗都會清掉暫存目錄後再拋出。
+ */
+export async function prepareFishReferenceFiles(
+  cfg: FishRvcTtsConfig,
+  tmpRoot: string = os.tmpdir(),
+): Promise<PreparedFishReferences> {
+  const dir = await mkdtemp(path.join(tmpRoot, "dafeiyu-fish-ref-"));
+  try {
+    const readTranscript = async (filePath: string, emptyMessage: string): Promise<string> => {
+      const text = (await readFile(filePath, "utf8")).trim();
+      if (!text) throw new Error(emptyMessage);
+      return text;
+    };
+
+    const defaultTextFile = path.join(dir, "ref-simplified.txt");
+    const defaultText = await readTranscript(cfg.refTextPath, "參考逐字稿檔案為空");
+    await writeFile(defaultTextFile, toSimplifiedChinese(defaultText), "utf8");
+
+    const langRefs: PreparedFishLangRef[] = [];
+    for (const ref of effectiveFishLangRefs(cfg)) {
+      const raw = await readTranscript(ref.textPath, `${ref.lang} 專屬參考逐字稿檔案為空`);
+      const textFile = path.join(dir, `ref-${ref.lang}.txt`);
+      await writeFile(textFile, ref.lang === "zh" ? toSimplifiedChinese(raw) : raw, "utf8");
+      langRefs.push({ lang: ref.lang, audioPath: ref.audioPath, textFile });
+    }
+    return { dir, defaultTextFile, langRefs };
+  } catch (error) {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * 組出 Fish Speech worker 的命令列參數；compile 為 true 時附加 --compile。
+ * 有語言專屬參考時，於最後逐一附加 --lang-ref <語言> <音檔> <逐字稿檔>；沒有時參數列與原本完全相同。
+ */
+export function buildFishWorkerArgs(
+  cfg: FishRvcTtsConfig,
+  refTextFile: string,
+  langRefs: readonly PreparedFishLangRef[] = [],
+): string[] {
   return [
     "--repo",
     cfg.fishRepo,
@@ -455,6 +550,7 @@ export function buildFishWorkerArgs(cfg: FishRvcTtsConfig, refTextFile: string):
     "--seed",
     String(cfg.seed),
     ...(cfg.compile ? ["--compile"] : []),
+    ...langRefs.flatMap((ref) => ["--lang-ref", ref.lang, ref.audioPath, ref.textFile]),
   ];
 }
 
@@ -509,6 +605,7 @@ interface QueuedSynthTask {
  * Fish Speech 1.5 → RVC v2（B 版）多語一致聲線 TTS Provider：
  * - 常駐雙獨立 venv Python Worker（啟動一次、重複使用，不逐句重載模型）
  * - 自動進行中英日混合分段與中文繁轉簡正規化（僅影響 TTS，不改聊天文字）
+ * - 可為各語言指定專屬參考音訊（未指定者用預設參考），並可選擇對中文段套用台灣語氣詞換字
  * - 支援佇列上限、排隊中與執行中 AbortSignal 即時取消、逾時重建與優雅關機清理
  * - 輸出標準 48kHz / stereo / 16-bit LE PCM
  */
@@ -522,6 +619,8 @@ export class FishRvcTtsProvider implements TtsProvider {
   private running = false;
   private readonly queue: QueuedSynthTask[] = [];
   private readonly pitchMap: LanguagePitchMap;
+  /** 有專屬參考的語言（其餘語言使用預設參考）；僅用於日誌標示，實際選用由 worker 依 lang 決定。 */
+  private readonly langRefLangs: ReadonlySet<string>;
 
   constructor(private readonly options: FishRvcTtsProviderOptions) {
     this.pitchMap = {
@@ -529,6 +628,10 @@ export class FishRvcTtsProvider implements TtsProvider {
       en: options.config.pitchEn,
       ja: options.config.pitchJa,
     };
+    this.langRefLangs = new Set(effectiveFishLangRefs(options.config).map((ref) => ref.lang));
+    for (const warning of fishLangRefPitchWarnings(options.config)) {
+      this.log(`警告：${warning}`);
+    }
   }
 
   private log(message: string): void {
@@ -556,15 +659,9 @@ export class FishRvcTtsProvider implements TtsProvider {
     }
 
     const cfg = this.options.config;
-    const refDir = await mkdtemp(path.join(os.tmpdir(), "dafeiyu-fish-ref-"));
-    const normalizedRefFile = path.join(refDir, "ref-simplified.txt");
-    const rawRefText = (await readFile(cfg.refTextPath, "utf8")).trim();
-    if (!rawRefText) {
-      await rm(refDir, { recursive: true, force: true }).catch(() => undefined);
-      throw new Error("參考逐字稿檔案為空");
-    }
-    // 中文參考逐字稿僅在送進 Fish Speech 時正規化為簡體，不改動原始檔案。
-    await writeFile(normalizedRefFile, toSimplifiedChinese(rawRefText), "utf8");
+    // 逐字稿一律由 Node 讀取並正規化後寫入暫存目錄（預設與中文轉簡體、日文原樣）；暫存檔保留到 close()。
+    const refs = await prepareFishReferenceFiles(cfg);
+    const refDir = refs.dir;
 
     const fishScript = path.join(PROJECT_ROOT, "scripts", "tts", "fish_speech_worker.py");
     const rvcScript = path.join(PROJECT_ROOT, "scripts", "tts", "rvc_worker.py");
@@ -573,7 +670,7 @@ export class FishRvcTtsProvider implements TtsProvider {
       "fish-speech",
       cfg.fishPython,
       fishScript,
-      buildFishWorkerArgs(cfg, normalizedRefFile),
+      buildFishWorkerArgs(cfg, refs.defaultTextFile, refs.langRefs),
       cfg.startupTimeoutMs,
       this.options.onLog,
       buildFishWorkerEnv(cfg),
@@ -704,7 +801,9 @@ export class FishRvcTtsProvider implements TtsProvider {
     const signal = opts.signal;
     if (signal?.aborted) throw makeAbortError();
 
-    const segments = segmentMultilingualTts(text, this.pitchMap);
+    const segments = segmentMultilingualTts(text, this.pitchMap, undefined, {
+      taiwanParticles: this.options.config.twParticles,
+    });
     if (segments.length === 0) return Buffer.alloc(0);
 
     return this.enqueue(async () => {
@@ -750,6 +849,8 @@ export class FishRvcTtsProvider implements TtsProvider {
       {
         cmd: "synthesize",
         text: seg.ttsText,
+        // worker 依語言選用專屬參考；沒有該語言的專屬參考時退回預設參考
+        lang: seg.lang,
         seed: cfg.seed,
         ...(bundle.rvc ? { outputWav: fishWav } : { outputPcm: outPcm }),
       },
@@ -783,8 +884,14 @@ export class FishRvcTtsProvider implements TtsProvider {
     if (pcm.length === 0) {
       throw new Error("Fish-RVC 未產出有效 PCM 音訊");
     }
+    // 沒有任何生效的專屬參考時不印「參考」欄位，日誌維持原樣
+    let refNote = "";
+    if (this.langRefLangs.size > 0) {
+      const refLabel = fishRes.refLang ?? (this.langRefLangs.has(seg.lang) ? seg.lang : "default");
+      refNote = `, 參考=${refLabel === "default" ? "預設" : refLabel}`;
+    }
     this.log(
-      `分段[${index + 1}][${seg.lang}, pitch=${seg.pitchSemitones >= 0 ? "+" : ""}${seg.pitchSemitones}] Fish=${fishRes.elapsedSeconds ?? "?"}s｜RVC=${rvcRes.elapsedSeconds ?? "?"}s｜音長=${rvcRes.audioSeconds ?? "?"}s`,
+      `分段[${index + 1}][${seg.lang}, pitch=${seg.pitchSemitones >= 0 ? "+" : ""}${seg.pitchSemitones}${refNote}] Fish=${fishRes.elapsedSeconds ?? "?"}s｜RVC=${rvcRes.elapsedSeconds ?? "?"}s｜音長=${rvcRes.audioSeconds ?? "?"}s`,
     );
     return pcm;
   }

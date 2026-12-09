@@ -24,6 +24,11 @@ export interface LanguagePitchMap {
   ja: number;
 }
 
+/**
+ * B 版基準音高：以「預設參考音訊」量測而得（zh=0、en=+4、ja=+6）。
+ * RVC 音高偏移與 Fish Speech 的參考音訊綁定：參考音訊的基頻不同，Fish 輸出的基頻就不同，
+ * 因此某語言改用專屬參考（TTS_FISH_REF_AUDIO_<語言>）時，該語言的 TTS_FISH_PITCH_* 必須重新量測，不能沿用這組數值。
+ */
 export const DEFAULT_B_VERSION_PITCH_MAP: LanguagePitchMap = {
   zh: 0,
   en: 4,
@@ -34,9 +39,9 @@ export interface MultilingualTtsSegment {
   lang: TtsLanguage;
   /** 保留給日誌與除錯的原始分段文字（維持原文）。 */
   originalText: string;
-  /** 實際送進 Fish Speech 的文字（僅中文段正規化為簡體，不改動聊天顯示文字）。 */
+  /** 實際送進 Fish Speech 的文字（僅中文段正規化為簡體，並可選擇套用台灣語氣詞換字；不改動聊天顯示文字）。 */
   ttsText: string;
-  /** 本段交給 RVC 的半音偏移量（B 版基準：zh=0, en=+4, ja=+6）。 */
+  /** 本段交給 RVC 的半音偏移量（B 版基準 zh=0, en=+4, ja=+6 僅適用預設參考音訊；換參考須重新量測）。 */
   pitchSemitones: number;
 }
 
@@ -49,6 +54,64 @@ export function toSimplifiedChinese(text: string): string {
     cachedT2Cn = Converter({ from: "tw", to: "cn" });
   }
   return cachedT2Cn(text);
+}
+
+const LUO_PARTICLE_CHARS = "啰囉喽嘍";
+/** 「啰／喽」後面若接這些語氣詞（含疊字的啰／喽本身），仍視為語氣詞位置（例如「好啰喔」「好啰啰」）。 */
+const PARTICLE_FOLLOWER_CHARS = `哦喔啦吧呢嘛呀啊耶欸诶哟唷${LUO_PARTICLE_CHARS}`;
+const LUO_BOUNDARY_RE = /[\s\p{P}\p{S}]/u;
+
+/**
+ * 台灣語氣詞換字（只用在送進 Fish Speech 的中文段文字，以繁轉簡之後的簡體字為鍵）：
+ * - 喔→哦、欸→诶：一律替換。
+ * - 啰→咯、喽→咯：只在語氣詞位置替換（其後為字串結尾、標點、空白或其他語氣詞）；
+ *   疊字（「好啰啰」）整串一起換；「來囉來囉」這種夾在句中的不處理。
+ *   「哈啰」「啰嗦」「啰唆」「啰啰嗦嗦」「喽啰」等詞彙內的字一律不換；
+ *   但「哈哈啰」的「啰」是笑聲後的語氣詞，照換。
+ * 純函式；不得用於分段前的原文（會影響語系判定）、字幕、聊天文字或參考逐字稿。
+ */
+export function swapTaiwanParticles(text: string): string {
+  if (!text) return text;
+  const chars = Array.from(text);
+  const out: string[] = [];
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i]!;
+    if (ch === "喔") {
+      out.push("哦");
+      continue;
+    }
+    if (ch === "欸") {
+      out.push("诶");
+      continue;
+    }
+    if (!LUO_PARTICLE_CHARS.includes(ch)) {
+      out.push(ch);
+      continue;
+    }
+    const prev = i > 0 ? chars[i - 1]! : "";
+    const prevPrev = i > 1 ? chars[i - 2]! : "";
+    const next = i + 1 < chars.length ? chars[i + 1]! : "";
+    // 疊字（啰啰…）之後第一個不是啰／喽的字：用來辨識「啰啰嗦嗦」這類詞彙
+    let runEnd = i + 1;
+    while (runEnd < chars.length && LUO_PARTICLE_CHARS.includes(chars[runEnd]!)) runEnd += 1;
+    const afterRun = runEnd < chars.length ? chars[runEnd]! : "";
+    const isLou = ch === "喽" || ch === "嘍";
+    const inWord =
+      (prev === "哈" && prevPrev !== "哈") || // 哈啰（「哈哈啰」是笑聲＋語氣詞，不算）
+      afterRun === "嗦" ||
+      afterRun === "唆" || // 啰嗦／啰唆／啰啰嗦嗦
+      (isLou && (next === "啰" || next === "囉")) || // 喽啰（前字）
+      (!isLou && (prev === "喽" || prev === "嘍")); // 喽啰（後字）
+    const atParticlePosition =
+      next === "" || LUO_BOUNDARY_RE.test(next) || PARTICLE_FOLLOWER_CHARS.includes(next);
+    out.push(!inWord && atParticlePosition ? "咯" : ch);
+  }
+  return out.join("");
+}
+
+export interface SegmentMultilingualTtsOptions {
+  /** 是否對中文段的 ttsText 套用台灣語氣詞換字（預設關閉）。 */
+  taiwanParticles?: boolean;
 }
 
 const KANA_RE = /[\u3040-\u309F\u30A0-\u30FF]/;
@@ -351,11 +414,14 @@ function splitUntaggedToRawPieces(text: string): RawPiece[] {
  * - 未標記區段自動退回規則判別（zh / en / ja）作保底
  * - 相鄰同語系且長度在上限內的段落自動合併，減少推論次數並維持自然語調
  * - 僅對中文段做繁轉簡（送 TTS 用），聊天顯示文字不受影響
+ * - options.taiwanParticles 開啟時，再對中文段的 ttsText 套用台灣語氣詞換字（在繁轉簡之後；
+ *   originalText 與日文、英文段不受影響，也不在分段前換字以免影響語系判定）
  */
 export function segmentMultilingualTts(
   rawText: string,
   pitchMap: LanguagePitchMap = DEFAULT_B_VERSION_PITCH_MAP,
   maxCharsPerSegment: number = 90,
+  options: SegmentMultilingualTtsOptions = {},
 ): MultilingualTtsSegment[] {
   const normalized = rawText
     .replace(/\r\n?/g, "\n")
@@ -418,7 +484,11 @@ export function segmentMultilingualTts(
 
   return merged.map((item) => {
     const originalText = item.text.trim();
-    const ttsText = item.lang === "zh" ? toSimplifiedChinese(originalText) : originalText;
+    let ttsText = originalText;
+    if (item.lang === "zh") {
+      ttsText = toSimplifiedChinese(originalText);
+      if (options.taiwanParticles) ttsText = swapTaiwanParticles(ttsText);
+    }
     return {
       lang: item.lang,
       originalText,

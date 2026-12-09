@@ -40,6 +40,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkpoint", required=True, help="Fish Speech checkpoint directory")
     parser.add_argument("--ref-audio", required=True, help="Reference WAV path")
     parser.add_argument("--ref-text-file", required=True, help="UTF-8 reference transcript file")
+    parser.add_argument(
+        "--lang-ref",
+        action="append",
+        nargs=3,
+        default=[],
+        metavar=("LANG", "AUDIO", "TEXT_FILE"),
+        help="語言專屬參考（可重複）：語言代碼、參考 WAV、UTF-8 逐字稿檔；未指定的語言使用預設參考",
+    )
     parser.add_argument("--device", default="cuda", help="cuda or cpu")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument(
@@ -48,6 +56,11 @@ def parse_args() -> argparse.Namespace:
         help="以 torch.compile 加速逐 token 解碼（僅 CUDA；失敗自動退回未編譯）",
     )
     return parser.parse_args()
+
+
+# worker 接受的語言代碼涵蓋全部 TTS 分段語言；Node 端（src/config.ts 的 FISH_LANG_REF_LANGUAGES）目前只開放其中的 zh、ja，
+# 兩邊清單刻意不同步：日後 Node 端加入 en 時這裡不必再改。
+SUPPORTED_REF_LANGS = ("zh", "en", "ja")
 
 
 def estimate_max_new_tokens(text: str, explicit_max: int | None) -> int:
@@ -67,6 +80,15 @@ def main() -> int:
     checkpoint = Path(args.checkpoint).resolve()
     ref_audio = Path(args.ref_audio).resolve()
     ref_text_file = Path(args.ref_text_file).resolve()
+    # 語言專屬參考的路徑須在 chdir 之前解析；語言代碼重複或不支援時直接啟動失敗。
+    lang_ref_paths: dict[str, tuple[Path, Path]] = {}
+    for raw_lang, raw_audio, raw_text in args.lang_ref:
+        lang_code = str(raw_lang).strip().lower()
+        if lang_code not in SUPPORTED_REF_LANGS:
+            raise SystemExit(f"--lang-ref 不支援的語言代碼：{raw_lang}")
+        if lang_code in lang_ref_paths:
+            raise SystemExit(f"--lang-ref 語言代碼重複：{lang_code}")
+        lang_ref_paths[lang_code] = (Path(raw_audio).resolve(), Path(raw_text).resolve())
 
     os.environ.setdefault("OMP_NUM_THREADS", "4")
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
@@ -142,25 +164,43 @@ def main() -> int:
     vq_ckpt = checkpoint / "firefly-gan-vq-fsq-8x1024-21hz-generator.pth"
     decoder = load_decoder("firefly_gan_vq", vq_ckpt, device=device)
 
-    # 即時編碼參考音訊為 VQGAN semantic tokens，不依賴額外 .npy 快取檔。
-    ref_text = ref_text_file.read_text(encoding="utf8").strip()
-    audio_np, ref_sr = sf.read(str(ref_audio), dtype="float32")
-    if audio_np.ndim > 1:
-        audio_np = audio_np.mean(axis=1)
-    ref_tensor = torch.from_numpy(np.ascontiguousarray(audio_np)).unsqueeze(0)
     target_sr = int(decoder.spec_transform.sample_rate)
-    if ref_sr != target_sr:
-        ref_tensor = torchaudio.functional.resample(ref_tensor, ref_sr, target_sr)
-    with torch.inference_mode():
-        audios = ref_tensor[None].to(device)
-        audio_lengths = torch.tensor([audios.shape[2]], device=device, dtype=torch.long)
-        prompt_tokens = decoder.encode(audios, audio_lengths)[0][0].detach()
+
+    def encode_reference(audio_path: Path, text_file: Path, lang_code: str | None = None):
+        """即時編碼參考音訊為 VQGAN semantic tokens（不依賴額外 .npy 快取檔），回傳 (逐字稿, prompt tokens)。
+
+        lang_code 有值代表語言專屬參考：逐字稿為空時在編碼音訊之前就直接失敗。
+        """
+        text = text_file.read_text(encoding="utf8").strip()
+        if lang_code is not None and not text:
+            raise RuntimeError(f"語言專屬參考逐字稿為空：{lang_code}")
+        audio_np, ref_sr = sf.read(str(audio_path), dtype="float32")
+        if audio_np.ndim > 1:
+            audio_np = audio_np.mean(axis=1)
+        ref_tensor = torch.from_numpy(np.ascontiguousarray(audio_np)).unsqueeze(0)
+        if ref_sr != target_sr:
+            ref_tensor = torchaudio.functional.resample(ref_tensor, ref_sr, target_sr)
+        with torch.inference_mode():
+            audios = ref_tensor[None].to(device)
+            audio_lengths = torch.tensor([audios.shape[2]], device=device, dtype=torch.long)
+            tokens = decoder.encode(audios, audio_lengths)[0][0].detach()
+        return text, tokens
+
+    # 啟動時一次編碼完所有參考；任何一組失敗即啟動失敗（不帶著缺漏的參考上線）。
+    default_reference = encode_reference(ref_audio, ref_text_file)
+    lang_references: dict[str, tuple] = {}
+    for lang_code, (lang_audio, lang_text_file) in lang_ref_paths.items():
+        lang_references[lang_code] = encode_reference(lang_audio, lang_text_file, lang_code)
 
     class _GenerationCancelled(Exception):
         pass
 
-    def run_inference(text, seed, max_new_tokens, decode_fn, should_cancel=None):
-        """完整推論（語音碼生成＋解碼）；正式請求與預熱共用同一組取樣參數。"""
+    def run_inference(text, seed, max_new_tokens, decode_fn, reference, should_cancel=None):
+        """完整推論（語音碼生成＋解碼）；正式請求與預熱共用同一組取樣參數。
+
+        reference 為 (參考逐字稿, prompt tokens)，由呼叫端明確指定要用哪一組參考。
+        """
+        ref_text, prompt_tokens = reference
 
         def check_cancel() -> None:
             if should_cancel is not None and should_cancel():
@@ -204,18 +244,19 @@ def main() -> int:
 
     # ready 前先跑一次完整推論預熱（僅 CUDA；CPU 後備時略過以免撞啟動逾時）。結果丟棄，失敗不阻斷 ready。
     # 啟用 --compile 時編譯在此觸發並驗證；編譯版預熱失敗則退回未編譯並重跑一次預熱。
+    # 預熱一律使用預設參考（與是否設定語言專屬參考無關）。
     warmup_seconds = 0.0
     if device == "cuda":
         warmup_start = time.perf_counter()
         warmup_text = "你好，今天天气真不错。"
         try:
             try:
-                run_inference(warmup_text, args.seed, 64, decode_one_token)
+                run_inference(warmup_text, args.seed, 64, decode_one_token, default_reference)
             except Exception as exc:
                 if not compiled_active:
                     raise
                 fall_back_to_eager(str(exc))
-                run_inference(warmup_text, args.seed, 64, decode_one_token)
+                run_inference(warmup_text, args.seed, 64, decode_one_token, default_reference)
             warmup_seconds = time.perf_counter() - warmup_start
         except Exception as exc:
             print(f"[fish-speech] 預熱推論失敗（不影響就緒）：{exc}", file=sys.stderr, flush=True)
@@ -234,6 +275,7 @@ def main() -> int:
             "warmupSeconds": round(warmup_seconds, 3),
             "compiled": compiled_active,
             "vramAllocatedMb": vram_mb,
+            "langRefs": sorted(lang_references.keys()),
         }
     )
 
@@ -301,6 +343,10 @@ def main() -> int:
         output_wav = str(req.get("outputWav") or "").strip()
         output_pcm = str(req.get("outputPcm") or "").strip()
         seed = int(req.get("seed", args.seed))
+        # 請求帶 lang 且該語言有專屬參考時使用之，否則退回預設參考。
+        req_lang = str(req.get("lang") or "").strip().lower()
+        ref_lang = req_lang if req_lang in lang_references else "default"
+        reference = lang_references.get(req_lang, default_reference)
         max_new_tokens = estimate_max_new_tokens(text, req.get("maxNewTokens"))
         if not text or (not output_wav and not output_pcm):
             send_msg({"id": req_id, "ok": False, "error": "missing text or output path"})
@@ -320,6 +366,7 @@ def main() -> int:
                 seed,
                 max_new_tokens,
                 cancellable_decode,
+                reference,
                 should_cancel=lambda: is_cancelled(req_id),
             )
 
@@ -365,6 +412,7 @@ def main() -> int:
                     "sampleRate": target_sr,
                     "audioSeconds": round(duration_sec, 3),
                     "elapsedSeconds": round(elapsed, 3),
+                    "refLang": ref_lang,
                     "vramAllocatedMb": round(torch.cuda.memory_allocated() / (1024 * 1024), 1)
                     if device == "cuda"
                     else 0.0,

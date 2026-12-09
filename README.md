@@ -99,6 +99,8 @@ cp .env.example .env
 | `TTS_RATE` / `TTS_PITCH` | Edge-TTS 語速與音調微調 | `+0%` / `+0Hz` |
 | `TTS_API_URL` / `TTS_MODEL` / `TTS_API_KEY` | `TTS_PROVIDER=openai` 時的語音合成端點、模型與選填金鑰 | 無 |
 | `TTS_FISH_*` / `TTS_RVC_*` | `TTS_PROVIDER=fish-rvc` 時的兩個 Python 環境、Fish Speech 與 RVC 模型／參考音訊路徑、各語系音高偏移、預熱開關與可選的 `TTS_FISH_COMPILE` 編譯加速（詳見 `.env.example`） | 留空 |
+| `TTS_FISH_REF_AUDIO_ZH` / `TTS_FISH_REF_TEXT_ZH`、`TTS_FISH_REF_AUDIO_JA` / `TTS_FISH_REF_TEXT_JA` | 選填的中文、日文專屬參考音訊與逐字稿（須成對設定）；未設定的語言沿用 `TTS_FISH_REF_AUDIO`。音高偏移與參考音訊綁定，換參考後須重新量測該語言的 `TTS_FISH_PITCH_*`（例：台灣腔女聲參考可試 zh `+6`、日文參考可試 ja `+3`，請依實際音高調整） | 留空 |
+| `TTS_FISH_TW_PARTICLES` | 送進 Fish Speech 前替換中文段的台灣語氣詞（喔→哦、欸→诶、句尾的囉／嘍→咯；哈囉、囉嗦等詞彙不換），只影響語音合成文字 | `false` |
 | `VTS_ENABLED` | 是否啟用 VTube Studio Live2D 轉接層（註冊 `/live2d` 指令並連動語音嘴型） | `false` |
 | `VTS_WS_URL` | VTube Studio 本機 WebSocket API 位址 | `ws://127.0.0.1:8001` |
 | `VTS_TOKEN_PATH` | 外掛認證權杖存檔路徑（放本機，不提交） | `data/vts-token.txt` |

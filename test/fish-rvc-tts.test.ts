@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { ConfigError, loadAppConfig, type FishRvcTtsConfig } from "../src/config.js";
 import {
@@ -7,7 +9,10 @@ import {
   TtsQueueFullError,
   buildFishWorkerArgs,
   buildFishWorkerEnv,
+  effectiveFishLangRefs,
+  fishLangRefPitchWarnings,
   parseReadyInfo,
+  prepareFishReferenceFiles,
   sanitizeWorkerError,
   toAsciiSafeJson,
   type PersistentWorkerClient,
@@ -17,6 +22,7 @@ import {
   concatPcmSegmentsWithGap,
   segmentMultilingualTts,
   splitTaggedSpeechSentences,
+  swapTaiwanParticles,
   toSimplifiedChinese,
 } from "../src/voice/multilingual-tts.js";
 import { ChatEngine } from "../src/core/chat.js";
@@ -41,6 +47,8 @@ const SAMPLE_FISH_RVC_CONFIG: FishRvcTtsConfig = {
   fishCheckpointDir: "fish-ckpt",
   refAudioPath: "ref.wav",
   refTextPath: "ref.txt",
+  langRefs: [],
+  twParticles: false,
   rvcEnabled: true,
   rvcPython: "python",
   rvcRepo: "rvc-repo",
@@ -696,4 +704,456 @@ test("parseReadyInfo 解析 ready 訊息：支援 warmupSeconds、容許缺欄�
     }),
     {},
   );
+});
+
+const FISH_ENV_FOR_LANG_REFS = {
+  ...BASE_ENV,
+  VOICE_ENABLED: "true",
+  TTS_PROVIDER: "fish-rvc",
+  TTS_FISH_PYTHON: "vendor/fish-speech/.venv/Scripts/python.exe",
+  TTS_FISH_REPO: "vendor/fish-speech/repo",
+  TTS_FISH_CHECKPOINT_DIR: "vendor/fish-speech/checkpoints/model",
+  TTS_FISH_REF_AUDIO: "vendor/voice/ref/000.wav",
+  TTS_FISH_REF_TEXT: "vendor/voice/ref/000.txt",
+  TTS_FISH_RVC_ENABLED: "false",
+};
+
+test("語言專屬參考設定：選填、須成對、未設定時退回預設，TTS_FISH_TW_PARTICLES 預設關閉", () => {
+  // 未設定任何專屬參考：只有預設參考，語氣詞換字關閉
+  const base = loadAppConfig(FISH_ENV_FOR_LANG_REFS).voice.tts.fishRvc;
+  assert.ok(base);
+  assert.deepEqual(base.langRefs, []);
+  assert.equal(base.twParticles, false);
+  assert.match(base.refAudioPath, /000\.wav$/);
+  assert.deepEqual(fishLangRefPitchWarnings(base), []);
+
+  // 只設一半一律拋 ConfigError（zh 與 ja、缺音檔與缺逐字稿都要擋）
+  for (const half of [
+    { TTS_FISH_REF_AUDIO_ZH: "refs/tw.wav" },
+    { TTS_FISH_REF_TEXT_ZH: "refs/tw.txt" },
+    { TTS_FISH_REF_AUDIO_JA: "refs/ja.wav" },
+    { TTS_FISH_REF_TEXT_JA: "refs/ja.txt" },
+  ]) {
+    assert.throws(() => loadAppConfig({ ...FISH_ENV_FOR_LANG_REFS, ...half }), ConfigError);
+  }
+
+  // 只設 JA：zh 退回預設（不在清單內），預設參考原封不動
+  const jaOnly = loadAppConfig({
+    ...FISH_ENV_FOR_LANG_REFS,
+    TTS_FISH_REF_AUDIO_JA: "refs/ja.wav",
+    TTS_FISH_REF_TEXT_JA: "refs/ja.txt",
+    TTS_FISH_PITCH_JA: "3",
+  }).voice.tts.fishRvc;
+  assert.ok(jaOnly);
+  assert.deepEqual(
+    jaOnly.langRefs.map((r) => [r.lang, r.pitchExplicit]),
+    [["ja", true]],
+  );
+  assert.ok(path.isAbsolute(jaOnly.langRefs[0]!.audioPath));
+  assert.match(jaOnly.langRefs[0]!.audioPath, /refs[\\/]ja\.wav$/);
+  assert.match(jaOnly.langRefs[0]!.textPath, /refs[\\/]ja\.txt$/);
+  assert.equal(jaOnly.refAudioPath, base.refAudioPath);
+  assert.equal(jaOnly.refTextPath, base.refTextPath);
+  assert.equal(jaOnly.pitchJa, 3);
+  assert.deepEqual(fishLangRefPitchWarnings(jaOnly), []);
+
+  // ZH 與 JA 都設、開啟語氣詞換字；沒明確設定 pitch 的語言要有警告，且警告不含任何路徑
+  const both = loadAppConfig({
+    ...FISH_ENV_FOR_LANG_REFS,
+    TTS_FISH_REF_AUDIO_ZH: "refs/tw.wav",
+    TTS_FISH_REF_TEXT_ZH: "refs/tw.txt",
+    TTS_FISH_REF_AUDIO_JA: "refs/ja.wav",
+    TTS_FISH_REF_TEXT_JA: "refs/ja.txt",
+    TTS_FISH_PITCH_ZH: "6",
+    TTS_FISH_TW_PARTICLES: "true",
+  }).voice.tts.fishRvc;
+  assert.ok(both);
+  assert.deepEqual(
+    both.langRefs.map((r) => [r.lang, r.pitchExplicit]),
+    [
+      ["zh", true],
+      ["ja", false],
+    ],
+  );
+  assert.equal(both.twParticles, true);
+  assert.equal(both.pitchZh, 6);
+  const warnings = fishLangRefPitchWarnings(both);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /TTS_FISH_PITCH_JA/);
+  assert.ok(!/refs|\.wav|\.txt/.test(warnings[0]!));
+
+  assert.throws(
+    () => loadAppConfig({ ...FISH_ENV_FOR_LANG_REFS, TTS_FISH_TW_PARTICLES: "yes" }),
+    ConfigError,
+  );
+
+  // 與預設參考路徑完全相同的專屬參考視為重複，不另外載入也不警告
+  const dup: FishRvcTtsConfig = {
+    ...SAMPLE_FISH_RVC_CONFIG,
+    langRefs: [
+      { lang: "zh", audioPath: "ref.wav", textPath: "ref.txt", pitchExplicit: false },
+      { lang: "ja", audioPath: "ja.wav", textPath: "ja.txt", pitchExplicit: true },
+    ],
+  };
+  assert.deepEqual(
+    effectiveFishLangRefs(dup).map((r) => r.lang),
+    ["ja"],
+  );
+  assert.deepEqual(fishLangRefPitchWarnings(dup), []);
+});
+
+test("swapTaiwanParticles：喔／欸／句尾囉會換，哈囉、囉嗦、嘍囉等詞彙不換", () => {
+  // 以簡體為鍵（實際流程在繁轉簡之後呼叫）
+  assert.equal(
+    swapTaiwanParticles(toSimplifiedChinese("好喔，那我們等一下再說囉！")),
+    "好哦，那我们等一下再说咯！",
+  );
+  assert.equal(
+    swapTaiwanParticles(toSimplifiedChinese("真的假的啦，你也太厲害了吧，欸我跟你說喔。")),
+    "真的假的啦，你也太厉害了吧，诶我跟你说哦。",
+  );
+  // 直接給簡體「啰」「喽」也會換；字串結尾、空白、其他語氣詞之前都算語氣詞位置
+  assert.equal(swapTaiwanParticles("走啰"), "走咯");
+  assert.equal(swapTaiwanParticles("出发喽 下次见"), "出发咯 下次见");
+  assert.equal(swapTaiwanParticles("好啰喔～"), "好咯哦～");
+  assert.equal(swapTaiwanParticles("要开始啰！准备好了吗？"), "要开始咯！准备好了吗？");
+
+  // 詞彙內的「啰／喽」一律不換（即使後面緊接標點或位於字串結尾）
+  const hello = toSimplifiedChinese("哈囉，你今天也太囉嗦了吧！");
+  assert.equal(swapTaiwanParticles(hello), hello);
+  assert.equal(swapTaiwanParticles("哈啰"), "哈啰");
+  assert.equal(swapTaiwanParticles("哈啰！"), "哈啰！");
+  assert.equal(swapTaiwanParticles("别啰唆。"), "别啰唆。");
+  assert.equal(swapTaiwanParticles("啰啰嗦嗦"), "啰啰嗦嗦");
+  assert.equal(swapTaiwanParticles("啰里啰嗦"), "啰里啰嗦");
+  const nagging = toSimplifiedChinese("你真的很囉哩囉嗦欸。");
+  assert.equal(swapTaiwanParticles(nagging), nagging.replace("欸", "诶"));
+  assert.equal(swapTaiwanParticles(toSimplifiedChinese("囉哩囉嗦")), toSimplifiedChinese("囉哩囉嗦"));
+  assert.equal(swapTaiwanParticles(toSimplifiedChinese("哈囉！")), toSimplifiedChinese("哈囉！"));
+  // 「哈哈囉」是笑聲後的語氣詞，句尾的囉照換；「哈囉」本身仍不換
+  assert.equal(swapTaiwanParticles(toSimplifiedChinese("哈哈囉")), "哈哈咯");
+  assert.equal(swapTaiwanParticles(toSimplifiedChinese("那就這樣哈哈囉！")), "那就这样哈哈咯！");
+  assert.equal(swapTaiwanParticles(toSimplifiedChinese("哈囉哈囉")), toSimplifiedChinese("哈囉哈囉"));
+  // 疊字整串一致替換；夾在句中的（來囉來囉的第一個）不處理
+  assert.equal(swapTaiwanParticles(toSimplifiedChinese("好囉囉")), "好咯咯");
+  assert.equal(swapTaiwanParticles(toSimplifiedChinese("好囉囉～")), "好咯咯～");
+  assert.equal(swapTaiwanParticles("走喽喽！"), "走咯咯！");
+  assert.equal(swapTaiwanParticles(toSimplifiedChinese("來囉來囉")), "来啰来咯");
+  const minion = toSimplifiedChinese("他只是個小嘍囉。");
+  assert.equal(swapTaiwanParticles(minion), minion);
+  assert.equal(swapTaiwanParticles("小喽啰"), "小喽啰");
+  // 同一句內詞彙不換、句尾語氣詞照換
+  assert.equal(swapTaiwanParticles("哈啰，我来啰！"), "哈啰，我来咯！");
+
+  // 不含目標字的文字（含日文與英文）原樣返回
+  assert.equal(swapTaiwanParticles("こんにちは、Hello 你好"), "こんにちは、Hello 你好");
+  assert.equal(swapTaiwanParticles(""), "");
+});
+
+test("segmentMultilingualTts 的語氣詞換字選項：預設關閉且輸出不變，開啟時只改中文段的 ttsText", () => {
+  const samples = [
+    "好喔，那我們等一下再說囉！",
+    "哈囉，你今天也太囉嗦了吧！",
+    "日文的早安是[ja]おはようございます[/ja]喔。",
+    "[zh]等一下再說喔[/zh]",
+    "或者今日はいい天気ですね喔！",
+    "Hello, nice to meet you. 你好喔。",
+  ];
+  // 選項關閉（未傳、傳空物件、明確 false）時輸出與原本完全相同
+  for (const sample of samples) {
+    const baseline = segmentMultilingualTts(sample);
+    assert.deepEqual(segmentMultilingualTts(sample, undefined, undefined, {}), baseline);
+    assert.deepEqual(
+      segmentMultilingualTts(sample, undefined, undefined, { taiwanParticles: false }),
+      baseline,
+    );
+    // 開啟後分段數、語系、音高與 originalText 都不變（換字發生在分段與語系判定之後）
+    const swapped = segmentMultilingualTts(sample, undefined, undefined, { taiwanParticles: true });
+    assert.deepEqual(
+      swapped.map((s) => [s.lang, s.originalText, s.pitchSemitones]),
+      baseline.map((s) => [s.lang, s.originalText, s.pitchSemitones]),
+    );
+  }
+  assert.equal(segmentMultilingualTts(samples[0]!)[0]?.ttsText, "好喔，那我们等一下再说啰！");
+
+  const on = { taiwanParticles: true };
+  const plain = segmentMultilingualTts(samples[0]!, undefined, undefined, on);
+  assert.equal(plain.length, 1);
+  assert.equal(plain[0]?.originalText, "好喔，那我們等一下再說囉！");
+  assert.equal(plain[0]?.ttsText, "好哦，那我们等一下再说咯！");
+
+  const wordy = segmentMultilingualTts(samples[1]!, undefined, undefined, on);
+  assert.equal(wordy[0]?.ttsText, toSimplifiedChinese(samples[1]!));
+
+  // [zh]…喔[/zh] 標籤段會換
+  const taggedZh = segmentMultilingualTts(samples[3]!, undefined, undefined, on);
+  assert.deepEqual(
+    taggedZh.map((s) => [s.lang, s.ttsText]),
+    [["zh", "等一下再说哦"]],
+  );
+
+  // 日文段不換（即使被標成 ja 的內容含「喔」），前後的中文段才換
+  const mixed = segmentMultilingualTts(samples[2]!, undefined, undefined, on);
+  assert.deepEqual(
+    mixed.map((s) => [s.lang, s.ttsText]),
+    [
+      ["zh", "日文的早安是"],
+      ["ja", "おはようございます"],
+      ["zh", "哦。"],
+    ],
+  );
+  const jaTagged = segmentMultilingualTts("[ja]喔はよう[/ja]好喔", undefined, undefined, on);
+  assert.deepEqual(
+    jaTagged.map((s) => [s.lang, s.ttsText]),
+    [
+      ["ja", "喔はよう"],
+      ["zh", "好哦"],
+    ],
+  );
+  const enTagged = segmentMultilingualTts("[en]Oh 喔 yes[/en]", undefined, undefined, on);
+  assert.deepEqual(
+    enTagged.map((s) => [s.lang, s.ttsText]),
+    [["en", "Oh 喔 yes"]],
+  );
+});
+
+test("prepareFishReferenceFiles：逐字稿由 Node 正規化寫入暫存目錄（預設與 ZH 轉簡體、JA 原樣），失敗時清掉暫存目錄", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "dafeiyu-test-refs-"));
+  try {
+    const srcDir = path.join(root, "src");
+    const tmpRoot = path.join(root, "tmp");
+    await mkdir(srcDir);
+    await mkdir(tmpRoot);
+    const defaultTxt = path.join(srcDir, "default.txt");
+    const zhTxt = path.join(srcDir, "zh.txt");
+    const jaTxt = path.join(srcDir, "ja.txt");
+    const emptyTxt = path.join(srcDir, "empty.txt");
+    const jaOriginal = "今日は朝から天気がよかったので、學校の圖書館へ行きました。會話も樂しかった喔。";
+    await writeFile(defaultTxt, "  今天天氣很好，我們去學校喔。\n", "utf8");
+    await writeFile(zhTxt, "\n順便繞到公園走一走，心情也跟著變得很輕鬆囉。  ", "utf8");
+    await writeFile(jaTxt, `  ${jaOriginal}\n`, "utf8");
+    await writeFile(emptyTxt, "  \n", "utf8");
+
+    const cfg: FishRvcTtsConfig = {
+      ...SAMPLE_FISH_RVC_CONFIG,
+      refAudioPath: path.join(srcDir, "default.wav"),
+      refTextPath: defaultTxt,
+      twParticles: true,
+      langRefs: [
+        { lang: "zh", audioPath: path.join(srcDir, "zh.wav"), textPath: zhTxt, pitchExplicit: true },
+        { lang: "ja", audioPath: path.join(srcDir, "ja.wav"), textPath: jaTxt, pitchExplicit: true },
+      ],
+    };
+    const prepared = await prepareFishReferenceFiles(cfg, tmpRoot);
+    assert.ok(prepared.dir.startsWith(tmpRoot));
+    // 預設與 ZH：trim 後轉簡體；即使開了語氣詞換字，參考逐字稿也不換字（喔、啰保留）
+    assert.equal(await readFile(prepared.defaultTextFile, "utf8"), "今天天气很好，我们去学校喔。");
+    assert.deepEqual(
+      prepared.langRefs.map((r) => [r.lang, r.audioPath]),
+      [
+        ["zh", path.join(srcDir, "zh.wav")],
+        ["ja", path.join(srcDir, "ja.wav")],
+      ],
+    );
+    assert.equal(
+      await readFile(prepared.langRefs[0]!.textFile, "utf8"),
+      "顺便绕到公园走一走，心情也跟着变得很轻松啰。",
+    );
+    // JA：只 trim，內容逐字不變（不可繁轉簡、不可換語氣詞）
+    assert.equal(await readFile(prepared.langRefs[1]!.textFile, "utf8"), jaOriginal);
+    assert.notEqual(toSimplifiedChinese(jaOriginal), jaOriginal, "測試前提：此日文逐字稿若被繁轉簡會改變");
+    // 暫存檔皆位於同一個暫存目錄，原始檔未被改動
+    for (const file of [prepared.defaultTextFile, ...prepared.langRefs.map((r) => r.textFile)]) {
+      assert.equal(path.dirname(file), prepared.dir);
+    }
+    assert.equal(await readFile(jaTxt, "utf8"), `  ${jaOriginal}\n`);
+
+    // worker 參數：預設參考原樣在前，專屬參考以 --lang-ref <語言> <音檔> <逐字稿檔> 附加在最後
+    const args = buildFishWorkerArgs(cfg, prepared.defaultTextFile, prepared.langRefs);
+    assert.deepEqual(args, [
+      ...buildFishWorkerArgs(cfg, prepared.defaultTextFile),
+      "--lang-ref",
+      "zh",
+      path.join(srcDir, "zh.wav"),
+      prepared.langRefs[0]!.textFile,
+      "--lang-ref",
+      "ja",
+      path.join(srcDir, "ja.wav"),
+      prepared.langRefs[1]!.textFile,
+    ]);
+    assert.ok(!buildFishWorkerArgs(cfg, prepared.defaultTextFile).includes("--lang-ref"));
+    // --compile 在前、--lang-ref 緊接其後
+    const compileArgs = buildFishWorkerArgs({ ...cfg, compile: true }, "d.txt", prepared.langRefs);
+    const compileIdx = compileArgs.indexOf("--compile");
+    assert.ok(compileIdx >= 0);
+    assert.equal(compileArgs.indexOf("--lang-ref"), compileIdx + 1);
+    await rm(prepared.dir, { recursive: true, force: true });
+
+    // 與預設相同路徑的專屬參考不重複準備
+    const dedup = await prepareFishReferenceFiles(
+      {
+        ...cfg,
+        langRefs: [
+          { lang: "zh", audioPath: cfg.refAudioPath, textPath: defaultTxt, pitchExplicit: true },
+        ],
+      },
+      tmpRoot,
+    );
+    assert.deepEqual(dedup.langRefs, []);
+    await rm(dedup.dir, { recursive: true, force: true });
+    assert.deepEqual(await readdir(tmpRoot), []);
+
+    // 專屬參考逐字稿為空或讀不到：拋錯且不殘留暫存目錄
+    await assert.rejects(
+      () =>
+        prepareFishReferenceFiles(
+          {
+            ...cfg,
+            langRefs: [
+              { lang: "ja", audioPath: "ja.wav", textPath: emptyTxt, pitchExplicit: true },
+            ],
+          },
+          tmpRoot,
+        ),
+      /ja 專屬參考逐字稿檔案為空/,
+    );
+    await assert.rejects(() =>
+      prepareFishReferenceFiles(
+        {
+          ...cfg,
+          langRefs: [
+            {
+              lang: "zh",
+              audioPath: "zh.wav",
+              textPath: path.join(srcDir, "missing.txt"),
+              pitchExplicit: true,
+            },
+          ],
+        },
+        tmpRoot,
+      ),
+    );
+    await assert.rejects(
+      () => prepareFishReferenceFiles({ ...cfg, refTextPath: emptyTxt }, tmpRoot),
+      /參考逐字稿檔案為空/,
+    );
+    assert.deepEqual(await readdir(tmpRoot), []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("FishRvcTtsProvider 每段請求帶 lang，並依 TTS_FISH_TW_PARTICLES 決定是否換語氣詞", async () => {
+  const run = async (
+    twParticles: boolean,
+    text: string,
+    withLangRefs: boolean = true,
+  ): Promise<{ fish: Array<Record<string, unknown>>; rvc: Array<Record<string, unknown>>; logs: string[] }> => {
+    const fish: Array<Record<string, unknown>> = [];
+    const rvc: Array<Record<string, unknown>> = [];
+    const logs: string[] = [];
+    const provider = new FishRvcTtsProvider({
+      config: {
+        ...SAMPLE_FISH_RVC_CONFIG,
+        twParticles,
+        pitchZh: 6,
+        pitchJa: 3,
+        langRefs: withLangRefs
+          ? [
+              { lang: "zh", audioPath: "tw.wav", textPath: "tw.txt", pitchExplicit: true },
+              { lang: "ja", audioPath: "ja.wav", textPath: "ja.txt", pitchExplicit: false },
+            ]
+          : [],
+      },
+      timeoutMs: 10000,
+      onLog: (message) => logs.push(message),
+      createWorkers: async () => ({
+        fish: {
+          label: "fish-speech",
+          async ensureReady() {
+            return { worker: "fish-speech", langRefs: ["ja", "zh"] };
+          },
+          async request(payload) {
+            fish.push(payload);
+            await writeFile(String(payload.outputWav), Buffer.from("RIFFfake"));
+            return { ok: true, elapsedSeconds: 0.1 };
+          },
+          async close() {
+            // noop
+          },
+        },
+        rvc: {
+          label: "rvc",
+          async ensureReady() {
+            return { worker: "rvc" };
+          },
+          async request(payload) {
+            rvc.push(payload);
+            await writeFile(String(payload.outputPcm), generateTestTonePcm(60, 0.2));
+            return { ok: true, elapsedSeconds: 0.05, audioSeconds: 0.06 };
+          },
+          async close() {
+            // noop
+          },
+        },
+      }),
+    });
+    await provider.synthesizeToPcm48k(text);
+    await provider.close();
+    return { fish, rvc, logs };
+  };
+
+  const text = "[en]Nice to meet you![/en] 很高興認識你喔，[ja]よろしくお願いします[/ja]。";
+  const on = await run(true, text);
+  assert.deepEqual(
+    on.fish.map((c) => [c.lang, c.text]),
+    [
+      ["en", "Nice to meet you!"],
+      ["zh", "很高兴认识你哦，"],
+      ["ja", "よろしくお願いします。"],
+    ],
+  );
+  assert.deepEqual(
+    on.rvc.map((c) => c.pitch),
+    [4, 6, 3],
+  );
+  // 沒明確設定 pitch 的專屬參考語言在建立時警告一次，且不含路徑
+  const warnings = on.logs.filter((l) => l.includes("警告"));
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /TTS_FISH_PITCH_JA/);
+  assert.ok(!warnings[0]!.includes("ja.wav"));
+  // 分段日誌標示使用的參考（en 無專屬參考 → 預設），不含路徑
+  const segLogs = on.logs.filter((l) => l.startsWith("分段["));
+  assert.equal(segLogs.length, 3);
+  assert.match(segLogs[0]!, /\[en, pitch=\+4, 參考=預設\]/);
+  assert.match(segLogs[1]!, /\[zh, pitch=\+6, 參考=zh\]/);
+  assert.match(segLogs[2]!, /\[ja, pitch=\+3, 參考=ja\]/);
+  assert.ok(on.logs.every((l) => !/\.wav|\.txt/.test(l)));
+
+  // 沒有任何專屬參考時：分段日誌不多印「參考」欄位（與變更前相同），也沒有警告；lang 仍照帶
+  const noRefs = await run(false, text, false);
+  assert.deepEqual(
+    noRefs.fish.map((c) => c.lang),
+    ["en", "zh", "ja"],
+  );
+  assert.ok(noRefs.logs.every((l) => !l.includes("參考") && !l.includes("警告")));
+  assert.match(noRefs.logs.find((l) => l.startsWith("分段[1]")) ?? "", /^分段\[1\]\[en, pitch=\+4\] Fish=/);
+
+  // 關閉語氣詞換字：送出的中文段維持原本的簡體正規化結果，lang 仍照帶
+  const off = await run(false, text);
+  assert.deepEqual(
+    off.fish.map((c) => [c.lang, c.text]),
+    [
+      ["en", "Nice to meet you!"],
+      ["zh", "很高兴认识你喔，"],
+      ["ja", "よろしくお願いします。"],
+    ],
+  );
+});
+
+test("parseReadyInfo 解析 langRefs：只接受字串陣列", () => {
+  assert.deepEqual(parseReadyInfo({ type: "ready", langRefs: ["ja", "zh"] }).langRefs, ["ja", "zh"]);
+  assert.deepEqual(parseReadyInfo({ type: "ready", langRefs: [] }).langRefs, []);
+  assert.equal(parseReadyInfo({ type: "ready", langRefs: "zh" }).langRefs, undefined);
+  assert.equal(parseReadyInfo({ type: "ready", langRefs: ["zh", 1] }).langRefs, undefined);
 });

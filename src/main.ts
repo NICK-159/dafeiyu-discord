@@ -423,9 +423,18 @@ async function main(): Promise<void> {
       config.voice.wakeWords.length > 0
         ? `喚醒詞：${config.voice.wakeWords.join("／")}`
         : "直聊模式";
+    // 與 provider 實際載入一致：使用去重後的有效專屬參考清單
+    const fishLangRefLangs =
+      config.voice.tts.provider === "fish-rvc" && config.voice.tts.fishRvc
+        ? (await import("./voice/fish-rvc-tts.js"))
+            .effectiveFishLangRefs(config.voice.tts.fishRvc)
+            .map((ref) => ref.lang)
+        : [];
     const ttsLabel =
       config.voice.tts.provider === "fish-rvc"
-        ? `fish-rvc（${config.voice.tts.fishRvc?.rvcEnabled ? "RVC 開" : "僅 Fish Speech"}｜pitch zh=${config.voice.tts.fishRvc?.pitchZh ?? 0}/en=${config.voice.tts.fishRvc?.pitchEn ?? 4}/ja=${config.voice.tts.fishRvc?.pitchJa ?? 6}）`
+        ? `fish-rvc（${config.voice.tts.fishRvc?.rvcEnabled ? "RVC 開" : "僅 Fish Speech"}｜pitch zh=${config.voice.tts.fishRvc?.pitchZh ?? 0}/en=${config.voice.tts.fishRvc?.pitchEn ?? 4}/ja=${config.voice.tts.fishRvc?.pitchJa ?? 6}${
+            fishLangRefLangs.length > 0 ? `｜專屬參考：${fishLangRefLangs.join("/")}` : ""
+          }${config.voice.tts.fishRvc?.twParticles ? "｜台灣語氣詞換字" : ""}）`
         : `${config.voice.tts.provider}（${config.voice.tts.voice}）`;
     console.log(
       `[voice] 語音已啟用（DAVE 加密｜ASR：${config.voice.asr.provider}｜TTS：${ttsLabel}｜${modeLabel}｜不保存原始錄音）`,
