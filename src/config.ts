@@ -110,6 +110,8 @@ export interface FishRvcTtsConfig {
   maxPending: number;
   startupTimeoutMs: number;
   warmUpOnStart: boolean;
+  /** 以 torch.compile 加速 Fish Speech 逐 token 解碼（需 triton；失敗時 worker 自動退回未編譯）。 */
+  compile: boolean;
 }
 
 export interface TtsConfig {
@@ -380,6 +382,10 @@ function loadVoiceConfig(env: Env): VoiceConfig {
       throw new ConfigError("TTS_FISH_DEVICE 只支援 cuda 或 cpu");
     }
 
+    const fishCompile = readBool(env, "TTS_FISH_COMPILE", false);
+    // 首次編譯（無快取）可能需要一分鐘以上；未明確設定啟動逾時時改用上限值。
+    const defaultStartupTimeoutMs = fishCompile ? 300000 : 120000;
+
     if (fishPythonRaw && fishRepoRaw && fishCheckpointRaw && refAudioRaw && refTextRaw) {
       fishRvc = {
         fishPython: resolvePersonaPath(fishPythonRaw),
@@ -403,8 +409,15 @@ function loadVoiceConfig(env: Env): VoiceConfig {
         seed: readInt(env, "TTS_FISH_SEED", 42, 0, 2147483647),
         device: deviceRaw,
         maxPending: readInt(env, "TTS_FISH_MAX_PENDING", 6, 1, 32),
-        startupTimeoutMs: readInt(env, "TTS_FISH_STARTUP_TIMEOUT_MS", 120000, 10000, 300000),
+        startupTimeoutMs: readInt(
+          env,
+          "TTS_FISH_STARTUP_TIMEOUT_MS",
+          defaultStartupTimeoutMs,
+          10000,
+          300000,
+        ),
         warmUpOnStart: readBool(env, "TTS_FISH_WARMUP", false),
+        compile: fishCompile,
       };
     }
   }

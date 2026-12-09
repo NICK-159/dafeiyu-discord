@@ -42,6 +42,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ref-text-file", required=True, help="UTF-8 reference transcript file")
     parser.add_argument("--device", default="cuda", help="cuda or cpu")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument(
+        "--compile",
+        action="store_true",
+        help="以 torch.compile 加速逐 token 解碼（僅 CUDA；失敗自動退回未編譯）",
+    )
     return parser.parse_args()
 
 
@@ -96,6 +101,43 @@ def main() -> int:
             max_seq_len=model.config.max_seq_len,
             dtype=next(model.parameters()).dtype,
         )
+
+    # 可選：以 torch.compile 編譯逐 token 解碼函式（僅 CUDA）。保留 eager 版本供編譯或執行失敗時退回。
+    # 不使用 Fish 內建的 compile=True：其輸出在 CUDA Graphs 下會被下一步覆寫，
+    # 需自行於每步標記 step 開始並 clone 回傳值。實際編譯發生在下方預熱的第一次呼叫。
+    eager_decode_one_token = decode_one_token
+    compiled_active = False
+    if args.compile and device == "cuda":
+        try:
+            compiled_core = torch.compile(
+                eager_decode_one_token,
+                fullgraph=True,
+                backend="inductor",
+                mode="reduce-overhead",
+            )
+
+            def compiled_decode_one_token(*d_args, **d_kwargs):
+                torch.compiler.cudagraph_mark_step_begin()
+                return compiled_core(*d_args, **d_kwargs).clone()
+
+            decode_one_token = compiled_decode_one_token
+            compiled_active = True
+        except Exception as exc:
+            print(f"[fish-speech] torch.compile 初始化失敗，改用未編譯模式：{exc}", file=sys.stderr, flush=True)
+    elif args.compile:
+        print("[fish-speech] 非 CUDA 裝置，略過 torch.compile", file=sys.stderr, flush=True)
+
+    def fall_back_to_eager(reason: str) -> None:
+        """永久切回未編譯的解碼函式（編譯或編譯版推論失敗時使用）。"""
+        nonlocal decode_one_token, compiled_active
+        brief = " ".join(reason.split())[:300]
+        print(f"[fish-speech] 編譯版解碼失敗，退回未編譯模式：{brief}", file=sys.stderr, flush=True)
+        decode_one_token = eager_decode_one_token
+        compiled_active = False
+        try:
+            torch._dynamo.reset()
+        except Exception as exc:
+            print(f"[fish-speech] 重設 torch.compile 狀態失敗（忽略）：{exc}", file=sys.stderr, flush=True)
 
     vq_ckpt = checkpoint / "firefly-gan-vq-fsq-8x1024-21hz-generator.pth"
     decoder = load_decoder("firefly_gan_vq", vq_ckpt, device=device)
@@ -161,11 +203,19 @@ def main() -> int:
             return audio[0, 0].float().cpu().numpy()
 
     # ready 前先跑一次完整推論預熱（僅 CUDA；CPU 後備時略過以免撞啟動逾時）。結果丟棄，失敗不阻斷 ready。
+    # 啟用 --compile 時編譯在此觸發並驗證；編譯版預熱失敗則退回未編譯並重跑一次預熱。
     warmup_seconds = 0.0
     if device == "cuda":
         warmup_start = time.perf_counter()
+        warmup_text = "你好，今天天气真不错。"
         try:
-            run_inference("你好，今天天气真不错。", args.seed, 64, decode_one_token)
+            try:
+                run_inference(warmup_text, args.seed, 64, decode_one_token)
+            except Exception as exc:
+                if not compiled_active:
+                    raise
+                fall_back_to_eager(str(exc))
+                run_inference(warmup_text, args.seed, 64, decode_one_token)
             warmup_seconds = time.perf_counter() - warmup_start
         except Exception as exc:
             print(f"[fish-speech] 預熱推論失敗（不影響就緒）：{exc}", file=sys.stderr, flush=True)
@@ -182,6 +232,7 @@ def main() -> int:
             "sampleRate": target_sr,
             "loadSeconds": round(load_seconds, 3),
             "warmupSeconds": round(warmup_seconds, 3),
+            "compiled": compiled_active,
             "vramAllocatedMb": vram_mb,
         }
     )
@@ -263,14 +314,26 @@ def main() -> int:
                 raise _GenerationCancelled()
             return decode_one_token(*d_args, **d_kwargs)
 
-        try:
-            wav_np = run_inference(
+        def run_request():
+            return run_inference(
                 text,
                 seed,
                 max_new_tokens,
                 cancellable_decode,
                 should_cancel=lambda: is_cancelled(req_id),
             )
+
+        try:
+            try:
+                wav_np = run_request()
+            except _GenerationCancelled:
+                raise
+            except Exception as exc:
+                # 編譯版執行期失敗：永久切回未編譯並以 eager 重試一次；重試仍失敗才回報錯誤。
+                if not compiled_active:
+                    raise
+                fall_back_to_eager(str(exc))
+                wav_np = run_request()
 
             if is_cancelled(req_id):
                 raise _GenerationCancelled()

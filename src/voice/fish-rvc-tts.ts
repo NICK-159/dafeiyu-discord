@@ -21,6 +21,8 @@ export interface WorkerReadyInfo {
   device?: string;
   loadSeconds?: number;
   warmupSeconds?: number;
+  /** Fish worker 是否實際以 torch.compile 編譯版就緒（未啟用或已退回時為 false）。 */
+  compiled?: boolean;
   vramAllocatedMb?: number;
   sampleRate?: number;
 }
@@ -32,6 +34,7 @@ export function parseReadyInfo(parsed: Record<string, unknown>): WorkerReadyInfo
     ...(typeof parsed.device === "string" ? { device: parsed.device } : {}),
     ...(typeof parsed.loadSeconds === "number" ? { loadSeconds: parsed.loadSeconds } : {}),
     ...(typeof parsed.warmupSeconds === "number" ? { warmupSeconds: parsed.warmupSeconds } : {}),
+    ...(typeof parsed.compiled === "boolean" ? { compiled: parsed.compiled } : {}),
     ...(typeof parsed.vramAllocatedMb === "number"
       ? { vramAllocatedMb: parsed.vramAllocatedMb }
       : {}),
@@ -113,6 +116,7 @@ export class NdjsonPythonWorker implements PersistentWorkerClient {
     private readonly args: readonly string[],
     private readonly startupTimeoutMs: number = DEFAULT_STARTUP_TIMEOUT_MS,
     private readonly onLog?: (message: string) => void,
+    private readonly extraEnv: Readonly<Record<string, string>> = {},
   ) {}
 
   private log(message: string): void {
@@ -163,6 +167,7 @@ export class NdjsonPythonWorker implements PersistentWorkerClient {
           // 強制 Python 啟用 UTF-8（避免 Windows CP950 終端機將 UTF-8 中文／日文解成亂碼）
           env: {
             ...process.env,
+            ...this.extraEnv,
             PYTHONUTF8: "1",
             PYTHONIOENCODING: "utf-8",
           },
@@ -232,8 +237,9 @@ export class NdjsonPythonWorker implements PersistentWorkerClient {
               info.warmupSeconds !== undefined && info.warmupSeconds > 0
                 ? `（含預熱 ${info.warmupSeconds}s）`
                 : "";
+            const compiledNote = info.compiled === true ? "｜已編譯加速" : "";
             this.log(
-              `模型已常駐就緒（裝置：${info.device ?? "unknown"}｜載入：${info.loadSeconds ?? "?"}s${warmupNote}｜PyTorch 顯存：${info.vramAllocatedMb ?? "?"} MB）`,
+              `模型已常駐就緒（裝置：${info.device ?? "unknown"}｜載入：${info.loadSeconds ?? "?"}s${warmupNote}${compiledNote}｜PyTorch 顯存：${info.vramAllocatedMb ?? "?"} MB）`,
             );
             finishStart(() => resolve(info));
             continue;
@@ -433,6 +439,46 @@ export class NdjsonPythonWorker implements PersistentWorkerClient {
   }
 }
 
+/** 組出 Fish Speech worker 的命令列參數；compile 為 true 時附加 --compile。 */
+export function buildFishWorkerArgs(cfg: FishRvcTtsConfig, refTextFile: string): string[] {
+  return [
+    "--repo",
+    cfg.fishRepo,
+    "--checkpoint",
+    cfg.fishCheckpointDir,
+    "--ref-audio",
+    cfg.refAudioPath,
+    "--ref-text-file",
+    refTextFile,
+    "--device",
+    cfg.device,
+    "--seed",
+    String(cfg.seed),
+    ...(cfg.compile ? ["--compile"] : []),
+  ];
+}
+
+/**
+ * Fish Speech worker 額外環境變數：啟用編譯時把 inductor／triton 編譯快取固定在專案 data 目錄下，
+ * 讓之後啟動可重用快取；環境已自行指定者不覆蓋。
+ */
+export function buildFishWorkerEnv(
+  cfg: FishRvcTtsConfig,
+  baseEnv: Readonly<Record<string, string | undefined>> = process.env,
+  projectRoot: string = PROJECT_ROOT,
+): Record<string, string> {
+  if (!cfg.compile) return {};
+  const cacheRoot = path.join(projectRoot, "data", "cache", "fish-compile");
+  const extra: Record<string, string> = {};
+  if (!baseEnv.TORCHINDUCTOR_CACHE_DIR) {
+    extra.TORCHINDUCTOR_CACHE_DIR = path.join(cacheRoot, "inductor");
+  }
+  if (!baseEnv.TRITON_CACHE_DIR) {
+    extra.TRITON_CACHE_DIR = path.join(cacheRoot, "triton");
+  }
+  return extra;
+}
+
 export interface FishRvcWorkerBundle {
   fish: PersistentWorkerClient;
   rvc: PersistentWorkerClient | null;
@@ -527,22 +573,10 @@ export class FishRvcTtsProvider implements TtsProvider {
       "fish-speech",
       cfg.fishPython,
       fishScript,
-      [
-        "--repo",
-        cfg.fishRepo,
-        "--checkpoint",
-        cfg.fishCheckpointDir,
-        "--ref-audio",
-        cfg.refAudioPath,
-        "--ref-text-file",
-        normalizedRefFile,
-        "--device",
-        cfg.device,
-        "--seed",
-        String(cfg.seed),
-      ],
+      buildFishWorkerArgs(cfg, normalizedRefFile),
       cfg.startupTimeoutMs,
       this.options.onLog,
+      buildFishWorkerEnv(cfg),
     );
 
     const rvc = cfg.rvcEnabled

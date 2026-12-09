@@ -5,6 +5,8 @@ import { ConfigError, loadAppConfig, type FishRvcTtsConfig } from "../src/config
 import {
   FishRvcTtsProvider,
   TtsQueueFullError,
+  buildFishWorkerArgs,
+  buildFishWorkerEnv,
   parseReadyInfo,
   sanitizeWorkerError,
   toAsciiSafeJson,
@@ -57,6 +59,7 @@ const SAMPLE_FISH_RVC_CONFIG: FishRvcTtsConfig = {
   maxPending: 4,
   startupTimeoutMs: 60000,
   warmUpOnStart: false,
+  compile: false,
 };
 
 test("segmentMultilingualTts 支援中英日與混合語句，保留原文順序並僅對中文做簡體正規化", () => {
@@ -474,6 +477,94 @@ test("sanitizeWorkerError 遮蔽本機絕對路徑，loadAppConfig 正確驗證 
   assert.equal(cfg.voice.tts.fishRvc.seed, 42);
 });
 
+test("TTS_FISH_COMPILE 解析：預設關閉、啟用時啟動逾時預設拉到 300000 且不覆蓋明確設定", () => {
+  const fishEnv = {
+    ...BASE_ENV,
+    VOICE_ENABLED: "true",
+    TTS_PROVIDER: "fish-rvc",
+    TTS_FISH_PYTHON: "vendor/fish-speech/.venv/Scripts/python.exe",
+    TTS_FISH_REPO: "vendor/fish-speech/repo",
+    TTS_FISH_CHECKPOINT_DIR: "vendor/fish-speech/checkpoints/model",
+    TTS_FISH_REF_AUDIO: "vendor/voice/ref/000.wav",
+    TTS_FISH_REF_TEXT: "vendor/voice/ref/000.txt",
+    TTS_FISH_RVC_ENABLED: "false",
+  };
+
+  const off = loadAppConfig(fishEnv).voice.tts.fishRvc;
+  assert.ok(off);
+  assert.equal(off.compile, false);
+  assert.equal(off.startupTimeoutMs, 120000);
+
+  const on = loadAppConfig({ ...fishEnv, TTS_FISH_COMPILE: "true" }).voice.tts.fishRvc;
+  assert.ok(on);
+  assert.equal(on.compile, true);
+  assert.equal(on.startupTimeoutMs, 300000);
+
+  const explicit = loadAppConfig({
+    ...fishEnv,
+    TTS_FISH_COMPILE: "true",
+    TTS_FISH_STARTUP_TIMEOUT_MS: "90000",
+  }).voice.tts.fishRvc;
+  assert.ok(explicit);
+  assert.equal(explicit.compile, true);
+  assert.equal(explicit.startupTimeoutMs, 90000);
+
+  const offExplicit = loadAppConfig({
+    ...fishEnv,
+    TTS_FISH_COMPILE: "false",
+    TTS_FISH_STARTUP_TIMEOUT_MS: "60000",
+  }).voice.tts.fishRvc;
+  assert.ok(offExplicit);
+  assert.equal(offExplicit.compile, false);
+  assert.equal(offExplicit.startupTimeoutMs, 60000);
+
+  assert.throws(() => loadAppConfig({ ...fishEnv, TTS_FISH_COMPILE: "yes" }), ConfigError);
+});
+
+test("buildFishWorkerArgs／buildFishWorkerEnv：僅在 compile 啟用時附加 --compile 與編譯快取目錄，且不覆蓋既有環境變數", () => {
+  const baseArgs = [
+    "--repo",
+    "fish-repo",
+    "--checkpoint",
+    "fish-ckpt",
+    "--ref-audio",
+    "ref.wav",
+    "--ref-text-file",
+    "ref-simplified.txt",
+    "--device",
+    "cuda",
+    "--seed",
+    "42",
+  ];
+  assert.deepEqual(buildFishWorkerArgs(SAMPLE_FISH_RVC_CONFIG, "ref-simplified.txt"), baseArgs);
+  const compileCfg: FishRvcTtsConfig = { ...SAMPLE_FISH_RVC_CONFIG, compile: true };
+  assert.deepEqual(buildFishWorkerArgs(compileCfg, "ref-simplified.txt"), [
+    ...baseArgs,
+    "--compile",
+  ]);
+
+  assert.deepEqual(buildFishWorkerEnv(SAMPLE_FISH_RVC_CONFIG, {}, "root"), {});
+  const extra = buildFishWorkerEnv(compileCfg, {}, "root");
+  assert.deepEqual(Object.keys(extra).sort(), ["TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR"]);
+  assert.match(extra.TORCHINDUCTOR_CACHE_DIR ?? "", /^root[\\/]data[\\/]cache[\\/]fish-compile[\\/]/);
+  assert.match(extra.TRITON_CACHE_DIR ?? "", /^root[\\/]data[\\/]cache[\\/]fish-compile[\\/]/);
+  assert.notEqual(extra.TORCHINDUCTOR_CACHE_DIR, extra.TRITON_CACHE_DIR);
+
+  // 使用者已自行指定的快取目錄不得被覆蓋
+  assert.deepEqual(
+    buildFishWorkerEnv(compileCfg, { TORCHINDUCTOR_CACHE_DIR: "custom-inductor" }, "root"),
+    { TRITON_CACHE_DIR: extra.TRITON_CACHE_DIR },
+  );
+  assert.deepEqual(
+    buildFishWorkerEnv(
+      compileCfg,
+      { TORCHINDUCTOR_CACHE_DIR: "custom-inductor", TRITON_CACHE_DIR: "custom-triton" },
+      "root",
+    ),
+    {},
+  );
+});
+
 test("[ja]/[en] 語系標記優先分段、簡轉繁不破壞日文、且字幕與對話歷史完全剝除標籤", async () => {
   // 1. 極端無標點無引導詞混寫：透過 [ja]...[/ja] 精準鎖定日文段且不被 OpenCC 改成繁體
   const converted = toTraditionalTaiwan("我今天超爱[ja]天気の子[/ja]和[ja]短い日常会話はバッチリですよ！[/ja]");
@@ -567,6 +658,7 @@ test("parseReadyInfo 解析 ready 訊息：支援 warmupSeconds、容許缺欄�
       sampleRate: 44100,
       loadSeconds: 21.5,
       warmupSeconds: 6.25,
+      compiled: true,
       vramAllocatedMb: 3100.4,
     }),
     {
@@ -574,6 +666,7 @@ test("parseReadyInfo 解析 ready 訊息：支援 warmupSeconds、容許缺欄�
       device: "cuda",
       loadSeconds: 21.5,
       warmupSeconds: 6.25,
+      compiled: true,
       vramAllocatedMb: 3100.4,
       sampleRate: 44100,
     },
@@ -586,6 +679,9 @@ test("parseReadyInfo 解析 ready 訊息：支援 warmupSeconds、容許缺欄�
   });
   assert.equal(parseReadyInfo({ type: "ready", warmupSeconds: 0 }).warmupSeconds, 0);
   assert.deepEqual(parseReadyInfo({ type: "ready" }), {});
+  // compiled 為 false（未啟用或已退回未編譯）也要保留；非布林值忽略
+  assert.equal(parseReadyInfo({ type: "ready", compiled: false }).compiled, false);
+  assert.equal(parseReadyInfo({ type: "ready", compiled: "true" }).compiled, undefined);
 
   // 型別錯誤的欄位一律忽略，不得帶入結果
   assert.deepEqual(
