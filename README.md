@@ -112,6 +112,14 @@ cp .env.example .env
 | `OVERLAY_HOST` | 疊加頁監聽位址（預設僅限本機存取） | `127.0.0.1` |
 | `OVERLAY_PORT` | 疊加頁監聽埠號（1024～65535） | `3030` |
 | `OVERLAY_FADE_MS` | 說完後字幕自動淡出毫秒數（1000～60000） | `6000` |
+| `ACTIVITY_ENABLED` | 是否啟用 Discord Activity 多語音房內嵌舞台（各伺服器獨立 Live2D／字幕，不需開 VTube Studio 或 OBS） | `false` |
+| `ACTIVITY_HOST` / `ACTIVITY_PORT` | Activity 舞台伺服器本機監聽位址與埠號（搭配 Cloudflare Tunnel 轉發，免對外開 Port） | `127.0.0.1` / `3031` |
+| `ACTIVITY_FADE_MS` | Activity 舞台字幕自動淡出毫秒數（1000～60000） | `6000` |
+| `DISCORD_CLIENT_ID` / `DISCORD_CLIENT_SECRET` | Discord App OAuth2 編號與密鑰（`ACTIVITY_ENABLED=true` 時必填） | 留空 |
+| `ACTIVITY_MODEL_DIR` | 本機 Live2D 模型資料夾路徑（含 `.model3.json`；留空自動改用動態語音舞台） | 留空 |
+| `ACTIVITY_VENDOR_DIR` | 網頁 Live2D 前端元件目錄（可執行 `npm run download:activity` 自動下載） | `data/activity-vendor` |
+| `ACTIVITY_STRICT_VOICE_CHECK` | 是否限制觀看者必須正在對應語音頻道內才能加入該房推播；啟用時離開語音頻道會即時中斷舞台連線（舞台憑證到期一律中斷並自動重新驗證） | `true` |
+| `ACTIVITY_DEV_PREVIEW` | 僅供本機瀏覽器預覽用（`ACTIVITY_HOST` 必須為 loopback，只接受本機直連、不經 Tunnel 的請求，且只能看到 `dev:` 預覽房），正式對外應維持關閉 | `false` |
 | `DISCORD_BURST_REPLY` | 短篇文字回覆拆成 2～3 則短訊並搭配「正在輸入…」停頓（不拆程式碼區塊） | `true` |
 | `DISCORD_REACTIONS_ENABLED` | 允許模型偶爾對原訊息加上單一表情符號反應 | `true` |
 | `DISCORD_PRESENCE_ENABLED` | 依台灣時段自動同步 Discord 線上狀態與作息 | `true` |

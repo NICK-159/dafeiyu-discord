@@ -331,7 +331,7 @@ export class VoiceChatPipeline {
       state.abortController = null;
     }
     this.options.voice.stopPlayback(guildId);
-    this.options.onOverlayEvent?.({ state: "idle" });
+    this.options.onOverlayEvent?.({ state: "idle", guildId });
   }
 
   /** 徹底清除該伺服器的語音狀態與旁聽暫存（供 /reset、/leave 或斷線時呼叫）。 */
@@ -457,6 +457,8 @@ export class VoiceChatPipeline {
       speaker: batch.overlaySpeaker,
       userText: batch.overlayUserText,
       replyText: "",
+      guildId,
+      channelId: batch.channelId,
     });
 
     const useFishRvcLangTags = tts?.name === "fish-rvc";
@@ -496,7 +498,7 @@ export class VoiceChatPipeline {
       );
     } catch (error) {
       if (!this.isStale(guildId, gen, signal)) {
-        this.options.onOverlayEvent?.({ state: "idle" });
+        this.options.onOverlayEvent?.({ state: "idle", guildId, channelId: batch.channelId });
         this.log(`語音回覆生成失敗：${error instanceof Error ? error.message : String(error)}`);
       }
       this.finishTurnAndContinue(guildId, state, gen);
@@ -522,6 +524,8 @@ export class VoiceChatPipeline {
         speaker: batch.overlaySpeaker,
         userText: batch.overlayUserText,
         replyText: answer,
+        guildId,
+        channelId: batch.channelId,
       });
       this.log(
         `${batch.speakerLabel}：「${batch.logUserText}」→「${answer}」（ASR ${batch.maxAsrMs}ms｜LLM ${llmMs}ms｜未啟用 TTS）`,
@@ -568,16 +572,18 @@ export class VoiceChatPipeline {
           speaker: batch.overlaySpeaker,
           userText: batch.overlayUserText,
           replyText: currentSentence.displayText,
+          guildId,
+          channelId: batch.channelId,
         });
         const played = await voice.playPcmAndWait(guildId, pcm, signal);
         if (!played || this.isStale(guildId, gen, signal)) return;
       }
       if (!this.isStale(guildId, gen, signal)) {
-        this.options.onOverlayEvent?.({ state: "idle" });
+        this.options.onOverlayEvent?.({ state: "idle", guildId, channelId: batch.channelId });
       }
     } catch (error) {
       if (!isAbortError(error) && !this.isStale(guildId, gen, signal)) {
-        this.options.onOverlayEvent?.({ state: "idle" });
+        this.options.onOverlayEvent?.({ state: "idle", guildId, channelId: batch.channelId });
         this.log(`語音合成或播放失敗：${error instanceof Error ? error.message : String(error)}`);
       }
     } finally {

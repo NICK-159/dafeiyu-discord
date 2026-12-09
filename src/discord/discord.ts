@@ -5,6 +5,7 @@ import {
   GatewayIntentBits,
   MessageFlags,
   PermissionFlagsBits,
+  Routes,
   SlashCommandBuilder,
   cleanContent,
   type Message,
@@ -732,9 +733,25 @@ export async function handleSlashCommand(
   }
 }
 
+export interface VoiceStateChangeEvent {
+  guildId: string;
+  userId: string;
+  /** 是否為大肥魚機器人本人的語音狀態。 */
+  isSelf: boolean;
+  oldChannelId: string | null;
+  channelId: string | null;
+}
+
 export interface DiscordBotOptions {
   token: string;
   activityAwarenessEnabled?: boolean;
+  /** 是否自動向 Discord 註冊全域 Activity 進入點指令（PRIMARY_ENTRY_POINT / handler=2）。 */
+  activityEntryPointEnabled?: boolean;
+  /**
+   * 選填：轉交所有成員（含機器人本人）的語音狀態變更，供 Discord Activity 舞台
+   * 追蹤機器人所在頻道並中斷已離開語音頻道的觀眾連線。設定時會一併訂閱 GuildVoiceStates intent。
+   */
+  onVoiceStateUpdate?: (event: VoiceStateChangeEvent) => void;
   /** 允許自動同步歷史、抽取記憶與撰寫小日記的頻道清單（空代表不自動存檔任何頻道）。 */
   memoryChannels: ReadonlySet<string>;
   /** 若由舊版 ALLOWED_CHANNELS 向下相容載入則為 true，啟動時輸出改名提醒。 */
@@ -1370,7 +1387,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
     ...activityIntents(options.activityAwarenessEnabled === true),
-    ...(options.voice ? [GatewayIntentBits.GuildVoiceStates] : []),
+    ...(options.voice || options.onVoiceStateUpdate ? [GatewayIntentBits.GuildVoiceStates] : []),
   ];
 
   const client = new Client({
@@ -1426,6 +1443,39 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
         }
       }),
     );
+
+    if (options.activityEntryPointEnabled) {
+      void (async () => {
+        try {
+          const existing = (await ready.rest.get(
+            Routes.applicationCommands(ready.application.id),
+          )) as Array<{ id: string; name: string; type?: number; handler?: number }>;
+          const entry = existing.find((cmd) => cmd.type === 4);
+          if (!entry) {
+            await ready.rest.post(Routes.applicationCommands(ready.application.id), {
+              body: {
+                name: "launch",
+                description: "開啟大肥魚語音舞台（Live2D 與即時字幕）",
+                type: 4,
+                handler: 2,
+                integration_types: [0],
+                contexts: [0],
+              },
+            });
+            console.log("[discord] 已註冊全域 Activity 進入點指令（/launch）");
+          } else {
+            console.log(
+              `[discord] 全域 Activity 進入點指令已就緒（/${entry.name}，handler=${entry.handler ?? "未知"}）`,
+            );
+          }
+        } catch (error) {
+          console.warn(
+            "[discord] 註冊 Activity 進入點指令失敗：",
+            error instanceof Error ? error.message : error,
+          );
+        }
+      })();
+    }
 
     if (options.archiveStore && options.memoryChannels.size > 0) {
       const store = options.archiveStore;
@@ -1510,6 +1560,22 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
       const botId = client.user?.id;
       if (!botId || newState.id !== botId) return;
       voice.handleBotVoiceStateUpdate(oldState, newState);
+    });
+  }
+  if (options.onVoiceStateUpdate) {
+    const onVoiceStateUpdate = options.onVoiceStateUpdate;
+    client.on(Events.VoiceStateUpdate, (oldState, newState) => {
+      try {
+        onVoiceStateUpdate({
+          guildId: newState.guild.id,
+          userId: newState.id,
+          isSelf: newState.id === client.user?.id,
+          oldChannelId: oldState.channelId ?? null,
+          channelId: newState.channelId ?? null,
+        });
+      } catch (error) {
+        console.error("[discord] 處理語音狀態事件失敗：", error instanceof Error ? error.message : error);
+      }
     });
   }
   client.on(Events.InteractionCreate, (interaction) => {

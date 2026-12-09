@@ -157,6 +157,27 @@ export interface OverlayConfig {
   fadeMs: number;
 }
 
+/** 判斷綁定主機是否為本機 loopback（127.0.0.0/8、::1、localhost）。 */
+export function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[(.*)\]$/, "$1");
+  if (normalized === "localhost" || normalized === "::1") return true;
+  const v4 = normalized.startsWith("::ffff:") ? normalized.slice("::ffff:".length) : normalized;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(v4);
+}
+
+export interface ActivityConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  fadeMs: number;
+  clientId: string;
+  clientSecret: string;
+  modelDir: string | undefined;
+  vendorDir: string;
+  strictVoiceCheck: boolean;
+  allowDevPreview: boolean;
+}
+
 export interface LivenessConfig {
   burstReply: boolean;
   reactionsEnabled: boolean;
@@ -192,6 +213,7 @@ export interface AppConfig {
   voice: VoiceConfig;
   vts: VtsConfig;
   overlay: OverlayConfig;
+  activity: ActivityConfig;
   liveness: LivenessConfig;
 }
 
@@ -559,6 +581,38 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     fadeMs: readInt(env, "OVERLAY_FADE_MS", 6000, 1000, 60000),
   };
 
+  const activityEnabled = readBool(env, "ACTIVITY_ENABLED", false);
+  const activityClientId = env.DISCORD_CLIENT_ID?.trim() || "";
+  const activityClientSecret = env.DISCORD_CLIENT_SECRET?.trim() || "";
+  if (activityEnabled) {
+    if (!activityClientId || !/^\d{17,20}$/.test(activityClientId)) {
+      throw new ConfigError("ACTIVITY_ENABLED=true 時必須設定有效的 DISCORD_CLIENT_ID（應用程式 ID）");
+    }
+    if (!activityClientSecret) {
+      throw new ConfigError("ACTIVITY_ENABLED=true 時必須設定 DISCORD_CLIENT_SECRET（OAuth2 Client Secret）");
+    }
+  }
+  const activityHost = env.ACTIVITY_HOST?.trim() || "127.0.0.1";
+  const activityAllowDevPreview = readBool(env, "ACTIVITY_DEV_PREVIEW", false);
+  if (activityAllowDevPreview && !isLoopbackHost(activityHost)) {
+    // 本機預覽憑證不經 Discord 驗證，僅允許綁定 loopback；對外綁定時直接拒絕啟動
+    throw new ConfigError("ACTIVITY_DEV_PREVIEW=true 時 ACTIVITY_HOST 必須為 127.0.0.1、::1 或 localhost");
+  }
+  const activityModelDirRaw = env.ACTIVITY_MODEL_DIR?.trim();
+  const activityVendorDirRaw = env.ACTIVITY_VENDOR_DIR?.trim() || "data/activity-vendor";
+  const activity: ActivityConfig = {
+    enabled: activityEnabled,
+    host: activityHost,
+    port: readInt(env, "ACTIVITY_PORT", 3031, 1024, 65535),
+    fadeMs: readInt(env, "ACTIVITY_FADE_MS", 6000, 1000, 60000),
+    clientId: activityClientId,
+    clientSecret: activityClientSecret,
+    modelDir: activityModelDirRaw ? resolvePersonaPath(activityModelDirRaw) : undefined,
+    vendorDir: resolvePersonaPath(activityVendorDirRaw),
+    strictVoiceCheck: readBool(env, "ACTIVITY_STRICT_VOICE_CHECK", true),
+    allowDevPreview: activityAllowDevPreview,
+  };
+
   const rawTriggerWords =
     env.NAME_TRIGGER_WORDS !== undefined ? env.NAME_TRIGGER_WORDS : "大肥魚,肥魚";
   const nameTriggerWords = rawTriggerWords
@@ -625,6 +679,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     voice,
     vts,
     overlay,
+    activity,
     liveness,
   };
 }

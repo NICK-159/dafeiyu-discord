@@ -15,6 +15,10 @@ export interface OverlayUpdate {
   speaker?: string;
   userText?: string;
   replyText?: string;
+  /** 選填：發起此語音事件的伺服器 ID（供 Discord Activity 分房推播）。 */
+  guildId?: string;
+  /** 選填：發起此語音事件的語音頻道 ID。 */
+  channelId?: string;
 }
 
 export interface OverlayServerOptions {

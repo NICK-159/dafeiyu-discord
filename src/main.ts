@@ -44,14 +44,42 @@ async function main(): Promise<void> {
     nameTriggerCooldownMs: config.liveness.nameTriggerCooldownMs,
   });
 
-  // Discord 分支若啟用 VTube Studio，先準備轉接層（驗證設定後才啟動連線）。
+  // Discord 分支若啟用 VTube Studio 或 Discord Activity，先準備轉接層與表情目錄。
   // 表情與動作改以動態 system prompt 注入＋內聯 [live2d:名稱] 標籤零延遲觸發，不增加額外工具呼叫往返。
   let vts: import("./live2d/vts.js").VtsAdapter | null = null;
   let parseLive2dTags: typeof import("./live2d/vts.js").parseAndStripLive2dTags | null = null;
-  if (!cliMode && config.vts.enabled) {
+  let activityModelCatalog: import("./activity/model-catalog.js").ActivityModelCatalog | null = null;
+  let activityHub: import("./activity/stage-hub.js").ActivityStageHub | null = null;
+  const voiceChannelToGuild = new Map<string, string>();
+
+  if (!cliMode && (config.vts.enabled || config.activity.enabled)) {
     const vtsMod = await import("./live2d/vts.js");
-    vts = new vtsMod.VtsAdapter({ config: config.vts });
     parseLive2dTags = vtsMod.parseAndStripLive2dTags;
+    if (config.vts.enabled) {
+      vts = new vtsMod.VtsAdapter({ config: config.vts });
+    }
+    if (config.activity.enabled) {
+      const [{ loadActivityModelCatalog }, { ActivityStageHub }] = await Promise.all([
+        import("./activity/model-catalog.js"),
+        import("./activity/stage-hub.js"),
+      ]);
+      if (config.activity.modelDir) {
+        activityModelCatalog = loadActivityModelCatalog(
+          config.activity.modelDir,
+          config.vts.excludeActions,
+        );
+        if (!activityModelCatalog) {
+          console.warn(
+            "[activity] 在設定的 ACTIVITY_MODEL_DIR 找不到 .model3.json，將改以動態語音舞台模式呈現。",
+          );
+        }
+      }
+      activityHub = new ActivityStageHub({
+        modelCatalog: activityModelCatalog,
+        lipSyncGain: config.vts.lipSyncGain,
+        expressionAutoResetMs: config.vts.expressionAutoResetMs,
+      });
+    }
   }
 
   const engine = new ChatEngine({
@@ -64,9 +92,11 @@ async function main(): Promise<void> {
     budgetPercentages: config.budgetPercentages,
     getSystemPromptAddon: (channelId: string, opts?: { skipLive2d?: boolean }) => {
       const parts: string[] = [];
-      if (vts && !opts?.skipLive2d) {
-        const vtsSection = vts.getPromptCapabilitySection();
-        if (vtsSection) parts.push(vtsSection);
+      if (!opts?.skipLive2d) {
+        const live2dSection =
+          vts?.getPromptCapabilitySection() ||
+          (channelId.startsWith("voice:") ? activityModelCatalog?.getPromptCapabilitySection() : undefined);
+        if (live2dSection) parts.push(live2dSection);
       }
       // 終端機或語音模式也帶入簡潔時間感與心情狀態（Discord 文字由 discord.ts 帶入完整互動段）
       if (cliMode || channelId.startsWith("voice:")) {
@@ -82,10 +112,18 @@ async function main(): Promise<void> {
     },
     transformReply: (raw: string, channelId: string, opts?: { skipLive2d?: boolean }) => {
       let current = raw;
-      if (vts && parseLive2dTags) {
+      if ((vts || activityHub) && parseLive2dTags) {
         const parsedLive2d = parseLive2dTags(current);
         if (!opts?.skipLive2d && parsedLive2d.directives.length > 0) {
-          void vts.applyDirectives(parsedLive2d.directives);
+          if (vts) {
+            void vts.applyDirectives(parsedLive2d.directives);
+          }
+          if (activityHub && channelId.startsWith("voice:")) {
+            const targetGuildId = voiceChannelToGuild.get(channelId.slice("voice:".length));
+            if (targetGuildId) {
+              activityHub.applyDirectives(targetGuildId, parsedLive2d.directives);
+            }
+          }
           if (config.liveness.moodEnabled) {
             const inferred = inferMoodFromLive2dDirectives(parsedLive2d.directives);
             if (inferred) livenessTracker.setMood(channelId, inferred);
@@ -166,7 +204,7 @@ async function main(): Promise<void> {
 
   // Discord 設定與 discord.js 只在此分支才讀取／載入；缺少 Token 會直接中止。
   const discordConfig = loadDiscordConfig();
-  const { startDiscordBot } = await import("./discord/discord.js");
+  const { isCommandChannelAllowed, startDiscordBot } = await import("./discord/discord.js");
   const { planRagLookup } = await import("./memory/rag.js");
   const db = (await import("./memory/db.js")).openDatabase(config.dbPath);
   const guildPersonaStore = new GuildPersonaStore(db);
@@ -224,12 +262,15 @@ async function main(): Promise<void> {
       overlay = null;
     }
   }
-  // OBS 透明字幕專屬於語音；語音狀態同時驅動 OBS 字幕與 VTS 姿態
+  // OBS 透明字幕與 Discord Activity 專屬於語音；語音狀態同時驅動 OBS、VTS 與對應伺服器的 Activity 舞台
   const onVoiceOverlayEvent =
-    overlay || vts
+    overlay || vts || activityHub
       ? (event: import("./live2d/overlay.js").OverlayUpdate) => {
           overlay?.update(event);
           vts?.setActivityState(event.state);
+          if (activityHub && event.guildId) {
+            activityHub.updateVoiceOverlay(event.guildId, event.channelId ?? "", event);
+          }
         }
       : undefined;
   const recentTextBridge = new RecentGuildTextBridge();
@@ -277,18 +318,81 @@ async function main(): Promise<void> {
         getRecentTextContext: (guildId, voiceText) => recentTextBridge.getContextForVoice(guildId, voiceText),
       });
       voice.setHooks({
-        onSpeechSegment: (segment) => voiceChat!.handleSpeechSegment(segment),
+        onSpeechSegment: (segment) => {
+          voiceChannelToGuild.set(segment.channelId, segment.guildId);
+          return voiceChat!.handleSpeechSegment(segment);
+        },
         onStopRequested: (guildId) => voiceChat!.cancelGuild(guildId),
-        onSessionClosed: (guildId) => voiceChat!.clearGuildContext(guildId),
+        onSessionClosed: (guildId) => {
+          voiceChat!.clearGuildContext(guildId);
+          activityHub?.clearGuild(guildId);
+        },
       });
     }
   }
 
-  if (voice && vts) {
+  if (voice && (vts || activityHub)) {
     voice.setHooks({
-      onPlaybackAudioStart: (_guildId, pcm) => vts.startLipSyncForPcm(pcm),
-      onPlaybackAudioEnd: () => vts.stopLipSync(),
+      onPlaybackAudioStart: (guildId, pcm) => {
+        vts?.startLipSyncForPcm(pcm);
+        activityHub?.startLipSync(guildId, pcm);
+      },
+      onPlaybackAudioEnd: (guildId) => {
+        vts?.stopLipSync();
+        activityHub?.stopLipSync(guildId);
+      },
     });
+  }
+
+  let activityServer: import("./activity/activity-server.js").ActivityServer | null = null;
+  if (config.activity.enabled && activityHub) {
+    const { ActivityServer } = await import("./activity/activity-server.js");
+    activityServer = new ActivityServer({
+      host: config.activity.host,
+      port: config.activity.port,
+      fadeMs: config.activity.fadeMs,
+      clientId: config.activity.clientId,
+      clientSecret: config.activity.clientSecret,
+      hub: activityHub,
+      modelCatalog: activityModelCatalog,
+      vendorDir: config.activity.vendorDir,
+      allowDevPreview: config.activity.allowDevPreview,
+      strictVoiceCheck: config.activity.strictVoiceCheck,
+      // 只讀 gateway 快取（GuildVoiceStates），不發 REST；伺服器不在快取時回傳 undefined 不中斷
+      isMemberInVoiceChannel: (guildId, channelId, userId) => {
+        const guild = client?.guilds.cache.get(guildId);
+        if (!guild) return undefined;
+        return guild.voiceStates.cache.get(userId)?.channelId === channelId;
+      },
+      authorizeMember: async (guildId, channelId, userId) => {
+        const guild = client?.guilds.cache.get(guildId);
+        if (!guild) {
+          return { allowed: false, reason: "大肥魚尚未加入此伺服器或連線尚未就緒" };
+        }
+        if (!isCommandChannelAllowed(channelId, discordConfig.commandChannels)) {
+          return { allowed: false, reason: "此頻道沒有開放使用大肥魚互動功能" };
+        }
+        const member =
+          guild.members.cache.get(userId) ??
+          (await guild.members.fetch(userId).catch(() => null));
+        if (!member) {
+          return { allowed: false, reason: "無法驗證你在這個伺服器的成員身分" };
+        }
+        if (config.activity.strictVoiceCheck && member.voice?.channelId !== channelId) {
+          return { allowed: false, reason: "請先進入這個語音頻道，再開啟大肥魚舞台" };
+        }
+        return { allowed: true };
+      },
+    });
+    try {
+      await activityServer.start();
+    } catch (error) {
+      console.warn(
+        `[activity] 無法啟動 Discord Activity 舞台（${config.activity.host}:${config.activity.port}）：`,
+        error instanceof Error ? error.message : error,
+      );
+      activityServer = null;
+    }
   }
   if (vts) {
     vts.start();
@@ -333,6 +437,7 @@ async function main(): Promise<void> {
     client = await startDiscordBot({
       token: discordConfig.token,
       activityAwarenessEnabled: discordConfig.activityAwarenessEnabled,
+      activityEntryPointEnabled: config.activity.enabled,
       memoryChannels: discordConfig.memoryChannels,
       usedLegacyAllowedChannels: discordConfig.usedLegacyAllowedChannels,
       commandChannels: discordConfig.commandChannels,
@@ -350,6 +455,19 @@ async function main(): Promise<void> {
       vts,
       ...(vts ? { onTextActivityState: (state) => vts.setActivityState(state) } : {}),
       ...(voice ? { isVoiceActive: (guildId) => voice.hasActiveConnection(guildId) } : {}),
+      ...(activityHub
+        ? {
+            onVoiceStateUpdate: (event) => {
+              if (event.isSelf) {
+                // 機器人加入／被移動語音頻道：舊頻道觀眾畫面清空，房間改綁新頻道
+                if (event.channelId) activityHub?.setGuildChannel(event.guildId, event.channelId);
+                else activityHub?.clearGuild(event.guildId);
+                return;
+              }
+              activityServer?.handleMemberVoiceStateUpdate(event.guildId, event.userId, event.channelId);
+            },
+          }
+        : {}),
       recentTextBridge,
       liveness: config.liveness,
       livenessTracker,
@@ -361,6 +479,8 @@ async function main(): Promise<void> {
     });
   } catch (error) {
     void overlay?.close();
+    void activityServer?.stop();
+    activityHub?.dispose();
     vts?.close();
     voice?.destroyAll();
     void ttsProvider?.close?.();
@@ -375,11 +495,13 @@ async function main(): Promise<void> {
     shuttingDown = true;
     console.log(`[main] 收到 ${signal}，正在關閉…`);
     void overlay?.close();
+    const activityCleanup = activityServer ? activityServer.stop().catch(() => undefined) : Promise.resolve();
+    activityHub?.dispose();
     voice?.destroyAll();
     autoMemory?.stop();
     const ttsCleanup = ttsProvider?.close ? ttsProvider.close().catch(() => undefined) : Promise.resolve();
     const vtsCleanup = vts ? vts.shutdown().catch(() => vts.close()) : Promise.resolve();
-    Promise.allSettled([ttsCleanup, vtsCleanup, client.destroy()])
+    Promise.allSettled([activityCleanup, ttsCleanup, vtsCleanup, client.destroy()])
       .finally(() => {
         db?.close();
         process.exit(0);
