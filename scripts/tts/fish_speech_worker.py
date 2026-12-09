@@ -114,6 +114,62 @@ def main() -> int:
         audio_lengths = torch.tensor([audios.shape[2]], device=device, dtype=torch.long)
         prompt_tokens = decoder.encode(audios, audio_lengths)[0][0].detach()
 
+    class _GenerationCancelled(Exception):
+        pass
+
+    def run_inference(text, seed, max_new_tokens, decode_fn, should_cancel=None):
+        """完整推論（語音碼生成＋解碼）；正式請求與預熱共用同一組取樣參數。"""
+
+        def check_cancel() -> None:
+            if should_cancel is not None and should_cancel():
+                raise _GenerationCancelled()
+
+        with torch.inference_mode():
+            torch.manual_seed(seed)
+            if device == "cuda":
+                torch.cuda.manual_seed(seed)
+
+            chunks = []
+            for response in generate_long(
+                model=model,
+                device=device,
+                decode_one_token=decode_fn,
+                text=text,
+                num_samples=1,
+                max_new_tokens=max_new_tokens,
+                top_p=0.7,
+                repetition_penalty=1.2,
+                temperature=0.7,
+                compile=False,
+                iterative_prompt=False,
+                chunk_length=150,
+                prompt_text=[ref_text],
+                prompt_tokens=[prompt_tokens],
+            ):
+                check_cancel()
+                if response.action == "sample":
+                    chunks.append(response.codes)
+
+            check_cancel()
+
+            if not chunks:
+                raise RuntimeError("Fish Speech 未產生任何語音編碼")
+
+            codes = torch.cat(chunks, dim=1)
+            lengths = torch.tensor([codes.shape[1]], device=device)
+            audio, _ = decoder.decode(indices=codes[None].long(), feature_lengths=lengths)
+            return audio[0, 0].float().cpu().numpy()
+
+    # ready 前先跑一次完整推論預熱（僅 CUDA；CPU 後備時略過以免撞啟動逾時）。結果丟棄，失敗不阻斷 ready。
+    warmup_seconds = 0.0
+    if device == "cuda":
+        warmup_start = time.perf_counter()
+        try:
+            run_inference("你好，今天天气真不错。", args.seed, 64, decode_one_token)
+            warmup_seconds = time.perf_counter() - warmup_start
+        except Exception as exc:
+            print(f"[fish-speech] 預熱推論失敗（不影響就緒）：{exc}", file=sys.stderr, flush=True)
+
     load_seconds = time.perf_counter() - load_start
     vram_mb = (
         round(torch.cuda.memory_allocated() / (1024 * 1024), 1) if device == "cuda" else 0.0
@@ -125,6 +181,7 @@ def main() -> int:
             "device": device,
             "sampleRate": target_sr,
             "loadSeconds": round(load_seconds, 3),
+            "warmupSeconds": round(warmup_seconds, 3),
             "vramAllocatedMb": vram_mb,
         }
     )
@@ -175,9 +232,6 @@ def main() -> int:
 
     threading.Thread(target=reader_loop, daemon=True).start()
 
-    class _GenerationCancelled(Exception):
-        pass
-
     while True:
         req = task_queue.get()
         if req is None:
@@ -210,43 +264,13 @@ def main() -> int:
             return decode_one_token(*d_args, **d_kwargs)
 
         try:
-            with torch.inference_mode():
-                torch.manual_seed(seed)
-                if device == "cuda":
-                    torch.cuda.manual_seed(seed)
-
-                chunks = []
-                for response in generate_long(
-                    model=model,
-                    device=device,
-                    decode_one_token=cancellable_decode,
-                    text=text,
-                    num_samples=1,
-                    max_new_tokens=max_new_tokens,
-                    top_p=0.7,
-                    repetition_penalty=1.2,
-                    temperature=0.7,
-                    compile=False,
-                    iterative_prompt=False,
-                    chunk_length=150,
-                    prompt_text=[ref_text],
-                    prompt_tokens=[prompt_tokens],
-                ):
-                    if is_cancelled(req_id):
-                        raise _GenerationCancelled()
-                    if response.action == "sample":
-                        chunks.append(response.codes)
-
-                if is_cancelled(req_id):
-                    raise _GenerationCancelled()
-
-                if not chunks:
-                    raise RuntimeError("Fish Speech 未產生任何語音編碼")
-
-                codes = torch.cat(chunks, dim=1)
-                lengths = torch.tensor([codes.shape[1]], device=device)
-                audio, _ = decoder.decode(indices=codes[None].long(), feature_lengths=lengths)
-                wav_np = audio[0, 0].float().cpu().numpy()
+            wav_np = run_inference(
+                text,
+                seed,
+                max_new_tokens,
+                cancellable_decode,
+                should_cancel=lambda: is_cancelled(req_id),
+            )
 
             if is_cancelled(req_id):
                 raise _GenerationCancelled()

@@ -5,6 +5,7 @@ import { ConfigError, loadAppConfig, type FishRvcTtsConfig } from "../src/config
 import {
   FishRvcTtsProvider,
   TtsQueueFullError,
+  parseReadyInfo,
   sanitizeWorkerError,
   toAsciiSafeJson,
   type PersistentWorkerClient,
@@ -555,4 +556,48 @@ test("[ja]/[en] 語系標記優先分段、簡轉繁不破壞日文、且字幕�
   await engine.reply("voice:c1", "下一句", "NICK");
   assert.ok(!seenHistoryCalls[1]!.includes("[ja]"));
   assert.ok(!seenHistoryCalls[1]!.includes("[en]"));
+});
+
+test("parseReadyInfo 解析 ready 訊息：支援 warmupSeconds、容許缺欄位並忽略型別錯誤欄位", () => {
+  assert.deepEqual(
+    parseReadyInfo({
+      type: "ready",
+      worker: "fish-speech",
+      device: "cuda",
+      sampleRate: 44100,
+      loadSeconds: 21.5,
+      warmupSeconds: 6.25,
+      vramAllocatedMb: 3100.4,
+    }),
+    {
+      worker: "fish-speech",
+      device: "cuda",
+      loadSeconds: 21.5,
+      warmupSeconds: 6.25,
+      vramAllocatedMb: 3100.4,
+      sampleRate: 44100,
+    },
+  );
+
+  // 舊版 worker 沒有 warmupSeconds；略過或失敗時為 0 也要保留
+  assert.deepEqual(parseReadyInfo({ type: "ready", device: "cpu", loadSeconds: 9 }), {
+    device: "cpu",
+    loadSeconds: 9,
+  });
+  assert.equal(parseReadyInfo({ type: "ready", warmupSeconds: 0 }).warmupSeconds, 0);
+  assert.deepEqual(parseReadyInfo({ type: "ready" }), {});
+
+  // 型別錯誤的欄位一律忽略，不得帶入結果
+  assert.deepEqual(
+    parseReadyInfo({
+      type: "ready",
+      worker: 1,
+      device: null,
+      loadSeconds: "21.5",
+      warmupSeconds: "6",
+      vramAllocatedMb: true,
+      sampleRate: { hz: 44100 },
+    }),
+    {},
+  );
 });

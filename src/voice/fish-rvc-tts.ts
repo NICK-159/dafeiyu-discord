@@ -20,8 +20,23 @@ export interface WorkerReadyInfo {
   worker?: string;
   device?: string;
   loadSeconds?: number;
+  warmupSeconds?: number;
   vramAllocatedMb?: number;
   sampleRate?: number;
+}
+
+/** 解析 worker 的 ready 訊息；型別不符的欄位一律忽略。 */
+export function parseReadyInfo(parsed: Record<string, unknown>): WorkerReadyInfo {
+  return {
+    ...(typeof parsed.worker === "string" ? { worker: parsed.worker } : {}),
+    ...(typeof parsed.device === "string" ? { device: parsed.device } : {}),
+    ...(typeof parsed.loadSeconds === "number" ? { loadSeconds: parsed.loadSeconds } : {}),
+    ...(typeof parsed.warmupSeconds === "number" ? { warmupSeconds: parsed.warmupSeconds } : {}),
+    ...(typeof parsed.vramAllocatedMb === "number"
+      ? { vramAllocatedMb: parsed.vramAllocatedMb }
+      : {}),
+    ...(typeof parsed.sampleRate === "number" ? { sampleRate: parsed.sampleRate } : {}),
+  };
 }
 
 export interface WorkerResponse {
@@ -211,18 +226,14 @@ export class NdjsonPythonWorker implements PersistentWorkerClient {
             continue;
           }
           if (parsed.type === "ready" && !settled) {
-            const info: WorkerReadyInfo = {
-              ...(typeof parsed.worker === "string" ? { worker: parsed.worker } : {}),
-              ...(typeof parsed.device === "string" ? { device: parsed.device } : {}),
-              ...(typeof parsed.loadSeconds === "number" ? { loadSeconds: parsed.loadSeconds } : {}),
-              ...(typeof parsed.vramAllocatedMb === "number"
-                ? { vramAllocatedMb: parsed.vramAllocatedMb }
-                : {}),
-              ...(typeof parsed.sampleRate === "number" ? { sampleRate: parsed.sampleRate } : {}),
-            };
+            const info = parseReadyInfo(parsed);
             this.readyInfo = info;
+            const warmupNote =
+              info.warmupSeconds !== undefined && info.warmupSeconds > 0
+                ? `（含預熱 ${info.warmupSeconds}s）`
+                : "";
             this.log(
-              `模型已常駐就緒（裝置：${info.device ?? "unknown"}｜載入：${info.loadSeconds ?? "?"}s｜PyTorch 顯存：${info.vramAllocatedMb ?? "?"} MB）`,
+              `模型已常駐就緒（裝置：${info.device ?? "unknown"}｜載入：${info.loadSeconds ?? "?"}s${warmupNote}｜PyTorch 顯存：${info.vramAllocatedMb ?? "?"} MB）`,
             );
             finishStart(() => resolve(info));
             continue;
