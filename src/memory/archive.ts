@@ -66,6 +66,155 @@ function rowToSequenced(row: Record<string, unknown>): SequencedArchivedMessage 
 }
 
 /**
+ * 純查詢（不寫入）：依 LLM 產生的關鍵詞清單檢索該頻道歷史，並將每筆命中擴展成前後 ±windowSize 則對話片段，
+ * 自動合併重疊片段並排除已出現在近期對話中的訊息。ChannelArchiveStore 與本機唯讀 Debug 工具共用。
+ */
+export function searchArchiveWithContext(
+  db: DatabaseSync,
+  channelId: string,
+  queries: readonly string[],
+  options: ContextSearchOptions = {},
+): ArchiveSnippet[] {
+  const cleaned = [
+    ...new Set(
+      queries
+        .flatMap((q) => q.trim().split(/\s+/))
+        .map((q) => q.trim())
+        .filter((q) => q.length >= 2),
+    ),
+  ];
+  if (cleaned.length === 0) return [];
+
+  const windowSize = Math.max(0, options.windowSize ?? 2);
+  const maxSnippets = Math.max(1, options.maxSnippets ?? 3);
+  const exclude = options.excludeIds;
+
+  const hits = new Map<number, { msg: SequencedArchivedMessage; score: number }>();
+  const record = (row: Record<string, unknown>, boost: number): void => {
+    const msg = rowToSequenced(row);
+    if (exclude?.has(msg.messageId)) return;
+    const existing = hits.get(msg.seq);
+    if (existing) {
+      existing.score += boost;
+    } else {
+      hits.set(msg.seq, { msg, score: boost });
+    }
+  };
+
+  const ftsStmt = db.prepare(`
+    SELECT m.seq, m.channel_id, m.message_id, m.created_at, m.author_id, m.speaker, m.content
+    FROM channel_messages_fts f
+    JOIN channel_messages m ON m.seq = f.rowid
+    WHERE m.channel_id = ? AND channel_messages_fts MATCH ?
+    ORDER BY m.created_at DESC
+    LIMIT 20
+  `);
+  const likeStmt = db.prepare(`
+    SELECT seq, channel_id, message_id, created_at, author_id, speaker, content
+    FROM channel_messages
+    WHERE channel_id = ? AND (content LIKE ? ESCAPE '\\' OR speaker LIKE ? ESCAPE '\\')
+    ORDER BY created_at DESC
+    LIMIT 20
+  `);
+
+  for (const term of cleaned) {
+    if (term.length >= 3) {
+      try {
+        for (const row of ftsStmt.all(channelId, escapeFtsPhrase(term))) {
+          record(row as Record<string, unknown>, term.length);
+        }
+      } catch {
+        // 忽略 FTS 語法邊界，退回 LIKE
+      }
+    }
+    // 同時以 LIKE 補足短詞與精確子字串命中
+    const pattern = `%${escapeLike(term)}%`;
+    for (const row of likeStmt.all(channelId, pattern, pattern)) {
+      record(row as Record<string, unknown>, 2);
+    }
+  }
+
+  if (hits.size === 0) return [];
+
+  const topHits = [...hits.values()]
+    .sort((a, b) => b.score - a.score || b.msg.createdAt - a.msg.createdAt)
+    .slice(0, maxSnippets * 2);
+
+  const beforeStmt = db.prepare(`
+    SELECT seq, channel_id, message_id, created_at, author_id, speaker, content
+    FROM channel_messages
+    WHERE channel_id = ? AND seq < ?
+    ORDER BY seq DESC
+    LIMIT ?
+  `);
+  const afterStmt = db.prepare(`
+    SELECT seq, channel_id, message_id, created_at, author_id, speaker, content
+    FROM channel_messages
+    WHERE channel_id = ? AND seq > ?
+    ORDER BY seq ASC
+    LIMIT ?
+  `);
+
+  // 展開每筆命中為 ±windowSize 的片段，並以時間／seq 合併重疊片段。
+  const rawWindows: SequencedArchivedMessage[][] = [];
+  for (const { msg } of topHits) {
+    const prev =
+      windowSize > 0
+        ? (beforeStmt.all(channelId, msg.seq, windowSize) as Record<string, unknown>[])
+            .map(rowToSequenced)
+            .reverse()
+        : [];
+    const next =
+      windowSize > 0
+        ? (afterStmt.all(channelId, msg.seq, windowSize) as Record<string, unknown>[]).map(
+            rowToSequenced,
+          )
+        : [];
+    const combined = [...prev, msg, ...next].filter((m) => !exclude?.has(m.messageId));
+    if (combined.length > 0) rawWindows.push(combined);
+  }
+
+  // 依片段起始 seq 排序並合併重疊片段（取前 maxSnippets 段）。
+  rawWindows.sort((a, b) => a[0]!.seq - b[0]!.seq);
+  const merged: ArchiveSnippet[] = [];
+  for (const win of rawWindows) {
+    const last = merged[merged.length - 1];
+    const lastEnd = last?.messages[last.messages.length - 1]?.seq;
+    if (last && lastEnd !== undefined && win[0]!.seq <= lastEnd + 1) {
+      const bySeq = new Map(last.messages.map((m) => [m.seq, m]));
+      for (const m of win) bySeq.set(m.seq, m);
+      last.messages = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+    } else {
+      merged.push({ messages: win });
+    }
+  }
+
+  return merged.slice(0, maxSnippets);
+}
+
+/**
+ * 純查詢（不寫入）：取得某頻道歸檔中最後 limit 則訊息（由舊到新，含 message_id），
+ * 供離線工具以歸檔取代 Discord 即時讀取的近期訊息。
+ */
+export function listRecentArchivedMessages(
+  db: DatabaseSync,
+  channelId: string,
+  limit: number,
+): SequencedArchivedMessage[] {
+  const capped = Math.max(1, Math.floor(limit));
+  const rows = db
+    .prepare(`
+      SELECT seq, channel_id, message_id, created_at, author_id, speaker, content
+      FROM channel_messages
+      WHERE channel_id = ?
+      ORDER BY created_at DESC, seq DESC
+      LIMIT ?
+    `)
+    .all(channelId, capped) as Record<string, unknown>[];
+  return rows.map(rowToSequenced).reverse();
+}
+
+/**
  * 頻道歷史資料表（與個人記憶共用同一個 SQLite 資料庫）：
  * 保存白名單頻道既有與新訊息，支援依 LLM 產生的關鍵詞檢索並帶回前後 ±2 則對話片段。
  */
@@ -297,121 +446,7 @@ export class ChannelArchiveStore {
     queries: readonly string[],
     options: ContextSearchOptions = {},
   ): ArchiveSnippet[] {
-    const cleaned = [
-      ...new Set(
-        queries
-          .flatMap((q) => q.trim().split(/\s+/))
-          .map((q) => q.trim())
-          .filter((q) => q.length >= 2),
-      ),
-    ];
-    if (cleaned.length === 0) return [];
-
-    const windowSize = Math.max(0, options.windowSize ?? 2);
-    const maxSnippets = Math.max(1, options.maxSnippets ?? 3);
-    const exclude = options.excludeIds;
-
-    const hits = new Map<number, { msg: SequencedArchivedMessage; score: number }>();
-    const record = (row: Record<string, unknown>, boost: number): void => {
-      const msg = rowToSequenced(row);
-      if (exclude?.has(msg.messageId)) return;
-      const existing = hits.get(msg.seq);
-      if (existing) {
-        existing.score += boost;
-      } else {
-        hits.set(msg.seq, { msg, score: boost });
-      }
-    };
-
-    const ftsStmt = this.db.prepare(`
-      SELECT m.seq, m.channel_id, m.message_id, m.created_at, m.author_id, m.speaker, m.content
-      FROM channel_messages_fts f
-      JOIN channel_messages m ON m.seq = f.rowid
-      WHERE m.channel_id = ? AND channel_messages_fts MATCH ?
-      ORDER BY m.created_at DESC
-      LIMIT 20
-    `);
-    const likeStmt = this.db.prepare(`
-      SELECT seq, channel_id, message_id, created_at, author_id, speaker, content
-      FROM channel_messages
-      WHERE channel_id = ? AND (content LIKE ? ESCAPE '\\' OR speaker LIKE ? ESCAPE '\\')
-      ORDER BY created_at DESC
-      LIMIT 20
-    `);
-
-    for (const term of cleaned) {
-      if (term.length >= 3) {
-        try {
-          for (const row of ftsStmt.all(channelId, escapeFtsPhrase(term))) {
-            record(row as Record<string, unknown>, term.length);
-          }
-        } catch {
-          // 忽略 FTS 語法邊界，退回 LIKE
-        }
-      }
-      // 同時以 LIKE 補足短詞與精確子字串命中
-      const pattern = `%${escapeLike(term)}%`;
-      for (const row of likeStmt.all(channelId, pattern, pattern)) {
-        record(row as Record<string, unknown>, 2);
-      }
-    }
-
-    if (hits.size === 0) return [];
-
-    const topHits = [...hits.values()]
-      .sort((a, b) => b.score - a.score || b.msg.createdAt - a.msg.createdAt)
-      .slice(0, maxSnippets * 2);
-
-    const beforeStmt = this.db.prepare(`
-      SELECT seq, channel_id, message_id, created_at, author_id, speaker, content
-      FROM channel_messages
-      WHERE channel_id = ? AND seq < ?
-      ORDER BY seq DESC
-      LIMIT ?
-    `);
-    const afterStmt = this.db.prepare(`
-      SELECT seq, channel_id, message_id, created_at, author_id, speaker, content
-      FROM channel_messages
-      WHERE channel_id = ? AND seq > ?
-      ORDER BY seq ASC
-      LIMIT ?
-    `);
-
-    // 展開每筆命中為 ±windowSize 的片段，並以時間／seq 合併重疊片段。
-    const rawWindows: SequencedArchivedMessage[][] = [];
-    for (const { msg } of topHits) {
-      const prev =
-        windowSize > 0
-          ? (beforeStmt.all(channelId, msg.seq, windowSize) as Record<string, unknown>[])
-              .map(rowToSequenced)
-              .reverse()
-          : [];
-      const next =
-        windowSize > 0
-          ? (afterStmt.all(channelId, msg.seq, windowSize) as Record<string, unknown>[]).map(
-              rowToSequenced,
-            )
-          : [];
-      const combined = [...prev, msg, ...next].filter((m) => !exclude?.has(m.messageId));
-      if (combined.length > 0) rawWindows.push(combined);
-    }
-
-    // 依片段起始 seq 排序並合併重疊片段（取前 maxSnippets 段）。
-    rawWindows.sort((a, b) => a[0]!.seq - b[0]!.seq);
-    const merged: ArchiveSnippet[] = [];
-    for (const win of rawWindows) {
-      const last = merged[merged.length - 1];
-      const lastEnd = last?.messages[last.messages.length - 1]?.seq;
-      if (last && lastEnd !== undefined && win[0]!.seq <= lastEnd + 1) {
-        const bySeq = new Map(last.messages.map((m) => [m.seq, m]));
-        for (const m of win) bySeq.set(m.seq, m);
-        last.messages = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
-      } else {
-        merged.push({ messages: win });
-      }
-    }
-
-    return merged.slice(0, maxSnippets);
+    return searchArchiveWithContext(this.db, channelId, queries, options);
   }
 
   close(): void {

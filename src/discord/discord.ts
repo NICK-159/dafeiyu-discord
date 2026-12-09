@@ -12,12 +12,7 @@ import {
   type MessageMentionOptions,
   type VoiceBasedChannel,
 } from "discord.js";
-import {
-  type ArchiveSnippet,
-  type ArchivedMessage,
-  type ChannelArchiveStore,
-  formatRagReference,
-} from "../memory/archive.js";
+import type { ArchivedMessage, ChannelArchiveStore } from "../memory/archive.js";
 import type { AutoMemoryExtractor } from "../memory/auto-memory.js";
 import { describeError, type Replier } from "../core/chat.js";
 import type { CommandChannelPolicy, LivenessConfig, VisionConfig } from "../config.js";
@@ -35,7 +30,7 @@ import {
   splitBurstMessages,
 } from "./liveness.js";
 import { MemoryError } from "../memory/memory-errors.js";
-import type { MemberPublicFacts, MemoryFact, MemoryStore } from "../memory/memory.js";
+import type { MemoryStore } from "../memory/memory.js";
 import type { RagQueryPlan } from "../memory/rag.js";
 import { formatPersonalMemoryReference, sanitizeMentions, splitMessage } from "../core/text.js";
 import {
@@ -48,10 +43,10 @@ import type { VoiceChatPipeline } from "../voice/voice-chat.js";
 import type { VoiceController } from "../voice/voice.js";
 import type { VtsAdapter } from "../live2d/vts.js";
 import { activityIntents, getChannelActivityContext } from "./activity.js";
+import { buildTextReplyContext, guildMemoryScope, resolveHistoryFetchLimit } from "./reply-context.js";
 
 const TYPING_REFRESH_MS = 8000;
 const DEFAULT_USER_COOLDOWN_MS = 3000;
-const DEFAULT_HISTORY_FETCH_LIMIT = 16;
 const DEFAULT_ARCHIVE_BACKFILL_LIMIT = 2000;
 const BACKFILL_PAGE_SIZE = 100;
 const BACKFILL_DELAY_MS = 300;
@@ -334,9 +329,7 @@ export function buildChannelHistory(
 
 export { formatPersonalMemoryReference };
 
-export function guildMemoryScope(guildId: string): string {
-  return `guild:${guildId}`;
-}
+export { guildMemoryScope };
 
 export interface SlashCommandInteraction {
   commandName: string;
@@ -1137,7 +1130,7 @@ async function handleMessage(
   // 1. 即時讀取頻道近期既有訊息，確保當下對話脈絡絕不漏接。
   let historyOverride: ChatMessage[] | undefined;
   let fetchedIds: Set<string> | undefined;
-  const fetchLimit = Math.min(100, Math.max(1, options.historyMaxMessages ?? DEFAULT_HISTORY_FETCH_LIMIT));
+  const fetchLimit = resolveHistoryFetchLimit(options.historyMaxMessages);
   try {
     const fetched = await channel.messages.fetch({ before: message.id, limit: fetchLimit });
     fetchedIds = new Set(fetched.keys());
@@ -1180,76 +1173,33 @@ async function handleMessage(
     }
   }
 
-  // 2. 取得提問者個人記憶，並由 LLM 控制是否進行 RAG（±2 對話片段＋點名成員的公開頻道記憶）。
-  let personalFacts: MemoryFact[] = [];
-  if (options.memoryStore && message.guildId) {
-    try {
-      personalFacts = options.memoryStore.list(guildMemoryScope(message.guildId), message.author.id);
-    } catch (error) {
-      console.warn("[discord] 讀取個人記憶失敗：", error instanceof Error ? error.message : error);
-    }
-  }
-
-  let archiveSnippets: ArchiveSnippet[] = [];
-  let memberMemories: MemberPublicFacts[] = [];
-  const canSearchArchive = isMemoryChannel && Boolean(options.archiveStore);
-  if (options.planRag && (canSearchArchive || options.memoryStore)) {
-    const plan = await options.planRag(speaker, baseText, historyOverride ?? []);
-    if (canSearchArchive && options.archiveStore && plan.queries.length > 0) {
-      try {
-        const excludeIds = new Set<string>(fetchedIds ?? []);
-        excludeIds.add(message.id);
-        if (referenced) excludeIds.add(referenced.id);
-        archiveSnippets = options.archiveStore.searchWithContext(message.channelId, plan.queries, {
-          excludeIds,
-          windowSize: 2,
-          maxSnippets: 3,
-        });
-      } catch (error) {
-        console.warn("[discord] 檢索頻道歷史失敗：", error instanceof Error ? error.message : error);
-      }
-    }
-    if (options.memoryStore && message.guildId && plan.members.length > 0) {
-      try {
-        memberMemories = options.memoryStore.findPublicByMemberNames(
-          guildMemoryScope(message.guildId),
-          message.author.id,
-          plan.members,
-        );
-      } catch (error) {
-        console.warn("[discord] 讀取提及成員公開記憶失敗：", error instanceof Error ? error.message : error);
-      }
-    }
-  }
+  // 2. 組裝回覆脈絡：個人記憶、LLM 控制的 RAG（±2 對話片段＋點名成員的公開頻道記憶）、
+  //    小日記、伺服器人設與互動節奏段落（與本機唯讀 Debug 工具共用 buildTextReplyContext）。
+  const excludeIds = new Set<string>(fetchedIds ?? []);
+  excludeIds.add(message.id);
+  if (referenced) excludeIds.add(referenced.id);
+  const livenessCfg = options.liveness;
+  const tracker = options.livenessTracker ?? null;
+  const replyContext = await buildTextReplyContext(options, {
+    guildId: message.guildId,
+    channelId: message.channelId,
+    authorId: message.author.id,
+    speaker,
+    baseText,
+    isMemoryChannel,
+    historyOverride,
+    excludeIds,
+    appendSections: () => [
+      options.activityAwarenessEnabled && message.guild
+        ? getChannelActivityContext(message.guild, message.channelId)
+        : undefined,
+    ],
+  });
 
   let answer: string;
   let repliedOk = false;
   let pendingReaction: string | undefined;
   let pendingFollowup: string | undefined;
-
-  const livenessCfg = options.liveness;
-  const tracker = options.livenessTracker ?? null;
-  const recentDiaries =
-    isMemoryChannel && livenessCfg?.diaryEnabled && options.diaryStore
-      ? options.diaryStore.listRecent(message.channelId, 2)
-      : [];
-  const guildPersonaSection =
-    message.guildId && options.guildPersonaStore
-      ? options.guildPersonaStore.getPromptSection(message.guildId)
-      : undefined;
-  const livenessSection = tracker
-    ? tracker.buildPromptSection(message.channelId, {
-        allowReact: livenessCfg?.reactionsEnabled ?? false,
-        allowFollowup: livenessCfg?.followupEnabled ?? false,
-        allowMood: livenessCfg?.moodEnabled ?? true,
-        recentDiaries,
-      })
-    : undefined;
-  const extraSystemPrompt =
-    [guildPersonaSection, livenessSection,
-      options.activityAwarenessEnabled && message.guild
-        ? getChannelActivityContext(message.guild, message.channelId) : undefined,
-    ].filter(Boolean).join("\n\n") || undefined;
 
   // 語音頻道進行中時，文字頻道僅做純文字回覆（不碰 Live2D 提示／姿態／表情，也絕不推 OBS 字幕）
   const voiceActiveNow = options.isVoiceActive?.() ?? false;
@@ -1258,15 +1208,8 @@ async function handleMessage(
   }
   try {
     answer = await options.replier.reply(message.channelId, text, speaker, {
-      ...(historyOverride !== undefined ? { historyOverride } : {}),
-      ...(personalFacts.length > 0
-        ? { formatMemory: (maxTokens) => formatPersonalMemoryReference(personalFacts, maxTokens) }
-        : {}),
-      ...(archiveSnippets.length > 0 || memberMemories.length > 0
-        ? { formatArchive: (maxTokens) => formatRagReference(archiveSnippets, memberMemories, maxTokens) }
-        : {}),
+      ...replyContext.replyOptions,
       ...(images.length > 0 ? { images } : {}),
-      ...(extraSystemPrompt ? { extraSystemPrompt } : {}),
       ...(voiceActiveNow ? { skipLive2d: true } : {}),
       onRawReply: (rawReply) => {
         const parsed = parseAndStripLivenessTags(rawReply);

@@ -270,6 +270,26 @@ export interface ChannelDiaryEntry {
   updatedAt: number;
 }
 
+/** 純查詢（不寫入）：取得某頻道最近幾篇小日記（由新到舊）；ChannelDiaryStore 與本機唯讀 Debug 工具共用。 */
+export function queryRecentDiaries(
+  db: DatabaseSync,
+  channelId: string,
+  limit: number = 2,
+): ChannelDiaryEntry[] {
+  const rows = db
+    .prepare(
+      "SELECT channel_id, diary_date, summary, msg_count, updated_at FROM channel_diaries WHERE channel_id = ? ORDER BY diary_date DESC LIMIT ?",
+    )
+    .all(channelId, limit) as Array<Record<string, unknown>>;
+  return rows.map((row) => ({
+    channelId: String(row.channel_id),
+    diaryDate: String(row.diary_date),
+    summary: String(row.summary),
+    msgCount: Number(row.msg_count),
+    updatedAt: Number(row.updated_at),
+  }));
+}
+
 /** 單一 SQLite 共用的每日頻道小日記儲存表（channel_diaries）。 */
 export class ChannelDiaryStore {
   constructor(private readonly db: DatabaseSync) {
@@ -323,18 +343,7 @@ export class ChannelDiaryStore {
   }
 
   listRecent(channelId: string, limit: number = 2): ChannelDiaryEntry[] {
-    const rows = this.db
-      .prepare(
-        "SELECT channel_id, diary_date, summary, msg_count, updated_at FROM channel_diaries WHERE channel_id = ? ORDER BY diary_date DESC LIMIT ?",
-      )
-      .all(channelId, limit) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
-      channelId: String(row.channel_id),
-      diaryDate: String(row.diary_date),
-      summary: String(row.summary),
-      msgCount: Number(row.msg_count),
-      updatedAt: Number(row.updated_at),
-    }));
+    return queryRecentDiaries(this.db, channelId, limit);
   }
 }
 

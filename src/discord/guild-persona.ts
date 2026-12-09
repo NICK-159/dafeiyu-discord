@@ -27,6 +27,22 @@ export function formatGuildPersonaSection(prompt: string | undefined): string | 
   ].join("\n");
 }
 
+/** 純查詢（不寫入）：讀取某伺服器的人設補充；GuildPersonaStore 與本機唯讀 Debug 工具共用。 */
+export function queryGuildPersona(db: DatabaseSync, guildId: string): GuildPersonaEntry | null {
+  const row = db
+    .prepare(
+      "SELECT guild_id, prompt, updated_by, updated_at FROM guild_personas WHERE guild_id = ?",
+    )
+    .get(guildId) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    guildId: String(row.guild_id),
+    prompt: String(row.prompt),
+    updatedBy: String(row.updated_by),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
 /**
  * 單一 SQLite 共用的各伺服器專屬人設補充表（guild_personas）。
  * 採疊加模式，固定保留基礎 dafeiyu.md 人設並為每個伺服器提供獨立風格與群內設定。
@@ -47,18 +63,7 @@ export class GuildPersonaStore {
   }
 
   get(guildId: string): GuildPersonaEntry | null {
-    const row = this.db
-      .prepare(
-        "SELECT guild_id, prompt, updated_by, updated_at FROM guild_personas WHERE guild_id = ?",
-      )
-      .get(guildId) as Record<string, unknown> | undefined;
-    if (!row) return null;
-    return {
-      guildId: String(row.guild_id),
-      prompt: String(row.prompt),
-      updatedBy: String(row.updated_by),
-      updatedAt: Number(row.updated_at),
-    };
+    return queryGuildPersona(this.db, guildId);
   }
 
   getPromptSection(guildId: string): string | undefined {

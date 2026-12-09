@@ -25,6 +25,93 @@ function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
 }
 
 /**
+ * 純查詢（不寫入、不清理）：列出某人的個人記憶，查詢時自行過濾已過期項目。
+ * MemoryStore.list() 與本機唯讀 Debug 工具共用同一份 SQL 與排序。
+ */
+export function queryFacts(
+  db: DatabaseSync,
+  scope: string,
+  owner: string,
+  now: number = Date.now(),
+): MemoryFact[] {
+  return db
+    .prepare(
+      `SELECT key, value FROM facts
+       WHERE scope = ? AND owner = ? AND (expires_at = 0 OR expires_at > ?)
+       ORDER BY CASE WHEN source = 'manual' THEN 0 ELSE 1 END, updated_at DESC, key ASC`,
+    )
+    .all(scope, owner, now)
+    .map((row) => ({ key: String(row.key), value: String(row.value) }));
+}
+
+/**
+ * 純查詢（不寫入、不清理）：依成員名稱或稱呼查詢同伺服器內「由公開頻道整理」的記憶（source = 'channel'），
+ * 絕不回傳其他使用者手動 /remember 的私密記憶；查詢時自行過濾已過期項目。
+ */
+export function queryPublicFactsByMemberNames(
+  db: DatabaseSync,
+  scope: string,
+  excludeOwner: string,
+  names: readonly string[],
+  maxMembers: number = 2,
+  now: number = Date.now(),
+): MemberPublicFacts[] {
+  const cleanedNames = names
+    .map((n) => n.trim().toLowerCase())
+    .filter((n) => n.length >= 1);
+  if (cleanedNames.length === 0) return [];
+
+  const rows = db
+    .prepare(`
+      SELECT owner, owner_name, key, value
+      FROM facts
+      WHERE scope = ? AND owner != ? AND source = 'channel'
+        AND (expires_at = 0 OR expires_at > ?)
+      ORDER BY owner, updated_at DESC, key ASC
+    `)
+    .all(scope, excludeOwner, now) as Array<{
+    owner: unknown;
+    owner_name: unknown;
+    key: unknown;
+    value: unknown;
+  }>;
+
+  const byOwner = new Map<string, { speaker: string; facts: MemoryFact[] }>();
+  for (const row of rows) {
+    const ownerId = String(row.owner);
+    const speaker = String(row.owner_name || "");
+    let entry = byOwner.get(ownerId);
+    if (!entry) {
+      entry = { speaker, facts: [] };
+      byOwner.set(ownerId, entry);
+    } else if (!entry.speaker && speaker) {
+      entry.speaker = speaker;
+    }
+    entry.facts.push({ key: String(row.key), value: String(row.value), source: "channel" });
+  }
+
+  const matched: MemberPublicFacts[] = [];
+  for (const [ownerId, entry] of byOwner) {
+    const speakerLower = entry.speaker.toLowerCase();
+    const aliasHit = entry.facts.some(
+      (f) =>
+        (f.key.includes("稱呼") || f.key.includes("名字") || f.key.includes("外號") || f.key.includes("暱稱")) &&
+        cleanedNames.some((n) => f.value.toLowerCase().includes(n)),
+    );
+    const nameHit = speakerLower !== "" && cleanedNames.some((n) => speakerLower.includes(n) || n.includes(speakerLower));
+    if (nameHit || aliasHit) {
+      matched.push({
+        ownerId,
+        speaker: entry.speaker || ownerId,
+        facts: entry.facts,
+      });
+      if (matched.length >= maxMembers) break;
+    }
+  }
+  return matched;
+}
+
+/**
  * 個人記憶資料表（facts），與頻道歷史共用同一個 SQLite 資料庫。
  * source='manual' 為手動私密記憶（僅本人可見）；source='channel' 為公開頻道自動整理（可被同伺服器點名引用）。
  */
@@ -111,20 +198,14 @@ export class MemoryStore {
     return { ...this.limits };
   }
 
-  private purge(): void {
-    this.db.prepare("DELETE FROM facts WHERE expires_at > 0 AND expires_at <= ?").run(this.now());
+  private purge(now: number = this.now()): void {
+    this.db.prepare("DELETE FROM facts WHERE expires_at > 0 AND expires_at <= ?").run(now);
   }
 
   list(scope: string, owner: string): MemoryFact[] {
-    this.purge();
-    return this.db
-      .prepare(
-        `SELECT key, value FROM facts
-         WHERE scope = ? AND owner = ?
-         ORDER BY CASE WHEN source = 'manual' THEN 0 ELSE 1 END, updated_at DESC, key ASC`,
-      )
-      .all(scope, owner)
-      .map((row) => ({ key: String(row.key), value: String(row.value) }));
+    const now = this.now();
+    this.purge(now);
+    return queryFacts(this.db, scope, owner, now);
   }
 
   set(
@@ -186,59 +267,9 @@ export class MemoryStore {
     names: readonly string[],
     maxMembers: number = 2,
   ): MemberPublicFacts[] {
-    this.purge();
-    const cleanedNames = names
-      .map((n) => n.trim().toLowerCase())
-      .filter((n) => n.length >= 1);
-    if (cleanedNames.length === 0) return [];
-
-    const rows = this.db
-      .prepare(`
-        SELECT owner, owner_name, key, value
-        FROM facts
-        WHERE scope = ? AND owner != ? AND source = 'channel'
-        ORDER BY owner, updated_at DESC, key ASC
-      `)
-      .all(scope, excludeOwner) as Array<{
-      owner: unknown;
-      owner_name: unknown;
-      key: unknown;
-      value: unknown;
-    }>;
-
-    const byOwner = new Map<string, { speaker: string; facts: MemoryFact[] }>();
-    for (const row of rows) {
-      const ownerId = String(row.owner);
-      const speaker = String(row.owner_name || "");
-      let entry = byOwner.get(ownerId);
-      if (!entry) {
-        entry = { speaker, facts: [] };
-        byOwner.set(ownerId, entry);
-      } else if (!entry.speaker && speaker) {
-        entry.speaker = speaker;
-      }
-      entry.facts.push({ key: String(row.key), value: String(row.value), source: "channel" });
-    }
-
-    const matched: MemberPublicFacts[] = [];
-    for (const [ownerId, entry] of byOwner) {
-      const speakerLower = entry.speaker.toLowerCase();
-      const aliasHit = entry.facts.some(
-        (f) =>
-          (f.key.includes("稱呼") || f.key.includes("名字") || f.key.includes("外號") || f.key.includes("暱稱")) &&
-          cleanedNames.some((n) => f.value.toLowerCase().includes(n)),
-      );
-      const nameHit = speakerLower !== "" && cleanedNames.some((n) => speakerLower.includes(n) || n.includes(speakerLower));
-      if (nameHit || aliasHit) {
-        matched.push({
-          ownerId,
-          speaker: entry.speaker || ownerId,
-          facts: entry.facts,
-        });
-        if (matched.length >= maxMembers) break;
-      }
-    }
-    return matched;
+    const now = this.now();
+    this.purge(now);
+    return queryPublicFactsByMemberNames(this.db, scope, excludeOwner, names, maxMembers, now);
   }
 
   forget(scope: string, owner: string, key: string): boolean {
