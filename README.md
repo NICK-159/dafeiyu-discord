@@ -93,7 +93,7 @@ cp .env.example .env
 | `VOICE_WAKE_WORDS` | 語音喚醒詞，逗號分隔（留空為開口直聊，例如 `大肥魚,肥魚`） | 留空（直聊） |
 | `ASR_PROVIDER` | 語音辨識來源：`sherpa`（本機 CPU，需執行 `npm run download:asr`）、`openai` 或 `none` | `sherpa` |
 | `ASR_MODEL_DIR` | 本機 SenseVoice 模型目錄 | `data/models/sense-voice` |
-| `ASR_LANGUAGE` | 辨識主要語言 | `zh` |
+| `ASR_LANGUAGE` | 辨識語言提示：`zh`、`en`、`ja`、`ko`、`yue` 或 `auto`。僅為偏好提示，設 `zh` 時整句日文／英文通常仍會照原語言輸出；`auto` 對很短的句子較容易誤判語言，同一句內混講仍不可靠 | `zh` |
 | `ASR_THREADS` | 本機 CPU 辨識執行緒數（1～16） | `4` |
 | `ASR_API_URL` / `ASR_MODEL` / `ASR_API_KEY` | `ASR_PROVIDER=openai` 時的轉錄端點、模型與選填金鑰 | 無 |
 | `TTS_PROVIDER` | 語音合成來源：`edge`、`openai`、`fish-rvc`（本機常駐 Fish Speech + RVC 多語聲線）或 `none` | `edge` |
@@ -332,7 +332,7 @@ npm run build
 npm run download:asr
 ```
 
-下載本機 CPU 語音辨識模型（SenseVoice INT8，約 226 MB）到 `ASR_MODEL_DIR`。使用預設 `ASR_PROVIDER=sherpa` 時需執行一次。
+下載本機 CPU 語音辨識模型（通用版 SenseVoice INT8，來源為 Hugging Face `csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`，約 228 MB）到 `ASR_MODEL_DIR`。使用預設 `ASR_PROVIDER=sherpa` 時需執行一次。模型目錄內會寫入 `.model-source` 來源標記；若目錄中是舊版或來源不明的模型（沒有標記或標記不符），再次執行會自動重新下載並覆蓋。升級程式後需重跑 `npm run download:asr`，否則會繼續沿用舊的粵語模型。
 
 ```sh
 npm run reset:extract

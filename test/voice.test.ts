@@ -8,6 +8,12 @@ import {
   encodePcm16kMonoWav,
   isSilenceOrNoise,
 } from "../src/voice/asr.js";
+import {
+  ASR_MODEL_BASE_URL,
+  ASR_MODEL_FILES,
+  ASR_MODEL_REPO,
+  planAsrModelDownload,
+} from "../src/voice/asr-model.js";
 import { ChatEngine, type Replier } from "../src/core/chat.js";
 import type { ChatMessage } from "../src/core/llm.js";
 import { ConfigError, loadAppConfig } from "../src/config.js";
@@ -312,6 +318,79 @@ test("matchWakeWord 支援直聊模式與喚醒詞模式", () => {
   assert.equal(matchWakeWord("欸肥魚你覺得呢", ["大肥魚", "肥魚"]).matched, true);
 });
 
+test("matchWakeWord 的字數門檻與喚醒詞比對忽略標點與空白，但回傳文字保留原樣", () => {
+  assert.equal(matchWakeWord("嗯。", []).matched, false);
+  assert.equal(matchWakeWord("好？", []).matched, false);
+  assert.equal(matchWakeWord(" 。！？ ", []).matched, false);
+  assert.equal(matchWakeWord("好啊。", []).matched, true);
+
+  const english = matchWakeWord(" Hey, fish. What's up? ", ["hey fish"]);
+  assert.equal(english.matched, true);
+  assert.equal(english.text, "Hey, fish. What's up?");
+
+  const chinese = matchWakeWord("大肥，魚，你覺得呢？", ["大肥魚"]);
+  assert.equal(chinese.matched, true);
+  assert.equal(chinese.text, "大肥，魚，你覺得呢？");
+
+  assert.equal(matchWakeWord("Hey fish 在嗎", ["Hey, Fish!"]).matched, true);
+  // 全形英數經 NFKC 後可比對
+  assert.equal(matchWakeWord("Ｈｅｙ，ｆｉｓｈ！", ["hey fish"]).matched, true);
+  // 英文單字之間保留空格：不可跨字誤命中
+  assert.equal(matchWakeWord("if I should go", ["fish"]).matched, false);
+  assert.equal(matchWakeWord("heyfish 在嗎", ["Hey, Fish!"]).matched, false);
+  assert.equal(matchWakeWord("I like fish.", ["fish"]).matched, true);
+  // 中英之間的空格會去掉
+  assert.equal(matchWakeWord("大肥魚 stop", ["大肥魚stop"]).matched, true);
+
+  // 單字喚醒詞加標點的迴歸
+  assert.equal(matchWakeWord("今天吃魚。", ["魚"]).matched, true);
+  assert.equal(matchWakeWord("魚。", ["魚"]).matched, false);
+  // 純數字
+  assert.equal(matchWakeWord("10。", []).matched, true);
+  assert.equal(matchWakeWord("5。", []).matched, false);
+  // 保留的空格不計入字數門檻
+  assert.equal(matchWakeWord("a b", []).matched, true);
+  assert.equal(matchWakeWord("a .", []).matched, false);
+  // 日文：長音符不是標點、中點「・」視為標點
+  assert.equal(matchWakeWord("コーヒー。", []).matched, true);
+  assert.equal(matchWakeWord("はい。", []).matched, true);
+  assert.equal(matchWakeWord("い。", []).matched, false);
+  assert.equal(matchWakeWord("ハロー・ワールド。", ["ハローワールド"]).matched, true);
+  assert.equal(matchWakeWord("ねえ、さかな、聞いて。", ["ねえさかな"]).matched, true);
+  assert.equal(matchWakeWord("今天天氣如何。", ["大肥魚"]).matched, false);
+  // 只有標點的喚醒詞正規化後為空，不可變成「全部命中」
+  assert.equal(matchWakeWord("今天天氣如何。", ["，", " "]).matched, false);
+});
+
+test("planAsrModelDownload 只在來源標記相符且檔案齊全時略過下載", () => {
+  const allFiles = [...ASR_MODEL_FILES];
+  assert.equal(ASR_MODEL_REPO, "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17");
+  assert.equal(ASR_MODEL_BASE_URL, `https://huggingface.co/${ASR_MODEL_REPO}/resolve/main`);
+
+  assert.deepEqual(planAsrModelDownload({ marker: `${ASR_MODEL_REPO}\n`, existingFiles: allFiles }), {
+    upToDate: true,
+    reason: "up-to-date",
+  });
+  // 舊版下載腳本不寫標記：檔案都在也要視為舊模型重新下載
+  assert.deepEqual(planAsrModelDownload({ marker: null, existingFiles: allFiles }), {
+    upToDate: false,
+    reason: "missing-marker",
+  });
+  assert.equal(planAsrModelDownload({ marker: "  \n", existingFiles: allFiles }).reason, "missing-marker");
+  assert.deepEqual(
+    planAsrModelDownload({
+      marker: "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09",
+      existingFiles: allFiles,
+    }),
+    { upToDate: false, reason: "source-mismatch" },
+  );
+  assert.deepEqual(planAsrModelDownload({ marker: ASR_MODEL_REPO, existingFiles: ["tokens.txt"] }), {
+    upToDate: false,
+    reason: "missing-files",
+  });
+  assert.equal(planAsrModelDownload({ marker: null, existingFiles: [] }).upToDate, false);
+});
+
 test("VoiceChatPipeline 按句合成播音，且插話時立即中止並丟棄過期生成", async () => {
   const playedSentences: string[] = [];
   let stopCount = 0;
@@ -535,6 +614,18 @@ test("isExplicitInterrupt 與 formatVoiceBatchPrompt 正確分辨打斷詞並依
   assert.equal(isExplicitInterrupt("欸等一下", []), true);
   assert.equal(isExplicitInterrupt("大肥魚停一下", ["大肥魚"]), true);
   assert.equal(isExplicitInterrupt("普通聊天", ["大肥魚"]), false);
+  // 通用版 SenseVoice 會輸出標點：比對前兩邊都去掉標點與空白
+  assert.equal(isExplicitInterrupt("欸，等一下！", []), true);
+  assert.equal(isExplicitInterrupt("等一，下。", []), true);
+  assert.equal(isExplicitInterrupt("Hey, fish!", ["hey fish"]), true);
+  assert.equal(isExplicitInterrupt("Stop. Now.", [], ["stop now"]), true);
+  assert.equal(isExplicitInterrupt("。？！ ", ["大肥魚"]), false);
+  assert.equal(isExplicitInterrupt("普通聊天。", ["大肥魚"], ["，"]), false);
+  // 英文跨字不誤命中
+  assert.equal(isExplicitInterrupt("we must open it", [], ["stop"]), false);
+  assert.equal(isExplicitInterrupt("if I should go", ["fish"], []), false);
+  assert.equal(isExplicitInterrupt("Please stop!", [], ["stop"]), true);
+  assert.equal(isExplicitInterrupt("ちょっと・待って。", [], ["ちょっと待って"]), true);
 
   const single = formatVoiceBatchPrompt([
     {

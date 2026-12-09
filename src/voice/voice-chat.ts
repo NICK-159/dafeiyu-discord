@@ -42,6 +42,32 @@ export const DEFAULT_VOICE_INTERRUPT_WORDS: readonly string[] = [
   "安靜",
 ];
 
+/**
+ * 比對用正規化（通用版 SenseVoice 會輸出標點，例如 "Hey, fish."）：
+ * NFKC 與小寫化後，把連續的標點、符號、空白換成單一空格，再只保留「兩側都是 ASCII 英數」的空格。
+ * 英文單字之間因此保留一個空格（"if I should go" 不會誤命中 "fish"），中日文之間的空格則去掉。
+ */
+function normalizeForMatch(text: string): string {
+  return text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\p{P}\p{S}\s]+/gu, " ")
+    .trim()
+    .replace(/(?<![a-z0-9]) | (?![a-z0-9])/g, "");
+}
+
+/** 字數門檻用：正規化後不含保留空格的字元數。 */
+function countMeaningfulChars(normalizedText: string): number {
+  return Array.from(normalizedText.replace(/ /g, "")).length;
+}
+
+function includesAnyWord(normalizedText: string, words: readonly string[]): boolean {
+  return words.some((word) => {
+    const normalizedWord = normalizeForMatch(word);
+    return normalizedWord.length > 0 && normalizedText.includes(normalizedWord);
+  });
+}
+
 export interface WakeMatchResult {
   matched: boolean;
   text: string;
@@ -53,15 +79,15 @@ export function matchWakeWord(
   wakeWords: readonly string[],
 ): WakeMatchResult {
   const cleaned = transcript.trim();
-  if (Array.from(cleaned).length < MIN_TRANSCRIPT_CHARS) {
+  // 字數門檻與喚醒詞比對都忽略標點與空白（避免「嗯。」「好？」過門檻）；回傳的文字維持原樣
+  const normalized = normalizeForMatch(cleaned);
+  if (countMeaningfulChars(normalized) < MIN_TRANSCRIPT_CHARS) {
     return { matched: false, text: cleaned };
   }
   if (wakeWords.length === 0) {
     return { matched: true, text: cleaned };
   }
-  const lower = cleaned.toLowerCase();
-  const matched = wakeWords.some((word) => word.length > 0 && lower.includes(word.toLowerCase()));
-  return { matched, text: cleaned };
+  return { matched: includesAnyWord(normalized, wakeWords), text: cleaned };
 }
 
 /** 判斷這句話是否屬於明確打斷（命中喚醒詞或打斷關鍵字，例如叫名字、等一下、停一下）。 */
@@ -70,12 +96,9 @@ export function isExplicitInterrupt(
   wakeWords: readonly string[],
   interruptWords: readonly string[] = DEFAULT_VOICE_INTERRUPT_WORDS,
 ): boolean {
-  const lower = transcript.trim().toLowerCase();
-  if (!lower) return false;
-  if (wakeWords.some((word) => word.length > 0 && lower.includes(word.toLowerCase()))) {
-    return true;
-  }
-  return interruptWords.some((word) => word.length > 0 && lower.includes(word.toLowerCase()));
+  const normalized = normalizeForMatch(transcript);
+  if (!normalized) return false;
+  return includesAnyWord(normalized, wakeWords) || includesAnyWord(normalized, interruptWords);
 }
 
 export interface VoiceUtterance {

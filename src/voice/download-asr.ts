@@ -1,14 +1,16 @@
 import { createWriteStream } from "node:fs";
-import { access, mkdir, rename, rm } from "node:fs/promises";
+import { access, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { loadEnv, resolvePersonaPath } from "../config.js";
-
-const DEFAULT_BASE_URL =
-  "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/resolve/main";
-
-const FILES = ["tokens.txt", "model.int8.onnx"] as const;
+import {
+  ASR_MODEL_BASE_URL,
+  ASR_MODEL_FILES,
+  ASR_MODEL_REPO,
+  ASR_MODEL_SOURCE_MARKER,
+  planAsrModelDownload,
+} from "./asr-model.js";
 
 async function fileExists(filePath: string): Promise<boolean> {
   try {
@@ -19,12 +21,18 @@ async function fileExists(filePath: string): Promise<boolean> {
   }
 }
 
-async function downloadFile(url: string, targetPath: string): Promise<void> {
-  if (await fileExists(targetPath)) {
-    console.log(`[asr] 已存在，略過：${path.basename(targetPath)}`);
-    return;
+async function readMarker(markerPath: string): Promise<string | null> {
+  try {
+    return await readFile(markerPath, "utf8");
+  } catch {
+    return null;
   }
-  console.log(`[asr] 正在下載 ${path.basename(targetPath)}…`);
+}
+
+/** 將檔案下載到 `<目標>.part` 並回傳暫存路徑；失敗時刪除暫存檔。 */
+async function downloadToPart(url: string, targetPath: string): Promise<string> {
+  const name = path.basename(targetPath);
+  console.log(`[asr] 正在下載 ${name}…`);
   const response = await fetch(url, { redirect: "follow" });
   if (!response.ok || !response.body) {
     throw new Error(`下載失敗（HTTP ${response.status}）：${url}`);
@@ -43,15 +51,15 @@ async function downloadFile(url: string, targetPath: string): Promise<void> {
         lastLoggedPct = pct;
         const mb = (downloaded / (1024 * 1024)).toFixed(1);
         const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
-        console.log(`[asr] ${path.basename(targetPath)}：${pct}%（${mb} / ${totalMb} MB）`);
+        console.log(`[asr] ${name}：${pct}%（${mb} / ${totalMb} MB）`);
       }
     }
   });
 
   try {
     await pipeline(nodeStream, createWriteStream(tempPath));
-    await rename(tempPath, targetPath);
-    console.log(`[asr] 下載完成：${path.basename(targetPath)}`);
+    console.log(`[asr] 下載完成：${name}`);
+    return tempPath;
   } catch (error) {
     await rm(tempPath, { force: true }).catch(() => undefined);
     throw error;
@@ -62,9 +70,45 @@ async function main(): Promise<void> {
   loadEnv();
   const dir = resolvePersonaPath(process.env.ASR_MODEL_DIR?.trim() || "data/models/sense-voice");
   await mkdir(dir, { recursive: true });
-  for (const name of FILES) {
-    await downloadFile(`${DEFAULT_BASE_URL}/${name}`, path.join(dir, name));
+  const markerPath = path.join(dir, ASR_MODEL_SOURCE_MARKER);
+  const existingFiles: string[] = [];
+  for (const name of ASR_MODEL_FILES) {
+    if (await fileExists(path.join(dir, name))) existingFiles.push(name);
   }
+  const plan = planAsrModelDownload({ marker: await readMarker(markerPath), existingFiles });
+  if (plan.upToDate) {
+    console.log(`[asr] 模型已是最新來源（${ASR_MODEL_REPO}），略過下載：${dir}`);
+    return;
+  }
+  if (existingFiles.length > 0 && plan.reason !== "missing-files") {
+    console.log("[asr] 目錄中的模型來源不明或為舊版，將重新下載並覆蓋。");
+  }
+
+  // 先把全部檔案下載成 .part，全數成功後才逐一覆蓋，避免出現「新 tokens + 舊模型」的混搭
+  const staged: Array<{ name: string; tempPath: string; targetPath: string }> = [];
+  try {
+    for (const name of ASR_MODEL_FILES) {
+      const targetPath = path.join(dir, name);
+      const tempPath = await downloadToPart(`${ASR_MODEL_BASE_URL}/${name}`, targetPath);
+      staged.push({ name, tempPath, targetPath });
+    }
+  } catch (error) {
+    await Promise.all(staged.map((item) => rm(item.tempPath, { force: true }).catch(() => undefined)));
+    throw error;
+  }
+
+  // 開始覆蓋前先移除標記：覆蓋中途失敗時目錄會被視為未完成，下次執行整組重來
+  await rm(markerPath, { force: true });
+  for (const item of staged) {
+    try {
+      await rename(item.tempPath, item.targetPath);
+    } catch {
+      // 多半是執行中的大肥魚鎖住舊模型檔（EPERM／EBUSY）；保留 .part 不刪
+      throw new Error(`無法覆蓋 ${item.name}，請先停止大肥魚後重跑 npm run download:asr`);
+    }
+  }
+  // 全部檔案就位後才寫入來源標記
+  await writeFile(markerPath, `${ASR_MODEL_REPO}\n`, "utf8");
   console.log(`[asr] 模型就緒：${dir}`);
 }
 

@@ -68,7 +68,7 @@ export function encodePcm16kMonoWav(samples: Float32Array): Buffer {
   return buf;
 }
 
-/** 清理 SenseVoice 等模型可能夾帶的特殊控制標籤（例如 <|zh|><|NEUTRAL|>）。 */
+/** 清理 SenseVoice 等模型可能夾帶的特殊控制標籤（例如 <|zh|><|NEUTRAL|>）；標點由模型輸出，保留不動。 */
 export function cleanTranscriptText(raw: string): string {
   return raw
     .replace(/<\|[^|]*\|>/g, " ")
@@ -98,7 +98,10 @@ export interface SherpaSenseVoiceOptions {
   formatText?: (text: string) => string;
 }
 
-/** 本機 CPU 離線中文／多語辨識（sherpa-onnx-node + SenseVoice INT8，不佔 GPU 顯存）。 */
+/**
+ * 本機 CPU 離線中文／多語辨識（sherpa-onnx-node + 通用版 SenseVoice INT8，不佔 GPU 顯存）。
+ * 啟用 useInverseTextNormalization 後輸出含標點與數字正規化；language 可為 zh／en／ja／ko／yue／auto。
+ */
 export class SherpaSenseVoiceAsrProvider implements AsrProvider {
   readonly name = "sherpa-sensevoice";
   private recognizerPromise: Promise<SherpaOfflineRecognizer> | null = null;
@@ -145,7 +148,8 @@ export class SherpaSenseVoiceAsrProvider implements AsrProvider {
         senseVoice: {
           model: modelPath,
           language: this.options.language ?? "zh",
-          useItn: 1,
+          // sherpa-onnx-node 的欄位名稱是 useInverseTextNormalization（寫成 useItn 會被忽略，不輸出標點與數字正規化）
+          useInverseTextNormalization: 1,
         },
         tokens: tokensPath,
         numThreads: this.options.numThreads ?? 4,
