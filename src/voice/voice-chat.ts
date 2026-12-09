@@ -17,9 +17,9 @@ const MAX_AMBIENT_ENTRIES = 6;
 const MAX_PENDING_UTTERANCES = 8;
 
 const VOICE_STYLE_PREFIX =
-  "（語音頻道對話中，請用 1 到 2 句自然台灣口語簡短直接回答，不超過 80 字，不要條列、不要附網址）";
+  "（語音頻道對話中，請用 1 到 2 句自然台灣口語直接回答，不超過 80 字，不要條列、不要附網址，也不要複誦對方台詞或加上 [名字：...] 標記）";
 const VOICE_MULTI_STYLE_PREFIX =
-  "（語音頻道多人對話中，請一次自然回應大家剛才說的話，用 1 到 3 句台灣口語簡短回答，不超過 100 字，點出名字讓大家知道你在回誰，不要條列、不要附網址）";
+  "（語音頻道多人對話中，請一次自然回應大家剛才說的話，用 1 到 3 句台灣口語簡短回答，不超過 100 字，點出名字讓大家知道你在回誰，不要條列、不要附網址，也不要加上 [名字：...] 標記）";
 
 export const DEFAULT_VOICE_INTERRUPT_WORDS: readonly string[] = [
   "大肥魚",

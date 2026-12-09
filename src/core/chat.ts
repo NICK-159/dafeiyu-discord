@@ -177,6 +177,35 @@ function sanitizeSpeaker(speaker: string): string {
   return Array.from(cleaned).slice(0, MAX_SPEAKER_LENGTH).join("");
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * 剝除模型回覆開頭偶發複誦或改寫發話者台詞的方括號標籤（例如 `[小明：早安大肥魚]\n早啊～`），
+ * 僅在剝除後仍有正文時套用，避免誤清空整則回覆或誤傷一般方括號內容。
+ */
+export function stripLeakedSpeakerEcho(text: string, speakerLabel: string): string {
+  const speakers = speakerLabel
+    .split(/[、,，]/)
+    .map((s) => s.replace(/等$/, "").trim())
+    .filter((s) => s.length > 0);
+  if (speakers.length === 0) return text;
+
+  const alternation = speakers.map(escapeRegExp).join("|");
+  const leadingEchoRe = new RegExp(`^\\s*\\[(?:${alternation})\\s*[:：][^\\]\\r\\n]*\\]\\s*`, "i");
+
+  let candidate = text;
+  let stripped = false;
+  while (leadingEchoRe.test(candidate)) {
+    const next = candidate.replace(leadingEchoRe, "");
+    if (next === candidate) break;
+    candidate = next;
+    stripped = true;
+  }
+  return stripped && candidate.trim().length > 0 ? candidate : text;
+}
+
 export class ChatEngine implements Replier {
   private readonly persona: string;
   private readonly completer: ChatCompleter;
@@ -243,7 +272,8 @@ export class ChatEngine implements Replier {
       const transformed = this.transformReply
         ? this.transformReply(afterContext, channelId, hookOpts)
         : afterContext;
-      const safeText = transformed.trim() || "……";
+      const cleanedEcho = label ? stripLeakedSpeakerEcho(transformed, label) : transformed;
+      const safeText = cleanedEcho.trim() || "……";
       const formatted = this.formatReply ? this.formatReply(safeText) : safeText;
       context?.onFormattedReply?.(formatted);
       const answer = stripSpeechLanguageTags(formatted).trim() || "……";

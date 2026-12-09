@@ -6,6 +6,7 @@ import {
   QueueFullError,
   SerialQueue,
   describeError,
+  stripLeakedSpeakerEcho,
 } from "../src/core/chat.js";
 import {
   ChatCompletionsClient,
@@ -264,6 +265,36 @@ test("ChatEngine 佇列已滿時回報 QueueFullError，resetChannel 清除歷�
 test("ChatEngine 預算不足時於建構階段報錯", () => {
   const completer = new FakeCompleter(() => "x");
   assert.throws(() => makeEngine(completer, { persona: "長".repeat(2000) }), RangeError);
+});
+
+test("stripLeakedSpeakerEcho 剝除開頭複誦發話者的方括號標籤且不誤傷正文或語言標記", async () => {
+  assert.equal(
+    stripLeakedSpeakerEcho("[小明：早啊早安啊大肥]\n早啊～今天精神不錯嘛！", "小明"),
+    "早啊～今天精神不錯嘛！",
+  );
+  assert.equal(
+    stripLeakedSpeakerEcho("[小明: hi]\n[小華：哈囉]\n大家早安！", "小明、小華"),
+    "大家早安！",
+  );
+  assert.equal(
+    stripLeakedSpeakerEcho("[ja]こんにちは[/ja]早安！", "小明"),
+    "[ja]こんにちは[/ja]早安！",
+  );
+  assert.equal(
+    stripLeakedSpeakerEcho("[小明：僅此一句]", "小明"),
+    "[小明：僅此一句]",
+  );
+
+  let formattedObserved = "";
+  const completer = new FakeCompleter(() => "[小明：早安大肥魚]\n早啊～有沒有吃早餐？");
+  const engine = makeEngine(completer);
+  const reply = await engine.reply("voice:1", "早安啱打肥魚", "小明", {
+    onFormattedReply: (formatted) => {
+      formattedObserved = formatted;
+    },
+  });
+  assert.equal(reply, "早啊～有沒有吃早餐？");
+  assert.equal(formattedObserved, "早啊～有沒有吃早餐？");
 });
 
 const clientConfig = {
