@@ -14,6 +14,7 @@ import { ConfigError, loadAppConfig } from "../src/config.js";
 import { handleSlashCommand, type SlashCommandInteraction } from "../src/discord/discord.js";
 import { OpenAiTtsProvider, splitSpeechSentences } from "../src/voice/tts.js";
 import {
+  VOICE_ASR_NOTE,
   VoiceChatPipeline,
   formatVoiceBatchPrompt,
   isExplicitInterrupt,
@@ -782,7 +783,9 @@ test("VoiceChatPipeline 多人同時說話時合併成一輪按開口時間回�
   assert.ok(!llmCalls[0]!.text.includes("語音頻道"), "使用者內容不應含風格指示");
   const extra = llmCalls[0]!.extraSystemPrompt;
   assert.ok(Array.isArray(extra), "extraSystemPrompt 應以陣列分段傳入");
+  assert.equal((extra as readonly string[])[0], VOICE_ASR_NOTE, "多人語音回覆的第一段應為語音辨識提醒");
   assert.match((extra as readonly string[]).at(-1) ?? "", /語音頻道多人對話中.*直接用名字稱呼對方/);
+  assert.match((extra as readonly string[]).at(-1) ?? "", /聽錯的字照上下文用正確字回/);
   assert.equal(llmCalls[0]!.cleaned, "NICK、小明 那就猜拳啦！我當裁判");
   assert.equal(played.length, 1);
 });
@@ -1093,6 +1096,12 @@ test("VoiceChatPipeline 喚醒詞模式保留近 2 分鐘旁聽脈絡，並可�
   assert.equal(capturedExtraPrompts.length, 2);
   assert.equal(ambientBlock(capturedExtraPrompts[1]), "", "清除後不應再附旁聽背景");
   assert.match(capturedExtraPrompts[1]?.at(-1) ?? "", /語音頻道對話中/, "仍應附上語音回覆風格指示");
+  assert.match(capturedExtraPrompts[1]?.at(-1) ?? "", /聽錯的字照上下文用正確字回/);
+  // 單人語音回覆：不論有無旁聽背景，第一段都是語音辨識提醒，最後一段仍是風格指示
+  assert.equal(capturedExtraPrompts[0]?.[0], VOICE_ASR_NOTE);
+  assert.equal(capturedExtraPrompts[1]?.[0], VOICE_ASR_NOTE);
+  assert.match(capturedExtraPrompts[0]?.at(-1) ?? "", /語音頻道對話中/);
+  assert.match(ambientBlock(capturedExtraPrompts[0]), /語音辨識稿，可能有錯字/);
 });
 
 test("VoiceChatPipeline 搭配真實 ChatEngine：多人發言分段送出，方括號名字在 TTS 與短期歷史前即被清除", async () => {
@@ -1176,6 +1185,12 @@ test("VoiceChatPipeline 搭配真實 ChatEngine：多人發言分段送出，方
   assert.equal(completerCalls.length, 1);
   const first = completerCalls[0]!;
   assert.match(first[0]!.content, /語音頻道多人對話中.*直接用名字稱呼對方/);
+  assert.equal(first[0]!.role, "system");
+  assert.ok(first[0]!.content.includes(VOICE_ASR_NOTE), "送給 LLM 的 system 內容應包含語音辨識提醒");
+  assert.ok(
+    first[0]!.content.indexOf(VOICE_ASR_NOTE) < first[0]!.content.indexOf("語音頻道多人對話中"),
+    "語音辨識提醒應排在語音回覆風格指示之前",
+  );
   assert.deepEqual(
     first.slice(1).map((m) => [m.role, m.content]),
     [

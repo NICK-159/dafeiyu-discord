@@ -18,9 +18,16 @@ const MAX_PENDING_UTTERANCES = 8;
 
 // 語音回覆風格指示：附加在 system prompt 最尾端（不放進使用者訊息，避免模型把它當成對話內容複誦）。
 const VOICE_STYLE_PREFIX =
-  "（語音頻道對話中，請用 1 到 2 句自然台灣口語簡短直接回答，不超過 80 字，不要條列、不要附網址）";
+  "（語音頻道對話中，請用 1 到 2 句自然台灣口語簡短直接回答，不超過 80 字，聽錯的字照上下文用正確字回，不要條列、不要附網址）";
 const VOICE_MULTI_STYLE_PREFIX =
-  "（語音頻道多人對話中，請一次自然回應大家剛才說的話，用 1 到 3 句台灣口語簡短回答，不超過 100 字，直接用名字稱呼對方，讓大家知道你在回誰，不要條列、不要附網址）";
+  "（語音頻道多人對話中，請一次自然回應大家剛才說的話，用 1 到 3 句台灣口語簡短回答，不超過 100 字，直接用名字稱呼對方，讓大家知道你在回誰，聽錯的字照上下文用正確字回，不要條列、不要附網址）";
+
+/**
+ * 語音辨識稿提醒：固定放在語音請求 extraSystemPrompt 的第一段（固定文字在前利於 prompt cache，預算不足時也較不易被略過）。
+ * 範圍只涵蓋語音發言與旁聽內容，不涉及文字頻道銜接訊息。
+ */
+export const VOICE_ASR_NOTE =
+  "【語音辨識提醒】語音發言與旁聽內容都是語音轉文字，常有同音錯字、漏字，中英日夾雜也會誤轉。請照上下文（含你自己說過的話）推斷原意、用正確字詞回覆，沒把握是錯字就照原字理解，不要硬改；不要照唸錯字或指正對方，真的聽不懂才簡短反問。";
 
 /** 大肥魚自己的名字（含簡體寫法）；語音回覆中單獨以方括號標出時整段移除。 */
 export const VOICE_BOT_NAMES: readonly string[] = ["大肥魚", "大肥鱼"];
@@ -440,7 +447,7 @@ export class VoiceChatPipeline {
     const lines = named.map((item) => (item.name ? `- ${item.name}：${item.text}` : `- ${item.text}`));
     return {
       note:
-        "【剛才語音頻道大家聊到的背景（僅供銜接話題，未對你說的話不必逐句回應）】\n" +
+        "【剛才語音頻道大家聊到的背景（語音辨識稿，可能有錯字；僅供銜接話題，未對你說的話不必逐句回應）】\n" +
         lines.join("\n"),
       speakers: named.map((item) => item.name).filter(Boolean),
     };
@@ -616,8 +623,9 @@ export class VoiceChatPipeline {
       const guildPersonaSection = this.options.getGuildPersonaSection?.(guildId);
       const ambient = this.consumeAmbientNote(state);
       const textBridge = this.options.getRecentTextContext?.(guildId, batch.combinedText) ?? {};
-      // 各段獨立計算預算；語音回覆風格指示固定放在最後，緊貼生成位置
+      // 各段獨立計算預算；語音辨識提醒固定放最前，語音回覆風格指示固定放在最後，緊貼生成位置
       const extraSystemPrompt = [
+        VOICE_ASR_NOTE,
         guildPersonaSection,
         ambient?.note,
         textBridge.systemNote,
