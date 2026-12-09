@@ -580,6 +580,7 @@ export async function runDebugChatLoop(
   out: ChatLoopOutput,
 ): Promise<void> {
   out.write("大肥魚本機唯讀 Debug 模式：模擬不同成員或陌生人的對話，不連 Discord、不寫資料庫。輸入 /help 查看指令。\n");
+  out.write("常用：/who 列出成員與頻道、/as 成員名或ID 切換身分、/channel 頻道ID 帶入頻道歷史。\n");
   out.write(session.describeStatus());
   out.prompt?.();
 

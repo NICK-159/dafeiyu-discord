@@ -662,6 +662,17 @@ test("Debug 迴圈：/who /as /channel /debug /prompt /reset 全流程，跑完�
     }
     const text = output.join("");
 
+    // 啟動訊息：在送出任何指令之前（/help 輸出之前）就提示常用指令。
+    const helpStart = text.indexOf("可用指令（");
+    assert.ok(helpStart > 0);
+    const startup = text.slice(0, helpStart);
+    assert.match(startup, /^大肥魚本機唯讀 Debug 模式：[^\n]*輸入 \/help 查看指令。\n/);
+    assert.ok(
+      startup.includes("常用：/who 列出成員與頻道、/as 成員名或ID 切換身分、/channel 頻道ID 帶入頻道歷史。\n"),
+      "啟動訊息應包含常用指令提示",
+    );
+    assert.equal(text.split("常用：").length, 2, "常用指令提示只在啟動時出現一次");
+
     // /help 與 /who
     assert.match(text, /\/as 陌生人 \[顯示名稱\]/);
     assert.match(text, /切換 \/as 不會清除模擬歷史/);
