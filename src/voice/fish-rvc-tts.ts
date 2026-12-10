@@ -24,6 +24,8 @@ export interface WorkerReadyInfo {
   /** Fish worker 是否實際以 torch.compile 編譯版就緒（未啟用或已退回時為 false）。 */
   compiled?: boolean;
   vramAllocatedMb?: number;
+  /** 載入與預熱期間的 PyTorch 顯存尖峰（MB；目前只有 GPT-SoVITS worker 回報）。 */
+  vramPeakMb?: number;
   sampleRate?: number;
   /** Fish worker 已載入專屬參考的語言清單（未設定專屬參考時為空陣列；舊版 worker 無此欄位）。 */
   langRefs?: string[];
@@ -40,6 +42,7 @@ export function parseReadyInfo(parsed: Record<string, unknown>): WorkerReadyInfo
     ...(typeof parsed.vramAllocatedMb === "number"
       ? { vramAllocatedMb: parsed.vramAllocatedMb }
       : {}),
+    ...(typeof parsed.vramPeakMb === "number" ? { vramPeakMb: parsed.vramPeakMb } : {}),
     ...(typeof parsed.sampleRate === "number" ? { sampleRate: parsed.sampleRate } : {}),
     ...(Array.isArray(parsed.langRefs) && parsed.langRefs.every((v) => typeof v === "string")
       ? { langRefs: parsed.langRefs as string[] }
@@ -55,6 +58,8 @@ export interface WorkerResponse {
   audioSeconds?: number;
   elapsedSeconds?: number;
   vramAllocatedMb?: number;
+  /** 本次請求期間的 PyTorch 顯存尖峰（MB；目前只有 GPT-SoVITS worker 回報）。 */
+  vramPeakMb?: number;
   sampleRate?: number;
   /** Fish worker 本次實際使用的參考：語言代碼，或 "default"（預設參考）。 */
   refLang?: string;
@@ -72,7 +77,7 @@ export interface PersistentWorkerClient {
   close(): Promise<void>;
 }
 
-function makeAbortError(message: string = "已中止語音合成"): DOMException {
+export function makeAbortError(message: string = "已中止語音合成"): DOMException {
   return new DOMException(message, "AbortError");
 }
 
@@ -249,8 +254,10 @@ export class NdjsonPythonWorker implements PersistentWorkerClient {
               info.langRefs && info.langRefs.length > 0
                 ? `｜專屬參考：${info.langRefs.join("/")}`
                 : "";
+            const vramPeakNote =
+              info.vramPeakMb !== undefined ? `｜載入與預熱尖峰：${info.vramPeakMb} MB` : "";
             this.log(
-              `模型已常駐就緒（裝置：${info.device ?? "unknown"}｜載入：${info.loadSeconds ?? "?"}s${warmupNote}${compiledNote}${langRefNote}｜PyTorch 顯存：${info.vramAllocatedMb ?? "?"} MB）`,
+              `模型已常駐就緒（裝置：${info.device ?? "unknown"}｜載入：${info.loadSeconds ?? "?"}s${warmupNote}${compiledNote}${langRefNote}｜PyTorch 顯存：${info.vramAllocatedMb ?? "?"} MB${vramPeakNote}）`,
             );
             finishStart(() => resolve(info));
             continue;
@@ -602,6 +609,93 @@ interface QueuedSynthTask {
 }
 
 /**
+ * 語音合成的序列佇列：一次只執行一件，其餘排隊；可設上限，並支援排隊中與執行中的 AbortSignal 取消。
+ * 供各個常駐 worker 型 TTS Provider 共用。
+ */
+export class SerialSynthQueue {
+  private running = false;
+  private readonly queue: QueuedSynthTask[] = [];
+
+  constructor(private readonly maxPending: number) {}
+
+  /** 排隊中加上執行中的件數。 */
+  get pendingCount(): number {
+    return this.queue.length + (this.running ? 1 : 0);
+  }
+
+  enqueue<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) return Promise.reject(makeAbortError());
+    if (this.pendingCount >= this.maxPending) {
+      return Promise.reject(new TtsQueueFullError(this.maxPending));
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      let started = false;
+      let settled = false;
+
+      const finish = (cb: () => void): void => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbortWhileQueued);
+        cb();
+      };
+
+      const task: QueuedSynthTask = {
+        run: async () => {
+          started = true;
+          signal?.removeEventListener("abort", onAbortWhileQueued);
+          if (signal?.aborted) {
+            finish(() => reject(makeAbortError()));
+            return;
+          }
+          try {
+            const value = await fn();
+            finish(() => resolve(value));
+          } catch (error) {
+            finish(() => reject(error));
+          }
+        },
+        cancelQueued: () => {
+          finish(() => reject(makeAbortError()));
+        },
+      };
+
+      const onAbortWhileQueued = (): void => {
+        if (started) return;
+        const idx = this.queue.indexOf(task);
+        if (idx >= 0) this.queue.splice(idx, 1);
+        task.cancelQueued();
+      };
+      signal?.addEventListener("abort", onAbortWhileQueued, { once: true });
+
+      this.queue.push(task);
+      this.drain();
+    });
+  }
+
+  /** 取消所有尚在排隊的工作（執行中的那一件不受影響）。 */
+  cancelAllQueued(): void {
+    while (this.queue.length > 0) {
+      this.queue.shift()?.cancelQueued();
+    }
+  }
+
+  private drain(): void {
+    if (this.running) return;
+    const next = this.queue.shift();
+    if (!next) return;
+    this.running = true;
+    void next
+      .run()
+      .catch(() => undefined)
+      .finally(() => {
+        this.running = false;
+        this.drain();
+      });
+  }
+}
+
+/**
  * Fish Speech 1.5 → RVC v2（B 版）多語一致聲線 TTS Provider：
  * - 常駐雙獨立 venv Python Worker（啟動一次、重複使用，不逐句重載模型）
  * - 自動進行中英日混合分段與中文繁轉簡正規化（僅影響 TTS，不改聊天文字）
@@ -612,17 +706,19 @@ interface QueuedSynthTask {
 export class FishRvcTtsProvider implements TtsProvider {
   readonly name = "fish-rvc";
   readonly defaultVoice = "dafeiyu-fish-rvc-b";
+  readonly speechLangTags = true;
+  readonly previewLabel = "大肥魚多語一致聲線（Fish Speech → RVC）";
 
   private bundlePromise: Promise<FishRvcWorkerBundle> | null = null;
   private bundle: FishRvcWorkerBundle | null = null;
   private closed = false;
-  private running = false;
-  private readonly queue: QueuedSynthTask[] = [];
+  private readonly synthQueue: SerialSynthQueue;
   private readonly pitchMap: LanguagePitchMap;
   /** 有專屬參考的語言（其餘語言使用預設參考）；僅用於日誌標示，實際選用由 worker 依 lang 決定。 */
   private readonly langRefLangs: ReadonlySet<string>;
 
   constructor(private readonly options: FishRvcTtsProviderOptions) {
+    this.synthQueue = new SerialSynthQueue(options.config.maxPending);
     this.pitchMap = {
       zh: options.config.pitchZh,
       en: options.config.pitchEn,
@@ -653,9 +749,7 @@ export class FishRvcTtsProvider implements TtsProvider {
 
   private async initBundle(): Promise<FishRvcWorkerBundle> {
     if (this.options.createWorkers) {
-      const created = await this.options.createWorkers();
-      this.bundle = created;
-      return created;
+      return this.adoptBundle(await this.options.createWorkers());
     }
 
     const cfg = this.options.config;
@@ -712,6 +806,22 @@ export class FishRvcTtsProvider implements TtsProvider {
         await rm(refDir, { recursive: true, force: true }).catch(() => undefined);
       },
     };
+    return this.adoptBundle(bundle);
+  }
+
+  /**
+   * 初始化完成後才登記 bundle。初始化途中若已 close()，close() 當時還拿不到這個 bundle，
+   * 所以在這裡立刻關閉 worker 並清理暫存檔，不留下沒人管的行程。
+   */
+  private async adoptBundle(bundle: FishRvcWorkerBundle): Promise<FishRvcWorkerBundle> {
+    if (this.closed) {
+      await Promise.allSettled([
+        bundle.fish.close(),
+        ...(bundle.rvc ? [bundle.rvc.close()] : []),
+        ...(bundle.cleanup ? [bundle.cleanup()] : []),
+      ]);
+      throw new Error("Fish-RVC TTS 已關閉");
+    }
     this.bundle = bundle;
     return bundle;
   }
@@ -726,75 +836,10 @@ export class FishRvcTtsProvider implements TtsProvider {
     ]);
   }
 
-  private get pendingCount(): number {
-    return this.queue.length + (this.running ? 1 : 0);
-  }
-
   private enqueue<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     if (signal?.aborted) return Promise.reject(makeAbortError());
     if (this.closed) return Promise.reject(new Error("Fish-RVC TTS 已關閉"));
-
-    const maxPending = this.options.config.maxPending;
-    if (this.pendingCount >= maxPending) {
-      return Promise.reject(new TtsQueueFullError(maxPending));
-    }
-
-    return new Promise<T>((resolve, reject) => {
-      let started = false;
-      let settled = false;
-
-      const finish = (cb: () => void): void => {
-        if (settled) return;
-        settled = true;
-        signal?.removeEventListener("abort", onAbortWhileQueued);
-        cb();
-      };
-
-      const task: QueuedSynthTask = {
-        run: async () => {
-          started = true;
-          signal?.removeEventListener("abort", onAbortWhileQueued);
-          if (signal?.aborted) {
-            finish(() => reject(makeAbortError()));
-            return;
-          }
-          try {
-            const value = await fn();
-            finish(() => resolve(value));
-          } catch (error) {
-            finish(() => reject(error));
-          }
-        },
-        cancelQueued: () => {
-          finish(() => reject(makeAbortError()));
-        },
-      };
-
-      const onAbortWhileQueued = (): void => {
-        if (started) return;
-        const idx = this.queue.indexOf(task);
-        if (idx >= 0) this.queue.splice(idx, 1);
-        task.cancelQueued();
-      };
-      signal?.addEventListener("abort", onAbortWhileQueued, { once: true });
-
-      this.queue.push(task);
-      this.drainQueue();
-    });
-  }
-
-  private drainQueue(): void {
-    if (this.running) return;
-    const next = this.queue.shift();
-    if (!next) return;
-    this.running = true;
-    void next
-      .run()
-      .catch(() => undefined)
-      .finally(() => {
-        this.running = false;
-        this.drainQueue();
-      });
+    return this.synthQueue.enqueue(fn, signal);
   }
 
   async synthesizeToPcm48k(text: string, opts: TtsSynthesizeOptions = {}): Promise<Buffer> {
@@ -898,9 +943,7 @@ export class FishRvcTtsProvider implements TtsProvider {
 
   async close(): Promise<void> {
     this.closed = true;
-    while (this.queue.length > 0) {
-      this.queue.shift()?.cancelQueued();
-    }
+    this.synthQueue.cancelAllQueued();
     const bundle = this.bundle;
     this.bundle = null;
     this.bundlePromise = null;

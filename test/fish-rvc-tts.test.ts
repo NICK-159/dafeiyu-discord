@@ -1157,3 +1157,78 @@ test("parseReadyInfo 解析 langRefs：只接受字串陣列", () => {
   assert.equal(parseReadyInfo({ type: "ready", langRefs: "zh" }).langRefs, undefined);
   assert.equal(parseReadyInfo({ type: "ready", langRefs: ["zh", 1] }).langRefs, undefined);
 });
+
+test("FishRvcTtsProvider：worker 還在初始化時 close()，初始化完成後立刻關閉兩個 worker 並清理，不留下行程", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let created = 0;
+  let fishClosed = 0;
+  let rvcClosed = 0;
+  let cleaned = 0;
+  let readied = 0;
+  const provider = new FishRvcTtsProvider({
+    config: SAMPLE_FISH_RVC_CONFIG,
+    timeoutMs: 1000,
+    onLog: () => undefined,
+    createWorkers: async () => {
+      created += 1;
+      await gate;
+      return {
+        fish: {
+          label: "fish-speech",
+          async ensureReady() {
+            readied += 1;
+            return { worker: "fish-speech" };
+          },
+          async request() {
+            return { ok: true };
+          },
+          async close() {
+            fishClosed += 1;
+          },
+        },
+        rvc: {
+          label: "rvc",
+          async ensureReady() {
+            readied += 1;
+            return { worker: "rvc" };
+          },
+          async request() {
+            return { ok: true };
+          },
+          async close() {
+            rvcClosed += 1;
+          },
+        },
+        cleanup: async () => {
+          cleaned += 1;
+        },
+      };
+    },
+  });
+
+  const warming = provider.warmUp();
+  const synth = provider.synthesizeToPcm48k("你好");
+  const outcomes = Promise.allSettled([warming, synth]);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(created, 1, "初始化已經開始");
+
+  // close() 當下 bundle 還沒建立，拿不到 worker
+  await provider.close();
+  assert.deepEqual([fishClosed, rvcClosed, cleaned], [0, 0, 0]);
+
+  release();
+  const [warmResult, synthResult] = await outcomes;
+  assert.equal(warmResult.status, "rejected");
+  assert.match(String((warmResult as PromiseRejectedResult).reason), /已關閉/);
+  assert.equal(synthResult.status, "rejected");
+  assert.deepEqual([fishClosed, rvcClosed, cleaned], [1, 1, 1], "晚到的 worker 必須被關閉、暫存檔必須被清理");
+  assert.equal(readied, 0, "已關閉後不得再使用晚到的 worker");
+
+  // 關閉後不會再建立新的 worker
+  await provider.warmUp();
+  await assert.rejects(() => provider.synthesizeToPcm48k("你好"), /已關閉/);
+  assert.equal(created, 1);
+});

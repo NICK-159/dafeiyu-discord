@@ -638,7 +638,8 @@ export class VoiceChatPipeline {
       channelId: batch.channelId,
     });
 
-    const useFishRvcLangTags = tts?.name === "fish-rvc";
+    // 會自行依語系標記分段的 Provider（fish-rvc、gpt-sovits）：請主模型輸出 [ja]／[en] 標記
+    const useSpeechLangTags = tts?.speechLangTags === true;
     const llmStart = Date.now();
     let answer: string;
     let taggedAnswer: string | undefined;
@@ -653,7 +654,7 @@ export class VoiceChatPipeline {
         ambient?.note,
         textBridge.systemNote,
         this.options.getActivityContext?.(guildId, batch.channelId),
-        useFishRvcLangTags ? SPEECH_LANG_TAG_PROMPT_SECTION : undefined,
+        useSpeechLangTags ? SPEECH_LANG_TAG_PROMPT_SECTION : undefined,
         batch.styleInstruction,
       ].filter((part): part is string => Boolean(part));
       // 本輪模型看得到的人名：發話者、旁聽背景與文字頻道銜接的作者（大肥魚自己的名字由 unwrapSpeakerBrackets 預設加入）
@@ -672,7 +673,7 @@ export class VoiceChatPipeline {
           ...(batch.userTurns ? { userTurns: batch.userTurns } : {}),
           onRawReply: (raw) => unwrapSpeakerBrackets(raw, knownNames),
           ...(textBridge.images && textBridge.images.length > 0 ? { images: textBridge.images } : {}),
-          ...(useFishRvcLangTags
+          ...(useSpeechLangTags
             ? {
                 onFormattedReply: (formatted) => {
                   taggedAnswer = formatted;
@@ -697,8 +698,8 @@ export class VoiceChatPipeline {
       return;
     }
 
-    // fish-rvc 推論時間與句長近似線性相關，縮短單句切分上限以壓低首音等待時間，並保留語系標記給 TTS
-    const spokenSentences = useFishRvcLangTags
+    // 本機多語 TTS（fish-rvc、gpt-sovits）推論時間與句長近似線性相關，縮短單句切分上限以壓低首音等待時間，並保留語系標記給 TTS
+    const spokenSentences = useSpeechLangTags
       ? splitTaggedSpeechSentences(taggedAnswer ?? answer, 45).slice(0, MAX_SPOKEN_SENTENCES)
       : splitSpeechSentences(answer, 90)
           .slice(0, MAX_SPOKEN_SENTENCES)
@@ -814,11 +815,11 @@ export class VoiceChatPipeline {
     }
 
     const list =
-      tts.name === "fish-rvc" && !selectedVoiceId
+      tts.previewLabel && !selectedVoiceId
         ? [
             {
               id: tts.defaultVoice,
-              label: "大肥魚多語一致聲線（Fish Speech → RVC）",
+              label: tts.previewLabel,
               sample: "你好，我是大肥魚。Hello, nice to meet you. こんにちは。",
             },
           ]

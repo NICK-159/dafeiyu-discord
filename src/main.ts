@@ -302,7 +302,10 @@ async function main(): Promise<void> {
     const asr = createAsrProvider(config.voice.asr, formatText);
     const tts = createTtsProvider(config.voice.tts);
     ttsProvider = tts;
-    if (tts?.warmUp && config.voice.tts.fishRvc?.warmUpOnStart) {
+    if (
+      tts?.warmUp &&
+      (config.voice.tts.fishRvc?.warmUpOnStart || config.voice.tts.gptSovits?.warmUpOnStart)
+    ) {
       void tts.warmUp().catch((error: unknown) => {
         console.warn(
           "[voice] TTS 啟動預熱失敗：",
@@ -444,7 +447,12 @@ async function main(): Promise<void> {
         ? `fish-rvc（${config.voice.tts.fishRvc?.rvcEnabled ? "RVC 開" : "僅 Fish Speech"}｜pitch zh=${config.voice.tts.fishRvc?.pitchZh ?? 0}/en=${config.voice.tts.fishRvc?.pitchEn ?? 4}/ja=${config.voice.tts.fishRvc?.pitchJa ?? 6}${
             fishLangRefLangs.length > 0 ? `｜專屬參考：${fishLangRefLangs.join("/")}` : ""
           }${config.voice.tts.fishRvc?.twParticles ? "｜台灣語氣詞換字" : ""}）`
-        : `${config.voice.tts.provider}（${config.voice.tts.voice}）`;
+        : config.voice.tts.provider === "gpt-sovits"
+          ? // 只印版本與開關，不印任何本機路徑
+            `gpt-sovits（${config.voice.tts.gptSovits?.version ?? "?"}｜參考語言 ${config.voice.tts.gptSovits?.refLang ?? "?"}｜語速 ${config.voice.tts.gptSovits?.speed ?? 1}｜讀音表：${config.voice.tts.gptSovits?.readingsPath ? "自訂" : "內建"}${
+              config.voice.tts.gptSovits?.warmUpOnStart ? "｜啟動預熱" : ""
+            }）`
+          : `${config.voice.tts.provider}（${config.voice.tts.voice}）`;
     console.log(
       `[voice] 語音已啟用（DAVE 加密｜ASR：${config.voice.asr.provider}｜TTS：${ttsLabel}｜${modeLabel}｜不保存原始錄音）`,
     );

@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import type { TtsConfig } from "../config.js";
 import { FishRvcTtsProvider } from "./fish-rvc-tts.js";
+import { GptSovitsTtsProvider } from "./gpt-sovits-tts.js";
 
 export interface TtsSynthesizeOptions {
   voice?: string;
@@ -11,6 +12,13 @@ export interface TtsSynthesizeOptions {
 export interface TtsProvider {
   readonly name: string;
   readonly defaultVoice: string;
+  /**
+   * 選填：此 Provider 會自行依 [ja]／[en] 語系標記分段合成。
+   * 為 true 時語音聊天會請主模型輸出語系標記，並改用保留標記的短句切分。
+   */
+  readonly speechLangTags?: boolean;
+  /** 選填：單一固定聲線的試聽名稱；有設定時 /voice 試聽（未指定聲線）只播這一個聲線。 */
+  readonly previewLabel?: string;
   synthesizeToPcm48k(text: string, options?: TtsSynthesizeOptions): Promise<Buffer>;
   /** 選填：預先啟動並載入常駐語音模型（不阻斷主啟動流程）。 */
   warmUp?(): Promise<void>;
@@ -335,6 +343,15 @@ export function createTtsProvider(config: TtsConfig): TtsProvider | null {
     }
     return new FishRvcTtsProvider({
       config: config.fishRvc,
+      timeoutMs: config.timeoutMs,
+    });
+  }
+  if (config.provider === "gpt-sovits") {
+    if (!config.gptSovits) {
+      throw new Error("TTS_PROVIDER=gpt-sovits 缺少必要路徑設定");
+    }
+    return new GptSovitsTtsProvider({
+      config: config.gptSovits,
       timeoutMs: config.timeoutMs,
     });
   }

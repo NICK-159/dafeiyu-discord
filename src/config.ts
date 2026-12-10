@@ -76,7 +76,7 @@ export interface VisionConfig {
 }
 
 export type AsrProviderKind = "sherpa" | "sherpa-qwen3" | "openai" | "none";
-export type TtsProviderKind = "edge" | "openai" | "fish-rvc" | "none";
+export type TtsProviderKind = "edge" | "openai" | "fish-rvc" | "gpt-sovits" | "none";
 
 export interface AsrConfig {
   provider: AsrProviderKind;
@@ -138,6 +138,37 @@ export interface FishRvcTtsConfig {
   compile: boolean;
 }
 
+/** GPT-SoVITS 可合成的語言（也是參考逐字稿可用的語言）。 */
+export const GSV_LANGUAGES = ["zh", "ja", "en"] as const;
+export type GsvLanguage = (typeof GSV_LANGUAGES)[number];
+
+/** GPT-SoVITS 官方程式接受的模型版本代碼（大小寫須一致）。 */
+export const GSV_VERSIONS = ["v1", "v2", "v3", "v4", "v2Pro", "v2ProPlus", "v5dev", "v5turbo"] as const;
+export type GsvVersion = (typeof GSV_VERSIONS)[number];
+
+export interface GptSovitsTtsConfig {
+  /** GPT-SoVITS 專用 Python 直譯器。 */
+  python: string;
+  /** GPT-SoVITS 原始碼目錄（內含 GPT_SoVITS 資料夾與預訓練模型）。 */
+  repo: string;
+  version: GsvVersion;
+  /** 參考音訊（3～10 秒）與其逐字稿。 */
+  refAudioPath: string;
+  refTextPath: string;
+  refLang: GsvLanguage;
+  /** 自訂讀音表路徑；未設定時使用內建的 scripts/tts/gsv-readings.zh-tw.json。 */
+  readingsPath: string | undefined;
+  device: string;
+  seed: number;
+  /** 語速倍率（1.0 為原速）。 */
+  speed: number;
+  /** 輸出音量目標（有聲音框的 RMS，0～0.5）；0 表示不調整音量。 */
+  targetRms: number;
+  maxPending: number;
+  startupTimeoutMs: number;
+  warmUpOnStart: boolean;
+}
+
 export interface TtsConfig {
   provider: TtsProviderKind;
   voice: string;
@@ -148,6 +179,7 @@ export interface TtsConfig {
   apiKey: string | undefined;
   timeoutMs: number;
   fishRvc: FishRvcTtsConfig | undefined;
+  gptSovits: GptSovitsTtsConfig | undefined;
 }
 
 export interface VoiceConfig {
@@ -392,8 +424,14 @@ function loadVoiceConfig(env: Env): VoiceConfig {
   const asrApiUrl = asrApiUrlRaw ? parseHttpUrl(asrApiUrlRaw, "ASR_API_URL") : undefined;
 
   const rawTts = (env.TTS_PROVIDER?.trim().toLowerCase() || "edge") as string;
-  if (rawTts !== "edge" && rawTts !== "openai" && rawTts !== "fish-rvc" && rawTts !== "none") {
-    throw new ConfigError("TTS_PROVIDER 只支援 edge、openai、fish-rvc 或 none");
+  if (
+    rawTts !== "edge" &&
+    rawTts !== "openai" &&
+    rawTts !== "fish-rvc" &&
+    rawTts !== "gpt-sovits" &&
+    rawTts !== "none"
+  ) {
+    throw new ConfigError("TTS_PROVIDER 只支援 edge、openai、fish-rvc、gpt-sovits 或 none");
   }
   const ttsApiUrlRaw = env.TTS_API_URL?.trim();
   const ttsModel = env.TTS_MODEL?.trim();
@@ -498,7 +536,57 @@ function loadVoiceConfig(env: Env): VoiceConfig {
     }
   }
 
-  const defaultTtsTimeoutMs = rawTts === "fish-rvc" ? 45000 : 15000;
+  let gptSovits: GptSovitsTtsConfig | undefined;
+  if (rawTts === "gpt-sovits") {
+    const pythonRaw = env.TTS_GSV_PYTHON?.trim();
+    const repoRaw = env.TTS_GSV_REPO?.trim();
+    const refAudioRaw = env.TTS_GSV_REF_AUDIO?.trim();
+    const refTextRaw = env.TTS_GSV_REF_TEXT?.trim();
+    const readingsRaw = env.TTS_GSV_READINGS?.trim();
+
+    if (enabled) {
+      if (!pythonRaw) throw new ConfigError("TTS_PROVIDER=gpt-sovits 時必須設定 TTS_GSV_PYTHON");
+      if (!repoRaw) throw new ConfigError("TTS_PROVIDER=gpt-sovits 時必須設定 TTS_GSV_REPO");
+      if (!refAudioRaw) throw new ConfigError("TTS_PROVIDER=gpt-sovits 時必須設定 TTS_GSV_REF_AUDIO");
+      if (!refTextRaw) throw new ConfigError("TTS_PROVIDER=gpt-sovits 時必須設定 TTS_GSV_REF_TEXT");
+    }
+
+    const versionRaw = env.TTS_GSV_VERSION?.trim() || "v2ProPlus";
+    const version = GSV_VERSIONS.find((v) => v === versionRaw);
+    if (!version) {
+      throw new ConfigError(`TTS_GSV_VERSION 只支援 ${GSV_VERSIONS.join("、")}（大小寫須一致）`);
+    }
+    const refLangRaw = env.TTS_GSV_REF_LANG?.trim().toLowerCase() || "zh";
+    const refLang = GSV_LANGUAGES.find((lang) => lang === refLangRaw);
+    if (!refLang) {
+      throw new ConfigError(`TTS_GSV_REF_LANG 只支援 ${GSV_LANGUAGES.join("、")}`);
+    }
+    const gsvDeviceRaw = (env.TTS_GSV_DEVICE?.trim().toLowerCase() || "cuda") as string;
+    if (gsvDeviceRaw !== "cuda" && gsvDeviceRaw !== "cpu") {
+      throw new ConfigError("TTS_GSV_DEVICE 只支援 cuda 或 cpu");
+    }
+
+    if (pythonRaw && repoRaw && refAudioRaw && refTextRaw) {
+      gptSovits = {
+        python: resolvePersonaPath(pythonRaw),
+        repo: resolvePersonaPath(repoRaw),
+        version,
+        refAudioPath: resolvePersonaPath(refAudioRaw),
+        refTextPath: resolvePersonaPath(refTextRaw),
+        refLang,
+        readingsPath: readingsRaw ? resolvePersonaPath(readingsRaw) : undefined,
+        device: gsvDeviceRaw,
+        seed: readInt(env, "TTS_GSV_SEED", 42, 0, 2147483647),
+        speed: readFloat(env, "TTS_GSV_SPEED", 1.0, 0.5, 2),
+        targetRms: readFloat(env, "TTS_GSV_TARGET_RMS", 0.1, 0, 0.5),
+        maxPending: readInt(env, "TTS_GSV_MAX_PENDING", 6, 1, 32),
+        startupTimeoutMs: readInt(env, "TTS_GSV_STARTUP_TIMEOUT_MS", 120000, 10000, 300000),
+        warmUpOnStart: readBool(env, "TTS_GSV_WARMUP", false),
+      };
+    }
+  }
+
+  const defaultTtsTimeoutMs = rawTts === "fish-rvc" || rawTts === "gpt-sovits" ? 45000 : 15000;
 
   return {
     enabled,
@@ -526,6 +614,7 @@ function loadVoiceConfig(env: Env): VoiceConfig {
       apiKey: env.TTS_API_KEY?.trim() || undefined,
       timeoutMs: readInt(env, "TTS_TIMEOUT_MS", defaultTtsTimeoutMs, 1000, 180000),
       fishRvc,
+      gptSovits,
     },
   };
 }

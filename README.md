@@ -97,13 +97,20 @@ cp .env.example .env
 | `ASR_LANGUAGE` | 辨識語言提示：`zh`、`en`、`ja`、`ko`、`yue` 或 `auto`。僅為偏好提示，設 `zh` 時整句日文／英文通常仍會照原語言輸出；`auto` 對很短的句子較容易誤判語言，同一句內混講仍不可靠。`sherpa-qwen3` 另接受其他 Qwen3-ASR 語言代碼（如 `fr`、`de`）或英文全名，建議用 `auto` 讓模型自行判斷中英日 | `zh`（`sherpa-qwen3` 為 `auto`） |
 | `ASR_THREADS` | 本機 CPU 辨識執行緒數（1～16） | `4` |
 | `ASR_API_URL` / `ASR_MODEL` / `ASR_API_KEY` | `ASR_PROVIDER=openai` 時的轉錄端點、模型與選填金鑰 | 無 |
-| `TTS_PROVIDER` | 語音合成來源：`edge`、`openai`、`fish-rvc`（本機常駐 Fish Speech + RVC 多語聲線）或 `none` | `edge` |
+| `TTS_PROVIDER` | 語音合成來源：`edge`、`openai`、`fish-rvc`（本機常駐 Fish Speech + RVC 多語聲線）、`gpt-sovits`（本機常駐 GPT-SoVITS 多語聲線，不經 RVC，見下方「GPT-SoVITS 本機語音合成」）或 `none` | `edge` |
 | `TTS_VOICE` | 語音聲線（預設 `zh-TW-HsiaoYuNeural`，另可選 `zh-TW-HsiaoChenNeural`、`zh-CN-YunxiNeural`、`zh-CN-YunjianNeural` 或自訂） | `zh-TW-HsiaoYuNeural` |
 | `TTS_RATE` / `TTS_PITCH` | Edge-TTS 語速與音調微調 | `+0%` / `+0Hz` |
 | `TTS_API_URL` / `TTS_MODEL` / `TTS_API_KEY` | `TTS_PROVIDER=openai` 時的語音合成端點、模型與選填金鑰 | 無 |
 | `TTS_FISH_*` / `TTS_RVC_*` | `TTS_PROVIDER=fish-rvc` 時的兩個 Python 環境、Fish Speech 與 RVC 模型／參考音訊路徑、各語系音高偏移、預熱開關與可選的 `TTS_FISH_COMPILE` 編譯加速（詳見 `.env.example`） | 留空 |
 | `TTS_FISH_REF_AUDIO_ZH` / `TTS_FISH_REF_TEXT_ZH`、`TTS_FISH_REF_AUDIO_JA` / `TTS_FISH_REF_TEXT_JA` | 選填的中文、日文專屬參考音訊與逐字稿（須成對設定）；未設定的語言沿用 `TTS_FISH_REF_AUDIO`。音高偏移與參考音訊綁定，換參考後須重新量測該語言的 `TTS_FISH_PITCH_*`（例：台灣腔女聲參考可試 zh `+6`、日文參考可試 ja `+3`，請依實際音高調整） | 留空 |
 | `TTS_FISH_TW_PARTICLES` | 送進 Fish Speech 前替換中文段的台灣語氣詞（喔→哦、欸→诶、句尾的囉／嘍→咯；哈囉、囉嗦等詞彙不換），只影響語音合成文字 | `false` |
+| `TTS_GSV_PYTHON` / `TTS_GSV_REPO` | `TTS_PROVIDER=gpt-sovits` 時必填：GPT-SoVITS 專用 Python 直譯器與原始碼目錄 | 留空 |
+| `TTS_GSV_VERSION` | GPT-SoVITS 模型版本（大小寫須一致；目前只有 `v2ProPlus` 做過本機整合測試） | `v2ProPlus` |
+| `TTS_GSV_REF_AUDIO` / `TTS_GSV_REF_TEXT` / `TTS_GSV_REF_LANG` | `TTS_PROVIDER=gpt-sovits` 時必填的參考音訊（3～10 秒）與 UTF-8 逐字稿，以及逐字稿語言（`zh`、`ja`、`en`） | 留空 / 留空 / `zh` |
+| `TTS_GSV_READINGS` | 選填的自訂中文讀音表（JSON）；留空使用內建的 `scripts/tts/gsv-readings.zh-tw.json` | 留空 |
+| `TTS_GSV_DEVICE` / `TTS_GSV_SEED` / `TTS_GSV_SPEED` | 推論裝置（`cuda`、`cpu`）、隨機種子與語速倍率（0.5～2） | `cuda` / `42` / `1.0` |
+| `TTS_GSV_TARGET_RMS` | 輸出音量目標（有聲音框的 RMS，0～0.5；`0` 表示不調整），調整後保證不削波 | `0.1` |
+| `TTS_GSV_MAX_PENDING` / `TTS_GSV_STARTUP_TIMEOUT_MS` / `TTS_GSV_WARMUP` | 合成佇列上限、worker 啟動逾時（毫秒）與是否在機器人啟動時就先載入模型 | `6` / `120000` / `false` |
 | `VTS_ENABLED` | 是否啟用 VTube Studio Live2D 轉接層（註冊 `/live2d` 指令並連動語音嘴型） | `false` |
 | `VTS_WS_URL` | VTube Studio 本機 WebSocket API 位址 | `ws://127.0.0.1:8001` |
 | `VTS_TOKEN_PATH` | 外掛認證權杖存檔路徑（放本機，不提交） | `data/vts-token.txt` |
@@ -137,11 +144,71 @@ cp .env.example .env
 
 環境變數優先於 `.env`。`.env` 固定從專案根目錄讀取，不受目前工作目錄影響。
 
+### GPT-SoVITS 本機語音合成
+
+`TTS_PROVIDER=gpt-sovits` 會啟動一個常駐的 Python 行程，直接呼叫本機安裝的 [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS) 以參考音訊的音色合成中文、日文與英文，不經過 RVC。此功能目前通過單元測試與本機整合測試（單機、RTX 4070 Ti 12 GB、`v2ProPlus`），**尚未在真實 Discord 語音頻道驗收**；合成結果的聽感也需自行試聽確認。
+
+準備工作（本專案不會代為下載或安裝）：
+
+1. 依 GPT-SoVITS 官方說明安裝到任一目錄，建立它專用的 Python 環境，並放好所用版本的預訓練模型。
+2. 準備一段 **3～10 秒**的參考音訊，以及內容與音訊一致的 UTF-8 逐字稿文字檔。長度不在範圍內時，啟動會直接失敗並說明原因。參考音訊建議用 WAV：其他格式不保證讀得到，讀不到時同樣會啟動失敗。
+3. 在 `.env` 設定 `TTS_PROVIDER=gpt-sovits`、`TTS_GSV_PYTHON`、`TTS_GSV_REPO`、`TTS_GSV_REF_AUDIO`、`TTS_GSV_REF_TEXT`（其餘選項見 `.env.example`）。
+
+運作方式：
+
+- 回覆先切成中文、日文、英文段，每段都**明確指定語言**送去合成，再把各段接起來。不使用 GPT-SoVITS 自己的語言自動判斷：實測它會把日文後面緊接的中文語氣詞（例如「…おはようございます喔。」的「喔」）併進日文段而漏念。
+- 語音對話時會請主模型用 `[ja]…[/ja]`、`[en]…[/en]` 標出日文與英文（與 `fish-rvc` 相同），標記不會出現在字幕或聊天文字。
+- 中文以繁體原文送出（GPT-SoVITS 的文字前端會自行轉成簡體再標音），不做額外的繁轉簡或語氣詞換字；讀音改用下面的讀音表調整。
+- 輸出音量會調整到 `TTS_GSV_TARGET_RMS`（GPT-SoVITS 原始輸出偏小），若會超過滿刻度則改為等比例縮小，不做硬削波。
+- 不會改動 GPT-SoVITS 的設定檔與讀音詞典：官方程式載入模型時會改寫的 `tts_infer.yaml` 被導向暫存目錄，讀音表只在行程記憶體內套用。官方程式首次執行時自行產生的快取檔（例如日文使用者詞典的編譯結果）不在此限。
+
+#### 中文讀音表
+
+GPT-SoVITS 的中文標音以大陸讀音為準。內建的 `scripts/tts/gsv-readings.zh-tw.json` 先放了幾個已用音素驗證過的台灣讀音，要調整可以複製一份修改，再用 `TTS_GSV_READINGS` 指向自己的檔案：
+
+| 區塊 | 作用 | 內建條目 |
+| --- | --- | --- |
+| `words` | 整詞讀音；詞本身固定為此讀音，官方詞典裡含有該詞的複合詞（倒垃圾、太空垃圾）預設也一併改寫 | 垃圾 → `le4 se4`、和好 → `he2 hao3`、和牛 → `he2 niu2` |
+| `chars` | 單字讀音；不在官方詞典裡、又含有該字的詞都會改（垃圾桶、垃圾車靠這項生效），只適合幾乎沒有其他讀法的字 | 垃 → `le4`、圾 → `se4`、欸 → `ei4` |
+| `standalone` | 只有斷詞後整個詞剛好等於這個鍵時才改，不影響其他詞（和平、溫和、共和國不變）。值可寫拼音（一律改），或寫 `{"reading": "han4", "onlyIf": "he2"}`：原本會得到的讀音是 `onlyIf` 時才改 | 和 → `han4`（僅在原本念 `he2` 時） |
+| `noNeutralTone` | 從「必讀輕聲」詞表移除的詞（原本會把詞尾念成輕聲） | 朋友 |
+| `rewriteCompounds` | `words` 是否一併改寫官方詞典裡的複合詞；設為 `false` 時只改詞本身 | `true` |
+
+worker 啟動時會在日誌列出被 `words` 一併改寫的複合詞（超過 20 個時只列前 20 個並標出總數）。**多音詞放進 `words` 可能誤改複合詞**：複合詞裡同樣的字不一定是同一個讀音，新增條目後請看這份清單是否合理，不合適就把 `rewriteCompounds` 設為 `false`，再把需要的複合詞逐條寫進 `words`。
+
+拼音寫小寫漢語拼音加聲調數字（輕聲寫 `5`、ü 寫 `v`），多個字用空白分隔。檔案格式錯誤、或拼音不是 GPT-SoVITS 認得的音節時，啟動會直接報錯。新增條目後可以不載入語音模型、只看音素來驗證：
+
+```sh
+<GPT-SoVITS 的 Python> scripts/tts/gpt_sovits_worker.py --repo <GPT-SoVITS 目錄> --readings <讀音表> --probe "垃圾要記得拿去丟，然後和朋友約的時間不要遲到喔。"
+```
+
+輸出會列出該句實際送進模型的音素（不加 `--readings` 可看原本的音素）。
+
+已知限制：
+
+- `standalone` 依賴斷詞與原本的讀音預測。內建的「和」只在單獨成詞、且原本會念 `he2` 時改成 `han4`，所以「和麵」（`huo2`）、「和了」（`hu2`）維持原判；但原本就念 `he2`、又被斷成單字的詞仍會被改，這類詞要另外寫進 `words` 固定讀音（內建已處理「和好」「和牛」）。
+- 寫進 `words` 的詞會讓斷詞優先把它切成一個詞，例如登記「和牛」後，「我和牛一起散步」的「和牛」也會念成 `he2 niu2` 而不是 `han4 niu2`。
+- 音素只能證明送進模型的讀音，實際聽起來是否正確仍需試聽。
+
+#### 顯存需求
+
+以下為 RTX 4070 Ti 12 GB、`v2ProPlus`、半精度的單機量測，同時有其他程式共用顯卡：
+
+| 階段 | PyTorch 配置量 | 整張顯卡增加量（`nvidia-smi`，每 0.2 秒取樣） |
+| --- | --- | --- |
+| 啟動（載入模型＋預熱） | 最高約 3.7 GB（預熱的第一次推論，只發生一次） | 最高約 5.0 GB |
+| 就緒後待命 | 約 1.65 GB | 約 3.2 GB |
+| 就緒後每段推論 | 最高約 1.75～1.78 GB | 與待命時相近 |
+
+也就是啟動當下顯卡要有約 5 GB 可用，之後常駐約 3.3 GB。與其他吃顯存的程式（本機 LLM、其他 TTS）共用顯卡時，請以啟動尖峰估算；顯存不足時 worker 會啟動失敗或合成失敗。載入加預熱約 20 秒；就緒後短句每段約 0.4～0.8 秒，約 60 字的長句約 1.5 秒。
+
+GPT-SoVITS 官方程式預設開啟 `cudnn.benchmark`，每遇到新的輸入長度就會暫時多配置數 GB（實測單段尖峰約 6.4 GB）；本專案的 worker 固定將它關閉，就緒後不再出現這種尖峰，速度也沒有變慢。啟動時那一次約 3.7 GB 的尖峰成因尚未查明，目前只能預留顯存。
+
 ### 模型輸入組成
 
 `LLM_CONTEXT_TOKENS` 限制模型一次可處理的文字總量（token 是模型計算文字長度的單位，不等於字數）。每次主對話送給模型的內容依序包含以下區塊：
 
-1. **系統提示詞（`system`）**：由核心人設（`PERSONA_PATH`）加上已啟用功能的動態脈絡組成——包含 Live2D 表情與動作規則（語音通話中文字頻道會略過，避免互搶表情）、伺服器 `/persona` 補充、台灣時間與頻道心情（文字模式另附互動規則與近期頻道小日記），以及啟用活動感知時的成員遊戲／分享狀態；語音模式另附旁聽脈絡、同伺服器近期文字與貼圖銜接、`fish-rvc` 多語標記指引，並在最尾端附上語音回覆風格指示（句數、字數與口語要求；多人時提醒直接用名字稱呼對方）。
+1. **系統提示詞（`system`）**：由核心人設（`PERSONA_PATH`）加上已啟用功能的動態脈絡組成——包含 Live2D 表情與動作規則（語音通話中文字頻道會略過，避免互搶表情）、伺服器 `/persona` 補充、台灣時間與頻道心情（文字模式另附互動規則與近期頻道小日記），以及啟用活動感知時的成員遊戲／分享狀態；語音模式另附旁聽脈絡、同伺服器近期文字與貼圖銜接、`fish-rvc`／`gpt-sovits` 多語標記指引，並在最尾端附上語音回覆風格指示（句數、字數與口語要求；多人時提醒直接用名字稱呼對方）。
 2. **提問者個人記憶**：以第一人稱印象筆記列出該使用者在本伺服器的記憶（手動 `/remember` 與最新更新優先）。
 3. **相關歷史與成員參考（RAG）**：文字模式在需要回顧過往事件或提及成員時，帶入相關歷史對話片段與被提及成員的公開頻道記憶（不含他人手動 `/remember`）。
 4. **近期對話歷史**：帶入該頻道最新的來回對話（Discord 文字模式即時讀取最新訊息，語音與終端機模式使用記憶體短期歷史）。

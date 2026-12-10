@@ -8,7 +8,7 @@ import { PCM_BYTES_PER_SECOND } from "./voice.js";
 
 export type TtsLanguage = SpeechLanguageTag;
 
-/** 注入給主模型的語音多語標記指引（僅在啟用 fish-rvc 時附於語音請求，解析後系統自動剝除絕不外露）。 */
+/** 注入給主模型的語音多語標記指引（僅在 TTS Provider 宣告 speechLangTags 時附於語音請求，解析後系統自動剝除絕不外露）。 */
 export const SPEECH_LANG_TAG_PROMPT_SECTION = [
   "【語音多語標記規則（系統解析後自動隱藏，聽眾與字幕都看不到標籤）】",
   "- 純中文回覆請照常寫，完全不要加任何標籤。",
@@ -112,6 +112,11 @@ export function swapTaiwanParticles(text: string): string {
 export interface SegmentMultilingualTtsOptions {
   /** 是否對中文段的 ttsText 套用台灣語氣詞換字（預設關閉）。 */
   taiwanParticles?: boolean;
+  /**
+   * 是否把中文段的 ttsText 轉成簡體（預設開啟，Fish Speech 需要）。
+   * 關閉時中文段的 ttsText 與 originalText 相同，供自帶繁轉簡文字前端的引擎（GPT-SoVITS）使用。
+   */
+  simplifyChinese?: boolean;
 }
 
 const KANA_RE = /[\u3040-\u309F\u30A0-\u30FF]/;
@@ -486,7 +491,7 @@ export function segmentMultilingualTts(
     const originalText = item.text.trim();
     let ttsText = originalText;
     if (item.lang === "zh") {
-      ttsText = toSimplifiedChinese(originalText);
+      if (options.simplifyChinese !== false) ttsText = toSimplifiedChinese(originalText);
       if (options.taiwanParticles) ttsText = swapTaiwanParticles(ttsText);
     }
     return {
