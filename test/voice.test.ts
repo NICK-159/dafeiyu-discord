@@ -22,6 +22,7 @@ import {
   QWEN3_ASR_MODEL_REPO,
   planAsrModelDownload,
   selectAsrModelSpec,
+  toQwen3AsrHotwords,
   toQwen3AsrLanguage,
 } from "../src/voice/asr-model.js";
 import { ChatEngine, type Replier } from "../src/core/chat.js";
@@ -298,6 +299,7 @@ test("loadAppConfig 解析 ASR_PROVIDER=sherpa-qwen3 與其模型目錄、語言
   assert.equal(def.voice.asr.language, "zh");
   assert.equal(path.basename(def.voice.asr.modelDir), "sense-voice");
   assert.equal(path.basename(def.voice.asr.qwen3ModelDir), "qwen3-asr-0.6b");
+  assert.equal(def.voice.asr.qwen3Hotwords, "", "未設定熱詞時維持空字串");
 
   const qwen3 = loadAppConfig({ ...BASE_ENV, ASR_PROVIDER: "Sherpa-Qwen3" });
   assert.equal(qwen3.voice.asr.provider, "sherpa-qwen3");
@@ -315,12 +317,32 @@ test("loadAppConfig 解析 ASR_PROVIDER=sherpa-qwen3 與其模型目錄、語言
   assert.equal(custom.voice.asr.threads, 6);
   assert.equal(path.basename(custom.voice.asr.qwen3ModelDir), "my-qwen3");
 
+  const hot = loadAppConfig({ ...BASE_ENV, ASR_PROVIDER: "sherpa-qwen3", ASR_QWEN3_HOTWORDS: " 大肥魚 ，肥魚,,大肥魚 " });
+  assert.equal(hot.voice.asr.qwen3Hotwords, "大肥魚,肥魚");
+
   assert.throws(
     () => loadAppConfig({ ...BASE_ENV, ASR_PROVIDER: "sherpa-qwen3", ASR_LANGUAGE: "klingon" }),
     ConfigError,
   );
   // SenseVoice 不套用 Qwen3 的語言檢查
   assert.equal(loadAppConfig({ ...BASE_ENV, ASR_LANGUAGE: "klingon" }).voice.asr.language, "klingon");
+});
+
+test("toQwen3AsrHotwords 整理成半形逗號分隔字串，Qwen3 provider 原樣傳入 modelConfig（不載入真模型）", () => {
+  assert.equal(toQwen3AsrHotwords(undefined), "");
+  assert.equal(toQwen3AsrHotwords("  "), "");
+  assert.equal(toQwen3AsrHotwords("大肥魚"), "大肥魚");
+  assert.equal(toQwen3AsrHotwords(" 大肥魚 , 肥魚 ，Dafeiyu\n大肥魚,"), "大肥魚,肥魚,Dafeiyu");
+
+  class ProbeQwen3 extends SherpaQwen3AsrProvider {
+    hotwordsInModelConfig(): unknown {
+      const modelConfig = this.buildModelConfig((relativePath) => relativePath) as { qwen3Asr: { hotwords: unknown } };
+      return modelConfig.qwen3Asr.hotwords;
+    }
+  }
+  const modelDir = path.join(os.tmpdir(), "dafeiyu-asr-model-does-not-exist");
+  assert.equal(new ProbeQwen3({ modelDir }).hotwordsInModelConfig(), "", "未設定時維持現行的空字串");
+  assert.equal(new ProbeQwen3({ modelDir, hotwords: "大肥魚， 肥魚" }).hotwordsInModelConfig(), "大肥魚,肥魚");
 });
 
 test("toQwen3AsrLanguage 將語言代碼對映為 Qwen3-ASR 的英文全名，auto 表示不指定", () => {

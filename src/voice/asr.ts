@@ -2,7 +2,7 @@ import { access } from "node:fs/promises";
 import path from "node:path";
 import { createRequire } from "node:module";
 import type { AsrConfig } from "../config.js";
-import { ASR_MODEL_SPECS, toQwen3AsrLanguage } from "./asr-model.js";
+import { ASR_MODEL_SPECS, toQwen3AsrHotwords, toQwen3AsrLanguage } from "./asr-model.js";
 
 export interface AsrProvider {
   readonly name: string;
@@ -209,7 +209,10 @@ export class SherpaSenseVoiceAsrProvider extends SherpaOfflineAsrProvider {
   }
 }
 
-export type SherpaQwen3Options = SherpaOfflineAsrOptions;
+export interface SherpaQwen3Options extends SherpaOfflineAsrOptions {
+  /** 熱詞（逗號分隔，例：大肥魚,肥魚）；放進 Qwen3-ASR 的 system prompt，提高專有名詞辨識率。 */
+  hotwords?: string;
+}
 
 /** 單段最多生成的 token 數與總長度上限：sherpa-onnx 預設 128／512 在約 30 秒以上的音訊會被截斷。 */
 const QWEN3_MAX_NEW_TOKENS = 256;
@@ -221,14 +224,17 @@ const QWEN3_MAX_TOTAL_LEN = 1024;
  * 欄位名稱以 sherpa-onnx 原生 addon（non-streaming-asr.cc 的 qwen3Asr）為準；
  * 語言不在 modelConfig 內，而是每段音訊以 stream.setOption("language", 英文全名) 指定，不設即自動偵測。
  * 中文輸出可能簡繁混雜，交由 formatText（簡轉繁）統一。
+ * hotwords 為半形逗號分隔的字串（非檔案路徑），空字串表示不使用。
  */
 export class SherpaQwen3AsrProvider extends SherpaOfflineAsrProvider {
   readonly name = "sherpa-qwen3-asr";
   private readonly qwen3Language: string | undefined;
+  private readonly qwen3Hotwords: string;
 
   constructor(options: SherpaQwen3Options) {
     super(options);
     this.qwen3Language = toQwen3AsrLanguage(options.language);
+    this.qwen3Hotwords = toQwen3AsrHotwords(options.hotwords);
   }
 
   protected requiredPaths(): readonly string[] {
@@ -248,7 +254,7 @@ export class SherpaQwen3AsrProvider extends SherpaOfflineAsrProvider {
         tokenizer: resolve("tokenizer"),
         maxNewTokens: QWEN3_MAX_NEW_TOKENS,
         maxTotalLen: QWEN3_MAX_TOTAL_LEN,
-        hotwords: "",
+        hotwords: this.qwen3Hotwords,
       },
       tokens: "",
     };
@@ -327,6 +333,7 @@ export function createAsrProvider(
     return new SherpaQwen3AsrProvider({
       modelDir: config.qwen3ModelDir,
       language: config.language,
+      hotwords: config.qwen3Hotwords,
       numThreads: config.threads,
       ...(formatText ? { formatText } : {}),
     });

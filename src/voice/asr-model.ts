@@ -117,6 +117,20 @@ const QWEN3_ASR_LANGUAGE_NAMES: Readonly<Record<string, string>> = {
 };
 
 /**
+ * 把 ASR_QWEN3_HOTWORDS 整理成 sherpa-onnx Qwen3-ASR 的 hotwords 字串：
+ * 以半形逗號分隔的 UTF-8 詞彙（sherpa-onnx 的 OfflineQwen3ASRModelConfig::hotwords，
+ * 內部會切開、去頭尾空白後放進 system prompt）。
+ * 這裡額外接受全形逗號與換行，並去掉空項與重複項；未設定時回傳空字串（等同不使用熱詞）。
+ */
+export function toQwen3AsrHotwords(raw: string | undefined): string {
+  const words = (raw ?? "")
+    .split(/[,，\n]+/)
+    .map((word) => word.trim())
+    .filter(Boolean);
+  return [...new Set(words)].join(",");
+}
+
+/**
  * 把 ASR_LANGUAGE 轉成 Qwen3-ASR 的語言名稱。
  * 回傳 undefined 表示自動偵測（空字串或 auto，不送語言提示）；接受代碼（zh）或英文全名（Chinese，不分大小寫）；
  * 無法辨識時丟出錯誤，避免打錯字卻被靜默當成別的語言。

@@ -94,6 +94,7 @@ cp .env.example .env
 | `ASR_PROVIDER` | 語音辨識來源：`sherpa`（本機 CPU SenseVoice，需執行 `npm run download:asr`）、`sherpa-qwen3`（本機 CPU Qwen3-ASR 0.6B，較準但較慢，需執行 `npm run download:asr:qwen3`，見下方「語音辨識模型取捨」）、`openai` 或 `none` | `sherpa` |
 | `ASR_MODEL_DIR` | 本機 SenseVoice 模型目錄（`ASR_PROVIDER=sherpa`） | `data/models/sense-voice` |
 | `ASR_QWEN3_MODEL_DIR` | 本機 Qwen3-ASR 模型目錄（`ASR_PROVIDER=sherpa-qwen3`） | `data/models/qwen3-asr-0.6b` |
+| `ASR_QWEN3_HOTWORDS` | Qwen3-ASR 熱詞，以逗號分隔（例：`大肥魚,肥魚`），僅 `ASR_PROVIDER=sherpa-qwen3` 時生效。用來提高機器人名字等專有名詞的辨識率，見下方「語音辨識模型取捨」 | 空（不使用） |
 | `ASR_LANGUAGE` | 辨識語言提示：`zh`、`en`、`ja`、`ko`、`yue` 或 `auto`。僅為偏好提示，設 `zh` 時整句日文／英文通常仍會照原語言輸出；`auto` 對很短的句子較容易誤判語言，同一句內混講仍不可靠。`sherpa-qwen3` 另接受其他 Qwen3-ASR 語言代碼（如 `fr`、`de`）或英文全名，建議用 `auto` 讓模型自行判斷中英日 | `zh`（`sherpa-qwen3` 為 `auto`） |
 | `ASR_THREADS` | 本機 CPU 辨識執行緒數（1～16） | `4` |
 | `ASR_API_URL` / `ASR_MODEL` / `ASR_API_KEY` | `ASR_PROVIDER=openai` 時的轉錄端點、模型與選填金鑰 | 無 |
@@ -426,6 +427,7 @@ npm run download:asr:qwen3
 - Qwen3-ASR 每句大約多出 0.4～1.5 秒延遲（與句長成正比），記憶體多約 1 GB；`ASR_THREADS` 從 4 調到 8 沒有變快。
 - Qwen3-ASR 自帶標點；中文輸出可能簡體、繁體混雜，會由既有的簡轉繁流程統一為繁體。
 - Qwen3-ASR 單段音訊約 30 秒內可完整轉寫，更長的片段尾端可能被截斷（`VOICE_MAX_SEGMENT_SEC` 預設 30 即在範圍內）。
+- Qwen3-ASR 可用 `ASR_QWEN3_HOTWORDS` 設定熱詞（逗號分隔，例：`ASR_QWEN3_HOTWORDS=大肥魚`），熱詞會放進模型的提示，在聲音不夠清楚時讓模型較容易選到這些詞。這只是提示而非強制替換：發音清楚的其他詞不會被改成熱詞，也不保證每次都能改對。請只放少數幾個專有名詞；詞越多每句辨識越慢，也會佔用模型能處理的音訊長度。目前僅以合成語音加雜訊做過本機測試，尚未在真實 Discord 語音驗收。
 - 切換方式：執行 `npm run download:asr:qwen3` 後，在 `.env` 設 `ASR_PROVIDER=sherpa-qwen3`、`ASR_LANGUAGE=auto`，重新啟動即可；改回 `ASR_PROVIDER=sherpa`、`ASR_LANGUAGE=zh` 即恢復 SenseVoice。
 
 ```sh

@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
-import { toQwen3AsrLanguage } from "./voice/asr-model.js";
+import { toQwen3AsrHotwords, toQwen3AsrLanguage } from "./voice/asr-model.js";
 
 /** 專案根目錄：src/ 與 dist/ 皆位於根目錄下一層，因此 tsx 與 build 後行為一致，且不依賴 cwd。 */
 export const PROJECT_ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -84,6 +84,8 @@ export interface AsrConfig {
   modelDir: string;
   /** ASR_PROVIDER=sherpa-qwen3 的 Qwen3-ASR 模型目錄。 */
   qwen3ModelDir: string;
+  /** ASR_QWEN3_HOTWORDS 整理後的 Qwen3-ASR 熱詞（半形逗號分隔；空字串表示不使用）。 */
+  qwen3Hotwords: string;
   language: string;
   threads: number;
   apiUrl: string | undefined;
@@ -597,6 +599,7 @@ function loadVoiceConfig(env: Env): VoiceConfig {
       provider: rawAsr,
       modelDir: resolvePersonaPath(env.ASR_MODEL_DIR?.trim() || "data/models/sense-voice"),
       qwen3ModelDir: resolvePersonaPath(env.ASR_QWEN3_MODEL_DIR?.trim() || "data/models/qwen3-asr-0.6b"),
+      qwen3Hotwords: toQwen3AsrHotwords(env.ASR_QWEN3_HOTWORDS),
       language: asrLanguage,
       threads: readInt(env, "ASR_THREADS", 4, 1, 16),
       apiUrl: asrApiUrl,
