@@ -420,49 +420,88 @@ export class LivenessTracker {
     return true;
   }
 
-  /** 產生動態附加於系統提示詞尾端的時間感、心情、日記與內聯控制規則。 */
-  buildPromptSection(channelId: string, opts: LivenessPromptOptions): string {
+  /** 狀態行：台灣時間、作息、心情與本頻道互動間隔（每輪都會變）。 */
+  private buildStatusLine(channelId: string): string {
     const nowMs = this.now();
     const schedule = getTaipeiSchedule(new Date(nowMs));
     const mood = this.getMood(channelId);
     const gap = formatElapsedGap(this.lastInteractionAt.get(channelId), nowMs);
+    return `- 現在台灣時間：${schedule.displayTime}｜你正在：${schedule.activity}｜目前心情：${mood}｜本頻道互動：${gap}`;
+  }
 
-    const lines = [
-      "## 目前狀態與互動節奏",
-      `- 現在台灣時間：${schedule.displayTime}｜你正在：${schedule.activity}｜目前心情：${mood}｜本頻道互動：${gap}`,
-    ];
+  /**
+   * 固定規則段落（react／mood／followup 內聯標籤說明）：只由開關決定，與時間、心情、頻道無關，
+   * 可留在 system prompt 而不破壞端點的前綴快取。沒有任何標籤開啟時回傳 undefined。
+   */
+  buildStaticPromptSection(
+    opts: Pick<LivenessPromptOptions, "allowReact" | "allowFollowup" | "allowMood">,
+  ): string | undefined {
+    const controls = buildControlLines(opts);
+    if (controls.length === 0) return undefined;
+    return ["## 互動節奏與標籤規則", ...controls].join("\n");
+  }
 
-    if (opts.recentDiaries && opts.recentDiaries.length > 0) {
-      const diaryText = opts.recentDiaries
-        .slice(0, 2)
-        .map((d) => `[${d.diaryDate}] ${d.summary}`)
-        .join(" / ");
-      lines.push(`- 近期深海日記（僅當背景回憶，不必硬提）：${diaryText}`);
-    }
+  /**
+   * 每輪變動的狀態段落：status 為時間感／心情／互動間隔，diary 為近期小日記（沒有日記時省略）。
+   * 兩者都放進「本輪脈絡」訊息，不進 system prompt；分開回傳讓呼叫端決定排列位置。
+   */
+  buildTurnStateSections(
+    channelId: string,
+    opts: Pick<LivenessPromptOptions, "recentDiaries"> = {},
+  ): { status: string; diary?: string } {
+    const diaryLine = buildDiaryLine(opts.recentDiaries);
+    return {
+      status: ["## 目前狀態", this.buildStatusLine(channelId)].join("\n"),
+      ...(diaryLine ? { diary: diaryLine } : {}),
+    };
+  }
 
-    const controls: string[] = [];
-    if (opts.allowReact) {
-      controls.push(
-        "表情反應（偶爾用）：只有真的覺得特別好笑、可愛、認同或驚訝時，才在開頭加 `[react:單一表情符號]`（如 `[react:😂]`、`[react:👀]`、`[react:✨]`）；大多數普通對話不要加。",
-      );
-    }
-    if (opts.allowMood !== false) {
-      controls.push(
-        "心情延續（選用）：當對話讓你心情明顯改變時，可在開頭加 `[mood:心情詞]`（如 `[mood:開心]`、`[mood:害羞]`、`[mood:好奇]`、`[mood:小鼓腮]`）。",
-      );
-    }
-    if (opts.allowFollowup) {
-      controls.push(
-        "偶發補話（極少用）：絕大多數時候不要用；只有剛回完還想偷補一句小補充或關心時，才在整段最後加 `[followup:簡短一句]`。",
-      );
-    }
-    if (controls.length > 0) {
-      lines.push(...controls.map((c) => `- ${c}`));
-      lines.push("- 以上方括號標籤會由系統自動隱藏與執行，絕不要在正文提及或解釋標籤。");
-    }
-
+  /**
+   * 舊版單一段落（狀態行＋日記＋內聯控制規則）：僅供 PROMPT_CACHE_LAYOUT=false 的回退路徑使用。
+   * 內容每輪都會變，放進 system prompt 會讓端點的前綴快取失效。
+   */
+  buildPromptSection(channelId: string, opts: LivenessPromptOptions): string {
+    const lines = ["## 目前狀態與互動節奏", this.buildStatusLine(channelId)];
+    const diaryLine = buildDiaryLine(opts.recentDiaries);
+    if (diaryLine) lines.push(diaryLine);
+    lines.push(...buildControlLines(opts));
     return lines.join("\n");
   }
+}
+
+function buildDiaryLine(recentDiaries: readonly ChannelDiaryEntry[] | undefined): string | undefined {
+  if (!recentDiaries || recentDiaries.length === 0) return undefined;
+  const diaryText = recentDiaries
+    .slice(0, 2)
+    .map((d) => `[${d.diaryDate}] ${d.summary}`)
+    .join(" / ");
+  return `- 近期深海日記（僅當背景回憶，不必硬提）：${diaryText}`;
+}
+
+function buildControlLines(
+  opts: Pick<LivenessPromptOptions, "allowReact" | "allowFollowup" | "allowMood">,
+): string[] {
+  const controls: string[] = [];
+  if (opts.allowReact) {
+    controls.push(
+      "表情反應（偶爾用）：只有真的覺得特別好笑、可愛、認同或驚訝時，才在開頭加 `[react:單一表情符號]`（如 `[react:😂]`、`[react:👀]`、`[react:✨]`）；大多數普通對話不要加。",
+    );
+  }
+  if (opts.allowMood !== false) {
+    controls.push(
+      "心情延續（選用）：當對話讓你心情明顯改變時，可在開頭加 `[mood:心情詞]`（如 `[mood:開心]`、`[mood:害羞]`、`[mood:好奇]`、`[mood:小鼓腮]`）。",
+    );
+  }
+  if (opts.allowFollowup) {
+    controls.push(
+      "偶發補話（極少用）：絕大多數時候不要用；只有剛回完還想偷補一句小補充或關心時，才在整段最後加 `[followup:簡短一句]`。",
+    );
+  }
+  if (controls.length === 0) return [];
+  return [
+    ...controls.map((c) => `- ${c}`),
+    "- 以上方括號標籤會由系統自動隱藏與執行，絕不要在正文提及或解釋標籤。",
+  ];
 }
 
 const DIARY_SYSTEM_PROMPT = [

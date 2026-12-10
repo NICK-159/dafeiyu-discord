@@ -7,6 +7,7 @@ import {
   ChatEngine,
   QueueFullError,
   SerialQueue,
+  TURN_CONTEXT_HEADER,
   describeError,
   stripLeakedSpeakerEcho,
 } from "../src/core/chat.js";
@@ -14,6 +15,9 @@ import {
   ChatCompletionsClient,
   LlmError,
   createAuxiliaryLlmConfig,
+  formatLlmUsageLog,
+  parseLlmUsage,
+  type LlmUsageInfo,
   stripReasoning,
   type ChatMessage,
 } from "../src/core/llm.js";
@@ -176,7 +180,8 @@ class FakeCompleter {
   constructor(private readonly handler: (messages: ChatMessage[], n: number) => string | Promise<string>) {}
 
   async complete(messages: ChatMessage[]): Promise<string> {
-    this.calls.push(messages);
+    // 在呼叫當下複製，之後才能驗證引擎沒有回頭修改已送出的內容。
+    this.calls.push(structuredClone(messages));
     this.active += 1;
     this.maxActive = Math.max(this.maxActive, this.active);
     try {
@@ -749,7 +754,7 @@ test("toTraditionalTaiwan：簡體與慣用語轉台灣繁體，並跳過程式�
   assert.equal(toTraditionalTaiwan("这里有一个未闭合的 ` 这段软件仍应转换"), "這裡有一個未閉合的 ` 這段軟體仍應轉換");
 });
 
-test("ChatEngine：順序為 system → 個人記憶 → RAG → 近期對話 → 本次提問，且依方案 B 彈性流用空間", async () => {
+test("ChatEngine：順序為 system → 近期對話 → 本輪脈絡（RAG → 個人記憶）→ 本次提問，且依方案 B 彈性流用空間", async () => {
   const completer = new FakeCompleter(() => "吃麻辣鍋");
   const engine = makeEngine(completer);
   const receivedCaps: { mem?: number; rag?: number } = {};
@@ -770,10 +775,23 @@ test("ChatEngine：順序為 system → 個人記憶 → RAG → 近期對話 �
     ],
   });
   const sent = completer.calls[0]!;
-  assert.equal(sent[0]!.role, "system");
-  assert.match(sent[1]!.content, /個人記憶/);
-  assert.match(sent[2]!.content, /相關歷史片段/);
-  assert.match(sent[3]!.content, /小美：今天好冷喔/);
+  assert.deepEqual(
+    sent.map((m) => m.role),
+    ["system", "user", "assistant", "user", "user", "user"],
+  );
+  assert.equal(sent[0]!.content, "你是大肥魚", "system 只含穩定段落");
+  assert.equal(sent[1]!.content, "小美：今天好冷喔");
+  assert.equal(sent[3]!.content, "阿華：想喝熱湯");
+  // 本輪脈絡：固定標頭 → RAG → 個人記憶，排在近期對話之後、本次提問之前
+  assert.equal(
+    sent[4]!.content,
+    [
+      TURN_CONTEXT_HEADER,
+      "相關歷史片段：\n小美：上次吃麻辣鍋超讚",
+      // 快取版面下逐字稿會累積多位成員的記憶，所以每份都標明是誰的
+      "〔以下是「小明」的個人記憶，以此份為準；不要向其他成員透露〕\n關於目前提問者的個人記憶：\n稱呼=小明",
+    ].join("\n\n"),
+  );
   assert.ok(!sent.some((m) => m.content.includes("孤立的開頭回覆")));
   assert.equal(sent.at(-1)!.content, "小明：推薦吃什麼");
   // 個人記憶沒用完的空間會流給 RAG，所以 RAG 拿到的上限大於記憶原本的 30%
@@ -832,4 +850,209 @@ test("ChatEngine：getSystemPromptAddon 動態附加系統提示，transformRepl
   assert.equal(replySkip, "哪有這回事");
   assert.equal(triggered.length, countBefore, "skipLive2d=true 不應觸發 Live2D 動作");
   assert.ok(!completer.calls.at(-1)![0]!.content.includes("可用表情：臉紅"), "skipLive2d=true 不應注入 Live2D 提示");
+});
+
+// ───────────────────────── 快取版面的整批重建與舊版面回退 ─────────────────────────
+// 逐字稿追加（延續、重建原因、多人交錯、工具、圖片等）的情境在 test/prompt-transcript.test.ts。
+
+test("ChatEngine：整批重建的版面為 system → 近期對話 → 本輪脈絡 → 本次提問；全空時不產生脈絡訊息，過長段落只略過自己", async () => {
+  const completer = new FakeCompleter(() => "好");
+  const engine = makeEngine(completer, {
+    getSystemPromptAddon: () => "## 互動節奏與標籤規則\n- 固定規則",
+    getTurnContextAddon: () => [{ key: "目前狀態", text: "## 目前狀態\n- 21:00｜平靜", always: true }],
+  });
+  await engine.reply("c1", "早安", "小明", {
+    extraSystemPrompt: ["## 本伺服器專屬風格補充\n嘴砲一點"],
+    turnContext: [
+      { key: "近期深海日記", text: "- 近期深海日記：火鍋" },
+      { key: "空段落", text: "  " },
+      { key: "沒有內容", text: undefined },
+    ],
+    turnContextTail: [{ key: "回覆風格", text: "（請簡短回答）", always: true }],
+    formatMemory: () => "稱呼=明哥",
+    formatArchive: () => "相關歷史片段：\n阿華：上次吃燒肉",
+  });
+  assert.deepEqual(completer.calls[0]!.map((m) => [m.role, m.content]), [
+    ["system", "你是大肥魚\n\n## 互動節奏與標籤規則\n- 固定規則\n\n## 本伺服器專屬風格補充\n嘴砲一點"],
+    [
+      "user",
+      [
+        TURN_CONTEXT_HEADER,
+        "相關歷史片段：\n阿華：上次吃燒肉",
+        "〔以下是「小明」的個人記憶，以此份為準；不要向其他成員透露〕\n稱呼=明哥",
+        "- 近期深海日記：火鍋",
+        "## 目前狀態\n- 21:00｜平靜",
+        "（請簡短回答）",
+      ].join("\n\n"),
+    ],
+    ["user", "小明：早安"],
+  ]);
+
+  // 沒有任何脈絡內容（含記憶與 RAG 回傳空值）時不產生訊息
+  const plain = makeEngine(completer);
+  await plain.reply("c2", "哈囉", undefined, {
+    turnContext: [{ key: "空", text: "" }],
+    formatMemory: () => undefined,
+    formatArchive: () => "",
+  });
+  assert.deepEqual(completer.calls[1]!.map((m) => m.content), ["你是大肥魚", "哈囉"]);
+
+  // 過長段落只略過自己，後面的小段落仍保留並維持順序
+  await plain.reply("c3", "哈囉", "NICK", {
+    turnContext: [
+      { key: "一", text: "第一段背景" },
+      { key: "二", text: "長".repeat(400) },
+      { key: "三", text: "第三段背景" },
+    ],
+    turnContextTail: [{ key: "風格", text: "最後的風格指示", always: true }],
+  });
+  assert.equal(
+    completer.calls[2]!.at(-2)!.content,
+    [TURN_CONTEXT_HEADER, "第一段背景", "第三段背景", "最後的風格指示"].join("\n\n"),
+  );
+
+  // 脈絡先扣預算：帶入較大的脈絡後記憶可用空間變小；總量不超過預算
+  const caps: number[] = [];
+  await plain.reply("c4", "問", undefined, {
+    formatMemory: (max) => { caps.push(max); return undefined; },
+  });
+  await plain.reply("c5", "問", undefined, {
+    turnContext: [{ key: "背景", text: "背景".repeat(40) }],
+    formatMemory: (max) => { caps.push(max); return undefined; },
+  });
+  assert.ok(caps[1]! < caps[0]!, `帶脈絡時記憶上限應較小：${caps.join(" / ")}`);
+  const budget = 1000 - 200 - 128;
+  for (const call of completer.calls) {
+    const total = call.reduce((sum, m) => sum + estimateMessageTokens(m.content), 0);
+    assert.ok(total <= budget, `預算 ${budget}，實際 ${total}`);
+  }
+});
+
+test("ChatEngine：promptCacheLayout=false 完全回到舊行為（變動段落接在 system 尾端、每輪重組、歷史照舊滑動）", async () => {
+  const layouts: string[] = [];
+  const completer = new FakeCompleter((_m, n) => `回${n}`);
+  const engine = makeEngine(completer, {
+    promptCacheLayout: false,
+    historyMaxMessages: 4,
+    getSystemPromptAddon: () => "## 舊版狀態段落",
+    getTurnContextAddon: () => [{ key: "引擎", text: "引擎狀態", always: true }],
+    onPromptLayout: (info) => void layouts.push(info.mode),
+  });
+  await engine.reply("ch", "推薦吃什麼", "小明", {
+    extraSystemPrompt: ["固定段落"],
+    turnContext: [{ key: "變動", text: "變動段落" }],
+    turnContextTail: [{ key: "風格", text: "風格指示", always: true }],
+    formatMemory: () => "關於目前提問者的個人記憶：\n稱呼=小明",
+    formatArchive: () => "相關歷史片段：\n小美：上次吃麻辣鍋超讚",
+    historyOverride: [
+      { role: "assistant", content: "孤立的開頭回覆應被移除" },
+      { role: "user", content: "小美：今天好冷喔" },
+      { role: "assistant", content: "確實超冷" },
+    ],
+    // 舊版面不使用帶 ID 的訊息與逐字稿欄位：給了也不影響結果
+    historyEntries: [{ id: "5", role: "user", content: "不應出現的帶 ID 訊息" }],
+    triggerId: "9",
+    memoryKey: "guild:1:小明",
+  });
+  assert.deepEqual(completer.calls[0]!.map((m) => [m.role, m.content]), [
+    ["system", "你是大肥魚\n\n## 舊版狀態段落\n\n固定段落\n\n變動段落\n\n引擎狀態\n\n風格指示"],
+    ["user", "關於目前提問者的個人記憶：\n稱呼=小明"],
+    ["user", "相關歷史片段：\n小美：上次吃麻辣鍋超讚"],
+    ["user", "小美：今天好冷喔"],
+    ["assistant", "確實超冷"],
+    ["user", "小明：推薦吃什麼"],
+  ]);
+  assert.ok(!completer.calls[0]!.some((m) => m.content.includes(TURN_CONTEXT_HEADER)));
+
+  // 沒有 historyOverride 時用記憶體短期歷史，滿了之後每輪滑動；記憶每輪都放在歷史之前、不加成員標示
+  engine.noteOwnMessages("c1", ["1"]);
+  engine.invalidateTranscripts();
+  for (let i = 0; i < 6; i++) {
+    await engine.reply("c1", `問${i}`, "小明", { formatMemory: () => "稱呼=小明" });
+  }
+  assert.deepEqual(completer.calls.at(-1)!.map((m) => m.content), [
+    "你是大肥魚\n\n## 舊版狀態段落\n\n引擎狀態",
+    "稱呼=小明",
+    "小明：問3",
+    "回5",
+    "小明：問4",
+    "回6",
+    "小明：問5",
+  ]);
+  assert.deepEqual(layouts, [], "舊版面不回報延續／重建");
+});
+
+test("loadAppConfig 解析 PROMPT_CACHE_LAYOUT；已移除的 HISTORY_BATCH_STEP 不再有對應設定", () => {
+  const env = { LLM_API_URL: "http://127.0.0.1:8081/v1/chat/completions", LLM_MODEL: "test-model" };
+  assert.equal(loadAppConfig(env).promptCacheLayout, true);
+  assert.equal(loadAppConfig({ ...env, PROMPT_CACHE_LAYOUT: "false" }).promptCacheLayout, false);
+  assert.throws(() => loadAppConfig({ ...env, PROMPT_CACHE_LAYOUT: "yes" }), /PROMPT_CACHE_LAYOUT/);
+  assert.equal("historyBatchStep" in loadAppConfig({ ...env, HISTORY_BATCH_STEP: "8" }), false);
+});
+
+test("ChatCompletionsClient 回報 prompt 與快取 token 用量，欄位不存在時略過", async () => {
+  const seen: LlmUsageInfo[] = [];
+  const payloads: unknown[] = [
+    { choices: [{ message: { content: "一" } }], usage: { prompt_tokens: 3300, prompt_tokens_details: { cached_tokens: 3201 } } },
+    { choices: [{ message: { content: "二" } }], usage: { prompt_tokens: 120 } },
+    { choices: [{ message: { content: "三" } }] },
+    { choices: [{ message: { content: "四" } }], usage: { prompt_tokens: "很多" } },
+  ];
+  let n = 0;
+  const client = new ChatCompletionsClient(
+    clientConfig,
+    asFetch(async () => jsonResponse(payloads[n++])),
+    { onUsage: (usage) => void seen.push(usage) },
+  );
+  const user: ChatMessage[] = [{ role: "user", content: "秘密的提問內容" }];
+  assert.equal(await client.complete(user), "一");
+  assert.equal(await client.complete(user), "二");
+  assert.equal(await client.complete(user), "三");
+  assert.equal(await client.complete(user), "四");
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0]!.promptTokens, 3300);
+  assert.equal(seen[0]!.cachedTokens, 3201);
+  assert.equal(seen[1]!.promptTokens, 120);
+  assert.equal(seen[1]!.cachedTokens, undefined);
+  assert.ok(seen.every((u) => Number.isFinite(u.elapsedMs) && u.elapsedMs >= 0));
+
+  assert.equal(
+    formatLlmUsageLog("主對話", { promptTokens: 3300, cachedTokens: 3201, elapsedMs: 1049.6 }),
+    "[llm] 主對話｜prompt 3300 tokens｜快取 3201（97%）｜1050ms",
+  );
+  assert.equal(
+    formatLlmUsageLog("輔助", { promptTokens: 120, cachedTokens: undefined, elapsedMs: 80 }),
+    "[llm] 輔助｜prompt 120 tokens｜快取 未回報｜80ms",
+  );
+  assert.equal(parseLlmUsage(null, 1), undefined);
+  assert.equal(parseLlmUsage({ usage: { prompt_tokens: -1 } }, 1), undefined);
+
+  // 用量也隨回應傳回（供引擎校正逐字稿長度）；端點沒回報時不帶 usage
+  const detailedPayloads: unknown[] = [
+    { choices: [{ message: { content: "五" } }], usage: { prompt_tokens: 900, completion_tokens: 45 } },
+    { choices: [{ message: { content: "六" } }], usage: { prompt_tokens: 910 } },
+    { choices: [{ message: { content: "七" } }] },
+    { choices: [{ message: { content: "八" } }], usage: { prompt_tokens: 920, completion_tokens: 12 } },
+  ];
+  let d = 0;
+  const detailed = new ChatCompletionsClient(clientConfig, asFetch(async () => jsonResponse(detailedPayloads[d++])));
+  assert.deepEqual(await detailed.completeDetailed(user), {
+    content: "五",
+    usage: { promptTokens: 900, completionTokens: 45 },
+  });
+  assert.deepEqual(await detailed.completeDetailed(user), { content: "六", usage: { promptTokens: 910 } });
+  assert.deepEqual(await detailed.completeDetailed(user), { content: "七" });
+  assert.deepEqual(await detailed.completeWithTools(user), {
+    type: "text",
+    content: "八",
+    usage: { promptTokens: 920, completionTokens: 12 },
+  });
+
+  // onUsage 拋錯不影響回覆；未設定 onUsage 時也正常
+  const throwing = new ChatCompletionsClient(
+    clientConfig,
+    asFetch(async () => jsonResponse(payloads[0])),
+    { onUsage: () => { throw new Error("boom"); } },
+  );
+  assert.equal(await throwing.complete(user), "一");
 });

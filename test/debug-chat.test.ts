@@ -6,6 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import type { LivenessConfig } from "../src/config.js";
+import { TURN_CONTEXT_HEADER } from "../src/core/chat.js";
 import type { ChatCompleter, LlmMessage, LlmTurn, ToolDefinition } from "../src/core/llm.js";
 import {
   DEBUG_STRANGER_ID,
@@ -119,10 +120,11 @@ function createFakeLlm(plan: { queries: string[]; members: string[] }, reply: st
       async complete(messages) {
         const system = messages[0];
         if (typeof system?.content === "string" && system.content.includes("檢索判斷器")) {
-          plannerCalls.push([...messages]);
+          plannerCalls.push(structuredClone(messages) as LlmMessage[]);
           return JSON.stringify(plan);
         }
-        mainCalls.push([...messages]);
+        // 在呼叫當下複製，之後才能驗證引擎沒有回頭修改已送出的內容。
+        mainCalls.push(structuredClone(messages) as LlmMessage[]);
         return reply;
       },
     },
@@ -170,13 +172,14 @@ interface SourceCalls {
   diaries: Array<[string, number | undefined]>;
   persona: string[];
   liveness: Array<{ channelId: string; opts: unknown }>;
+  livenessStatic: unknown[];
 }
 
 function fakeSources(
   plan: { queries: string[]; members: string[] },
   overrides: Partial<ReplyContextSources> = {},
 ): { sources: ReplyContextSources; calls: SourceCalls } {
-  const calls: SourceCalls = { list: [], plan: [], search: [], members: [], diaries: [], persona: [], liveness: [] };
+  const calls: SourceCalls = { list: [], plan: [], search: [], members: [], diaries: [], persona: [], liveness: [], livenessStatic: [] };
   const sources: ReplyContextSources = {
     memoryStore: {
       list: (scope, owner) => {
@@ -213,9 +216,17 @@ function fakeSources(
       },
     },
     livenessTracker: {
-      buildPromptSection: (channelId, opts) => {
-        calls.liveness.push({ channelId, opts });
+      buildPromptSection: () => "【舊版互動段落】",
+      buildStaticPromptSection: (opts) => {
+        calls.livenessStatic.push(opts);
         return "【互動段落】";
+      },
+      buildTurnStateSections: (channelId, opts) => {
+        calls.liveness.push({ channelId, opts });
+        return {
+          status: "【狀態段落】",
+          ...(opts?.recentDiaries && opts.recentDiaries.length > 0 ? { diary: "【日記段落】" } : {}),
+        };
       },
     },
     liveness: LIVENESS,
@@ -228,7 +239,7 @@ function fakeSources(
   return { sources, calls };
 }
 
-test("buildTextReplyContext：記憶頻道完整組裝，段落順序為 人設 → 互動節奏 → 呼叫端附加段落", async () => {
+test("buildTextReplyContext：記憶頻道完整組裝，system 為 人設 → 互動規則；本輪脈絡為 小日記 → 呼叫端附加段落 → 目前狀態", async () => {
   const { sources, calls } = fakeSources({ queries: ["火鍋"], members: ["小美"] });
   const excludeIds = new Set(["55"]);
   const history = [{ role: "user" as const, content: "小美：嗨" }];
@@ -241,7 +252,10 @@ test("buildTextReplyContext：記憶頻道完整組裝，段落順序為 人設 
     isMemoryChannel: true,
     historyOverride: history,
     excludeIds,
-    appendSections: () => ["【活動段落】", undefined],
+    appendSections: () => [
+      { key: "成員活動狀態", text: "【活動段落】" },
+      { key: "空段落", text: undefined },
+    ],
   });
 
   assert.deepEqual(calls.list, [[`guild:${GUILD}`, MING]]);
@@ -255,14 +269,19 @@ test("buildTextReplyContext：記憶頻道完整組裝，段落順序為 人設 
   assert.deepEqual(calls.persona, [GUILD]);
   assert.equal(calls.liveness.length, 1);
   assert.equal(calls.liveness[0]!.channelId, CHANNEL);
-  assert.deepEqual(calls.liveness[0]!.opts, {
-    allowReact: true,
-    allowFollowup: true,
-    allowMood: true,
-    recentDiaries: ctx.recentDiaries,
-  });
+  assert.deepEqual(calls.liveness[0]!.opts, { recentDiaries: ctx.recentDiaries });
+  assert.deepEqual(calls.livenessStatic, [{ allowReact: true, allowFollowup: true, allowMood: true }]);
 
-  assert.equal(ctx.extraSystemPrompt, "【人設段落】\n\n【互動段落】\n\n【活動段落】");
+  // system 只留穩定段落；每輪變動的日記、活動感知與狀態放 turnContext。
+  assert.equal(ctx.extraSystemPrompt, "【人設段落】\n\n【互動段落】");
+  // 狀態行每輪都送（always）；日記與活動感知在延續輪只有文字變了才重送。
+  assert.deepEqual(ctx.turnContext, [
+    { key: "近期深海日記", text: "【日記段落】" },
+    { key: "成員活動狀態", text: "【活動段落】" },
+    { key: "目前狀態", text: "【狀態段落】", always: true },
+  ]);
+  assert.equal(ctx.replyOptions.memoryKey, `guild:${GUILD}:${MING}`, "個人記憶以 伺服器＋成員 為鍵");
+  assert.equal(ctx.replyOptions.turnContext, ctx.turnContext);
   assert.deepEqual(ctx.ragPlan, { queries: ["火鍋"], members: ["小美"] });
   assert.equal(ctx.personalFacts.length, 1);
   assert.equal(ctx.archiveSnippets.length, 1);
@@ -296,6 +315,7 @@ test("buildTextReplyContext：非記憶頻道不查頻道歷史與小日記，�
   assert.deepEqual(ctx.recentDiaries, []);
   assert.deepEqual((calls.liveness[0]!.opts as { recentDiaries: unknown[] }).recentDiaries, []);
   assert.equal(ctx.extraSystemPrompt, "【人設段落】\n\n【互動段落】");
+  assert.deepEqual(ctx.turnContext, [{ key: "目前狀態", text: "【狀態段落】", always: true }]);
   assert.ok(ctx.replyOptions.formatArchive, "有成員公開記憶時仍提供 RAG 區塊");
 });
 
@@ -341,9 +361,10 @@ test("buildTextReplyContext：條件分支（無來源不規劃、空規劃不�
     guildId: GUILD, channelId: CHANNEL, authorId: MING, speaker: "小明", baseText: "早安", isMemoryChannel: true,
   });
   assert.equal(diaryOff.calls.diaries.length, 0);
-  assert.deepEqual(diaryOff.calls.liveness[0]!.opts, {
-    allowReact: false, allowFollowup: false, allowMood: false, recentDiaries: [],
-  });
+  assert.deepEqual(diaryOff.calls.liveness[0]!.opts, { recentDiaries: [] });
+  assert.deepEqual(diaryOff.calls.livenessStatic, [
+    { allowReact: false, allowFollowup: false, allowMood: false },
+  ]);
 
   // 沒有伺服器：不讀個人記憶、成員記憶與人設；沒有任何段落時 extraSystemPrompt 為 undefined。
   const noGuild = fakeSources({ queries: [], members: ["小美"] }, { livenessTracker: null });
@@ -355,6 +376,8 @@ test("buildTextReplyContext：條件分支（無來源不規劃、空規劃不�
   assert.equal(noGuild.calls.persona.length, 0);
   assert.equal(ctxNoGuild.extraSystemPrompt, undefined);
   assert.equal("extraSystemPrompt" in ctxNoGuild.replyOptions, false);
+  assert.deepEqual(ctxNoGuild.turnContext, []);
+  assert.equal("turnContext" in ctxNoGuild.replyOptions, false);
 });
 
 test("buildTextReplyContext：資料來源讀取失敗時降級並沿用既有 [discord] 警告文案", async (t) => {
@@ -410,7 +433,9 @@ test("buildTextReplyContext：正式 store 可直接作為資料來源，discord
       assert.deepEqual(ctx.archiveSnippets[0]!.messages.map((m) => m.messageId), ["1001", "1002", "1003"]);
       assert.deepEqual(ctx.memberMemories.map((m) => m.speaker), ["小美"]);
       assert.ok(!JSON.stringify(ctx.memberMemories).includes("不可外流"));
-      assert.match(ctx.extraSystemPrompt ?? "", /本伺服器專屬風格補充[\s\S]*目前狀態與互動節奏[\s\S]*今天大家在吵火鍋/);
+      assert.match(ctx.extraSystemPrompt ?? "", /本伺服器專屬風格補充[\s\S]*互動節奏與標籤規則/);
+      assert.ok(!/現在台灣時間|今天大家在吵火鍋/.test(ctx.extraSystemPrompt ?? ""), "system 段落不含每輪變動的狀態與日記");
+      assert.match(ctx.turnContext.map((section) => section.text).join("\n\n"), /今天大家在吵火鍋[\s\S]*## 目前狀態\n- 現在台灣時間/);
     } finally {
       db.close();
     }
@@ -697,7 +722,9 @@ test("Debug 迴圈：/who /as /channel /debug /prompt /reset 全流程，跑完�
     assert.match(text, /\[明細\] 歷史片段 1（2 則）：\n    小明：上次聚餐的麻辣火鍋超讚\n    小美：下次換吃燒肉啦\n\[明細\] 成員/);
     assert.match(text, /\[明細\] 成員公開記憶 小美/);
     assert.match(text, /\[明細\] 伺服器人設段落：\n## 本伺服器專屬風格補充/);
-    assert.match(text, /\[明細\] 互動節奏與情緒提示段落：\n## 目前狀態與互動節奏/);
+    assert.match(text, /\[明細\] 互動節奏與情緒提示段落：\n## 互動節奏與標籤規則/);
+    assert.match(text, /\[明細\] prompt 組裝：整批重建（沒有逐字稿）/);
+    assert.match(text, /\[明細\] 本輪脈絡段落（延續輪只送有變動的段落）：\n- 近期深海日記[^\n]*今天大家在吵火鍋還是燒肉[^\n]*\n\n## 目前狀態\n- 現在台灣時間/);
     assert.match(text, /請求 1／2｜RAG 規劃（輔助模型）/);
     assert.match(text, /請求 2／2｜主模型/);
     assert.match(text, /大肥魚> 哈囉，本魚記得\n\[反應\] 🐟\n\[補話\] 等等再聊/);
@@ -707,18 +734,27 @@ test("Debug 迴圈：/who /as /channel /debug /prompt /reset 全流程，跑完�
     const first = llm.mainCalls[0]!;
     const firstSystem = textOf(first[0]);
     assert.match(firstSystem, /^你是大肥魚。/);
-    assert.match(firstSystem, /在這個伺服器講話要更嘴砲一點[\s\S]*目前狀態與互動節奏/);
-    assert.match(firstSystem, /今天大家在吵火鍋還是燒肉/);
-    assert.equal(firstSystem.split("## 目前狀態與互動節奏").length, 2, "互動節奏段落只注入一次");
+    assert.match(firstSystem, /在這個伺服器講話要更嘴砲一點[\s\S]*互動節奏與標籤規則/);
+    assert.equal(firstSystem.split("## 互動節奏與標籤規則").length, 2, "互動節奏段落只注入一次");
+    assert.ok(!/現在台灣時間|今天大家在吵火鍋/.test(firstSystem), "system 不含每輪變動的狀態與日記");
+    // 本輪脈絡：排在近期對話之後、本次提問之前，依序為 RAG → 個人記憶 → 小日記 → 目前狀態。
+    const firstTurnContext = textOf(first.at(-2));
+    assert.ok(firstTurnContext.startsWith(TURN_CONTEXT_HEADER));
+    assert.match(
+      firstTurnContext,
+      /上次聚餐的麻辣火鍋超讚[\s\S]*明哥[\s\S]*今天大家在吵火鍋還是燒肉[\s\S]*## 目前狀態\n- 現在台灣時間/,
+    );
+    assert.equal(first.filter((m) => textOf(m).includes(TURN_CONTEXT_HEADER)).length, 1);
     assert.ok(first.some((m) => textOf(m).includes("明哥")), "帶入提問者個人記憶");
     assert.ok(first.some((m) => textOf(m).includes("上次聚餐的麻辣火鍋超讚")), "帶入歷史 RAG 片段");
     // 歸檔種子歷史：最後 4 則，bot 發言為 assistant；開頭的 assistant 由引擎既有規則略過。
     assert.deepEqual(
-      first.slice(-4).map((m) => [m.role, textOf(m)]),
+      first.slice(1).map((m) => [m.role, textOf(m)]),
       [
         ["user", "阿強：我只潛水"],
         ["user", "小明：今天好冷"],
         ["user", "小美：真的"],
+        ["user", firstTurnContext],
         ["user", "小明：還記得上次的火鍋嗎"],
       ],
     );
@@ -730,16 +766,25 @@ test("Debug 迴圈：/who /as /channel /debug /prompt /reset 全流程，跑完�
     assert.match(text, /\[脈絡\] 阿土（陌生人）｜個人記憶 0 筆｜RAG 查詢 火鍋 → 命中 1 段｜點名 小美 → 命中 1 人｜人設 有｜小日記 1 篇｜近期對話 4 則/);
     assert.match(text, /\[補話｜冷卻中，真實環境不會送出\] 等等再聊/);
     const second = llm.mainCalls[1]!;
-    assert.ok(!second.some((m) => textOf(m).includes("明哥")), "陌生人沒有個人記憶");
-    assert.match(textOf(second[0]), /在這個伺服器講話要更嘴砲一點/);
-    assert.match(textOf(second[0]), /目前心情：開心/, "心情只在本次模擬內延續");
+    // 延續：上一輪送出的整份 prompt 原封不動，只往後追加 回覆 → 本輪脈絡 → 本次提問；提問與回覆都不重複。
+    assert.deepEqual(second.slice(0, first.length), first);
     assert.deepEqual(
-      second.slice(-3).map((m) => [m.role, textOf(m)]),
+      second.slice(first.length).map((m) => [m.role, textOf(m)]),
       [
-        ["user", "小明：還記得上次的火鍋嗎"],
         ["assistant", "哈囉，本魚記得"],
+        ["user", textOf(second.at(-2))],
         ["user", "阿土：你們在聊什麼"],
       ],
+    );
+    const secondTurnContext = textOf(second.at(-2));
+    assert.ok(secondTurnContext.startsWith(TURN_CONTEXT_HEADER));
+    assert.match(secondTurnContext, /目前心情：開心/, "心情只在本次模擬內延續");
+    assert.ok(!secondTurnContext.includes("明哥"), "陌生人沒有個人記憶，延續輪不會送出別人的記憶");
+    assert.ok(!secondTurnContext.includes("近期深海日記"), "小日記文字沒變，延續輪不重送");
+    assert.equal(
+      second.filter((m) => textOf(m).includes("〔以下是「小明」的個人記憶")).length,
+      1,
+      "先前送出的小明記憶仍留在逐字稿裡，且標明是誰的",
     );
     assert.equal(text.split("請求 1／2").length, 2, "/prompt 關閉後不再印出完整 prompt");
 
@@ -1066,5 +1111,95 @@ test("Debug 工作階段：多伺服器時需先 /guild 選定，切換後成員
     }
     assert.equal(sha256(dbPath), before);
     assertNoPendingWal(dbPath);
+  });
+});
+
+test("buildTextReplyContext：promptCacheLayout=false 回到舊配置，所有段落依原順序放在 extraSystemPrompt", async () => {
+  const { sources, calls } = fakeSources({ queries: ["火鍋"], members: ["小美"] }, { promptCacheLayout: false });
+  const ctx = await buildTextReplyContext(sources, {
+    guildId: GUILD,
+    channelId: CHANNEL,
+    authorId: MING,
+    speaker: "小明",
+    baseText: "還記得火鍋嗎",
+    isMemoryChannel: true,
+    historyOverride: [],
+    appendSections: () => [
+      { key: "成員活動狀態", text: "【活動段落】" },
+      { key: "空段落", text: undefined },
+    ],
+  });
+  assert.equal(ctx.extraSystemPrompt, "【人設段落】\n\n【舊版互動段落】\n\n【活動段落】");
+  assert.equal(ctx.livenessSection, "【舊版互動段落】");
+  assert.deepEqual(ctx.turnContext, []);
+  assert.equal("turnContext" in ctx.replyOptions, false);
+  assert.equal(calls.livenessStatic.length, 0);
+  assert.equal(calls.liveness.length, 0);
+});
+
+test("Debug 工作階段：連續三輪走引擎的逐字稿追加，每輪 prompt 都是上一輪的逐字延伸且提問與回覆不重複", async () => {
+  await withTempDir(async (dir) => {
+    const dbPath = path.join(dir, "transcript.sqlite");
+    seedDatabase(dbPath);
+    const llm = createFakeLlm({ queries: [], members: [] }, "收到");
+    let n = 0;
+    const completer: ChatCompleter = {
+      async complete(messages) {
+        const reply = await llm.completer.complete(messages);
+        return reply === "收到" ? `第${++n}輪回覆` : reply;
+      },
+    };
+    const db = openReadOnlyDatabase(dbPath);
+    try {
+      const session = new DebugChatSession(
+        sessionOptions(createReadOnlySources(db, () => T0), { ...llm, completer }),
+      );
+      session.switchIdentity("小明");
+      session.selectChannel(CHANNEL);
+      const first = await session.turn("第一句");
+      session.switchIdentity("小美");
+      const second = await session.turn("第二句");
+      session.switchIdentity("小明");
+      const third = await session.turn("第三句");
+      assert.deepEqual(
+        [first, second, third].map((result) => [result.ok, result.promptLayout?.mode, result.promptLayout?.reason]),
+        [
+          [true, "rebuild", "沒有逐字稿"],
+          [true, "append", undefined],
+          [true, "append", undefined],
+        ],
+      );
+      const calls = llm.mainCalls;
+      assert.equal(calls.length, 3);
+      for (let i = 1; i < calls.length; i++) {
+        const prev = calls[i - 1]!;
+        assert.deepEqual(calls[i]!.slice(0, prev.length), prev, `第 ${i + 1} 輪必須以上一輪送出的 prompt 為開頭`);
+        assert.deepEqual(calls[i]![prev.length], { role: "assistant", content: `第${i}輪回覆` });
+      }
+      // 歸檔種子、三句提問與兩則回覆在最後一輪各只出現一次（沒有因為模擬歷史再送一次）。
+      const last = calls[2]!.map(textOf);
+      for (const once of ["小明：今天好冷", "小明：第一句", "第1輪回覆", "小美：第二句", "第2輪回覆", "小明：第三句"]) {
+        assert.equal(last.filter((content) => content === once).length, 1, once);
+      }
+      // 小明第二次發言時記憶沒變：不重送，但第一輪送出的全文仍在 prompt 裡；小美的記憶在她發言那輪才送。
+      const all = last.join("\n");
+      assert.equal(all.split("〔以下是「小明」的個人記憶").length, 2);
+      assert.equal(all.split("〔以下是「小美」的個人記憶").length, 2);
+      assert.ok(!textOf(calls[0]!.at(-2)).includes("小美」的個人記憶"));
+      assert.ok(!textOf(calls[2]!.at(-2)).includes("個人記憶"));
+      // 模擬歷史照舊累積（歸檔 4 則＋三輪問答，上限同 HISTORY_MAX_MESSAGES）。
+      assert.deepEqual(session.getHistory().slice(-2), [
+        { role: "user", content: "小明：第三句" },
+        { role: "assistant", content: "第3輪回覆" },
+      ]);
+
+      // /reset 後下一輪整批重建，不再帶入先前的對話
+      session.reset();
+      const afterReset = await session.turn("重新開始");
+      assert.equal(afterReset.promptLayout?.mode, "rebuild");
+      assert.ok(!llm.mainCalls[3]!.some((m) => textOf(m).includes("第一句")));
+    } finally {
+      db.close();
+    }
   });
 });

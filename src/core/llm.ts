@@ -53,12 +53,27 @@ export type LlmMessage =
   | AssistantToolCallMessage
   | ToolResultMessage;
 
+/** 端點回報的單次請求 token 用量（usage.prompt_tokens／completion_tokens）。 */
+export interface LlmTokenUsage {
+  promptTokens: number;
+  /** 含思考鏈在內的輸出 token；端點未回報時為 undefined。 */
+  completionTokens?: number | undefined;
+}
+
 export type LlmTurn =
-  | { type: "text"; content: string }
-  | { type: "tool_calls"; content: string | null; toolCalls: ToolCall[] };
+  | { type: "text"; content: string; usage?: LlmTokenUsage | undefined }
+  | { type: "tool_calls"; content: string | null; toolCalls: ToolCall[]; usage?: LlmTokenUsage | undefined };
+
+/** 回覆文字與端點回報的用量（未回報時 usage 為 undefined）。 */
+export interface LlmCompletion {
+  content: string;
+  usage?: LlmTokenUsage | undefined;
+}
 
 export interface ChatCompleter {
   complete(messages: readonly LlmMessage[]): Promise<string>;
+  /** 與 complete 相同，另外帶回端點回報的 token 用量；ChatEngine 有這個方法時優先使用。 */
+  completeDetailed?(messages: readonly LlmMessage[]): Promise<LlmCompletion>;
   completeWithTools?(
     messages: readonly LlmMessage[],
     tools?: readonly ToolDefinition[],
@@ -243,11 +258,73 @@ function extractTurn(payload: unknown, allowTools: boolean): LlmTurn {
   return { type: "text", content: text };
 }
 
+/** 單次請求的 token 用量與耗時（供觀察端點的 prompt 快取命中情形；不含任何 prompt 內容）。 */
+export interface LlmUsageInfo {
+  /** 回應的 usage.prompt_tokens。 */
+  promptTokens: number;
+  /** 回應的 usage.prompt_tokens_details.cached_tokens；端點未回報時為 undefined。 */
+  cachedTokens: number | undefined;
+  /** 回應的 usage.completion_tokens；端點未回報時為 undefined。 */
+  completionTokens?: number | undefined;
+  /** 從送出請求到讀完回應的毫秒數。 */
+  elapsedMs: number;
+}
+
+export interface ChatCompletionsClientOptions {
+  /** 回應帶有 usage.prompt_tokens 時呼叫一次；欄位不存在時不呼叫。 */
+  onUsage?: (usage: LlmUsageInfo) => void;
+}
+
+function readTokenCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/** 從回應解析 usage.prompt_tokens 與 usage.prompt_tokens_details.cached_tokens；沒有 prompt_tokens 時回傳 undefined。 */
+export function parseLlmUsage(payload: unknown, elapsedMs: number): LlmUsageInfo | undefined {
+  const usage = (payload as { usage?: unknown } | null)?.usage;
+  if (!usage || typeof usage !== "object") return undefined;
+  const promptTokens = readTokenCount((usage as { prompt_tokens?: unknown }).prompt_tokens);
+  if (promptTokens === undefined) return undefined;
+  const details = (usage as { prompt_tokens_details?: unknown }).prompt_tokens_details;
+  const cachedTokens =
+    details && typeof details === "object"
+      ? readTokenCount((details as { cached_tokens?: unknown }).cached_tokens)
+      : undefined;
+  const completionTokens = readTokenCount((usage as { completion_tokens?: unknown }).completion_tokens);
+  return {
+    promptTokens,
+    cachedTokens,
+    elapsedMs,
+    ...(completionTokens !== undefined ? { completionTokens } : {}),
+  };
+}
+
+function toTokenUsage(payload: unknown): LlmTokenUsage | undefined {
+  const usage = parseLlmUsage(payload, 0);
+  if (!usage) return undefined;
+  return {
+    promptTokens: usage.promptTokens,
+    ...(usage.completionTokens !== undefined ? { completionTokens: usage.completionTokens } : {}),
+  };
+}
+
+/** 一行簡短的用量紀錄，例如「[llm] 主對話｜prompt 3300 tokens｜快取 3200（97%）｜1050ms」。 */
+export function formatLlmUsageLog(label: string, usage: LlmUsageInfo): string {
+  const cached =
+    usage.cachedTokens === undefined
+      ? "快取 未回報"
+      : `快取 ${usage.cachedTokens}（${
+          usage.promptTokens > 0 ? Math.round((usage.cachedTokens / usage.promptTokens) * 100) : 0
+        }%）`;
+  return `[llm] ${label}｜prompt ${usage.promptTokens} tokens｜${cached}｜${Math.round(usage.elapsedMs)}ms`;
+}
+
 /** OpenAI 相容 Chat Completions 非串流請求。 */
 export class ChatCompletionsClient implements ChatCompleter {
   constructor(
     private readonly config: ChatCompletionsClientConfig,
     private readonly fetchImpl: typeof fetch = fetch,
+    private readonly options: ChatCompletionsClientOptions = {},
   ) {}
 
   private async request(
@@ -255,6 +332,7 @@ export class ChatCompletionsClient implements ChatCompleter {
     tools?: readonly ToolDefinition[],
   ): Promise<unknown> {
     const { timeoutMs, apiKey } = this.config;
+    const startedAt = Date.now();
     const signal = AbortSignal.timeout(timeoutMs);
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (apiKey) headers.authorization = `Bearer ${apiKey}`;
@@ -314,20 +392,37 @@ export class ChatCompletionsClient implements ChatCompleter {
       );
     }
 
+    let payload: unknown;
     try {
-      return await response.json();
+      payload = await response.json();
     } catch (error) {
       throw toLlmError(error, "invalid_response", timeoutMs);
     }
+    if (this.options.onUsage) {
+      const usage = parseLlmUsage(payload, Date.now() - startedAt);
+      if (usage) {
+        try {
+          this.options.onUsage(usage);
+        } catch {
+          // 用量紀錄只是觀測用途，失敗不影響回覆。
+        }
+      }
+    }
+    return payload;
   }
 
   async complete(messages: readonly LlmMessage[]): Promise<string> {
+    return (await this.completeDetailed(messages)).content;
+  }
+
+  async completeDetailed(messages: readonly LlmMessage[]): Promise<LlmCompletion> {
     const payload = await this.request(messages);
     const turn = extractTurn(payload, false);
     if (turn.type !== "text") {
       throw new LlmError("invalid_response", "模型 API 回應缺少 message.content");
     }
-    return turn.content;
+    const usage = toTokenUsage(payload);
+    return usage ? { content: turn.content, usage } : { content: turn.content };
   }
 
   async completeWithTools(
@@ -336,6 +431,8 @@ export class ChatCompletionsClient implements ChatCompleter {
   ): Promise<LlmTurn> {
     const allowTools = Boolean(tools && tools.length > 0);
     const payload = await this.request(messages, tools);
-    return extractTurn(payload, allowTools);
+    const turn = extractTurn(payload, allowTools);
+    const usage = toTokenUsage(payload);
+    return usage ? { ...turn, usage } : turn;
   }
 }

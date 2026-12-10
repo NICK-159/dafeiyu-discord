@@ -306,6 +306,7 @@ test("ChatEngine 完成兩輪工具往返且只在短期歷史保留最終問答
     tools: registry,
     maxToolRounds: 2,
     formatReply: (s) => s.replace("新闻结果", "新聞結果"),
+    promptCacheLayout: false,
   });
 
   const firstReply = await engine.reply("ch1", "今天有什麼大新聞", "阿明");
@@ -319,11 +320,13 @@ test("ChatEngine 完成兩輪工具往返且只在短期歷史保留最終問答
   assert.ok(lastMsgs.some((m) => m.role === "tool" && m.tool_call_id === "t1"));
   assert.ok(lastMsgs.some((m) => m.role === "tool" && m.tool_call_id === "t2"));
 
-  // 下一輪提問時，歷史只應包含上一輪的 user 與最終 assistant，不含 tool 中繼訊息
+  // 短期歷史只保留上一輪的 user 與最終 assistant，不含 tool 中繼訊息
+  // （以舊版面的引擎重放同一段對話來觀察短期歷史；工具往返在快取版面下的延續行為見 prompt-transcript.test.ts）
   await engine.reply("ch1", "還有嗎", "阿明");
   const nextRoundMsgs = seenCalls[3]?.messages ?? [];
   assert.ok(!nextRoundMsgs.some((m) => m.role === "tool"));
   assert.ok(nextRoundMsgs.some((m) => m.role === "assistant" && m.content === firstReply));
+  assert.equal(nextRoundMsgs.filter((m) => m.role === "assistant" && m.content === firstReply).length, 1);
 });
 
 test("loadAppConfig 驗證工具與聯網搜尋設定", () => {

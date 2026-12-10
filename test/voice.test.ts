@@ -25,7 +25,7 @@ import {
   toQwen3AsrHotwords,
   toQwen3AsrLanguage,
 } from "../src/voice/asr-model.js";
-import { ChatEngine, type Replier } from "../src/core/chat.js";
+import { ChatEngine, TURN_CONTEXT_HEADER, type Replier, type ReplyContext } from "../src/core/chat.js";
 import type { ChatMessage } from "../src/core/llm.js";
 import { ConfigError, loadAppConfig } from "../src/config.js";
 import { handleSlashCommand, type SlashCommandInteraction } from "../src/discord/discord.js";
@@ -920,6 +920,8 @@ test("VoiceChatPipeline 多人同時說話時合併成一輪按開口時間回�
     speaker: string | undefined;
     userTurns: readonly string[] | undefined;
     extraSystemPrompt: string | readonly string[] | undefined;
+    turnContext: readonly (string | undefined)[] | undefined;
+    turnContextTail: ReplyContext["turnContextTail"];
     cleaned: string | undefined;
   }> = [];
   const played: string[] = [];
@@ -952,6 +954,8 @@ test("VoiceChatPipeline 多人同時說話時合併成一輪按開口時間回�
           speaker,
           userTurns: opts?.userTurns,
           extraSystemPrompt: opts?.extraSystemPrompt,
+          turnContext: opts?.turnContext?.map((section) => section.text),
+          turnContextTail: opts?.turnContextTail,
           cleaned: opts?.onRawReply?.("[NICK, 小明] 那就猜拳啦！[大肥魚] 我當裁判"),
         });
         return "NICK想吃拉麵、小明想吃燒肉，那就猜拳啦！";
@@ -1019,8 +1023,17 @@ test("VoiceChatPipeline 多人同時說話時合併成一輪按開口時間回�
   const extra = llmCalls[0]!.extraSystemPrompt;
   assert.ok(Array.isArray(extra), "extraSystemPrompt 應以陣列分段傳入");
   assert.equal((extra as readonly string[])[0], VOICE_ASR_NOTE, "多人語音回覆的第一段應為語音辨識提醒");
-  assert.match((extra as readonly string[]).at(-1) ?? "", /語音頻道多人對話中.*直接用名字稱呼對方/);
-  assert.match((extra as readonly string[]).at(-1) ?? "", /聽錯的字照上下文用正確字回/);
+  // 風格指示會隨單人／多人切換，不放 system：改放「本輪脈絡」最後一段，緊貼生成位置
+  assert.ok(
+    !(extra as readonly string[]).some((part) => part.includes("語音頻道")),
+    "extraSystemPrompt 不應含每輪變動的風格指示",
+  );
+  assert.equal(llmCalls[0]!.turnContext, undefined, "沒有旁聽／文字銜接／活動脈絡時不帶 turnContext");
+  const tail = llmCalls[0]!.turnContextTail ?? [];
+  assert.equal(tail.length, 1);
+  assert.equal(tail[0]!.always, true, "風格指示每輪都送");
+  assert.match(tail[0]!.text ?? "", /語音頻道多人對話中.*直接用名字稱呼對方/);
+  assert.match(tail[0]!.text ?? "", /聽錯的字照上下文用正確字回/);
   assert.equal(llmCalls[0]!.cleaned, "NICK、小明 那就猜拳啦！我當裁判");
   assert.equal(played.length, 1);
 });
@@ -1214,7 +1227,10 @@ test("VoiceChatPipeline 另一人持續講話超過聚合上限時，先回已�
 });
 
 test("VoiceChatPipeline 喚醒詞模式保留近 2 分鐘旁聽脈絡，並可由 clearGuildContext 清除", async () => {
+  // 依實際送給模型的先後順序攤平：extraSystemPrompt（system）→ turnContext → turnContextTail（本輪脈絡）
   const capturedExtraPrompts: Array<readonly string[]> = [];
+  const capturedSystemParts: Array<readonly string[]> = [];
+  const capturedTurnContext: Array<readonly string[]> = [];
   const cleanedReplies: Array<string | undefined> = [];
   const ambientBlock = (parts: readonly string[] | undefined): string =>
     parts?.find((part) => part.includes("剛才語音頻道大家聊到的背景")) ?? "";
@@ -1246,7 +1262,13 @@ test("VoiceChatPipeline 喚醒詞模式保留近 2 分鐘旁聽脈絡，並可�
     replier: {
       async reply(_ch, _text, _speaker, opts) {
         const extra = opts?.extraSystemPrompt;
-        capturedExtraPrompts.push(typeof extra === "string" ? [extra] : (extra ?? []));
+        const systemParts = typeof extra === "string" ? [extra] : (extra ?? []);
+        const isText = (part: string | undefined): part is string => Boolean(part);
+        const turnParts = (opts?.turnContext ?? []).map((section) => section.text).filter(isText);
+        const tailParts = (opts?.turnContextTail ?? []).map((section) => section.text).filter(isText);
+        capturedSystemParts.push(systemParts);
+        capturedTurnContext.push(turnParts);
+        capturedExtraPrompts.push([...systemParts, ...turnParts, ...tailParts]);
         cleanedReplies.push(opts?.onRawReply?.("[NICK] 你也別難過啦"));
         return "拍拍你啦";
       },
@@ -1337,6 +1359,11 @@ test("VoiceChatPipeline 喚醒詞模式保留近 2 分鐘旁聽脈絡，並可�
   assert.equal(capturedExtraPrompts[1]?.[0], VOICE_ASR_NOTE);
   assert.match(capturedExtraPrompts[0]?.at(-1) ?? "", /語音頻道對話中/);
   assert.match(ambientBlock(capturedExtraPrompts[0]), /語音辨識稿，可能有錯字/);
+  // 旁聽背景每輪都不同：放「本輪脈絡」而非 system；system 段落在有無旁聽時完全相同
+  assert.match(ambientBlock(capturedTurnContext[0]), /NICK：欸我剛剛抽卡大保底才中/);
+  assert.equal(ambientBlock(capturedSystemParts[0]), "");
+  assert.deepEqual(capturedSystemParts[0], capturedSystemParts[1]);
+  assert.deepEqual(capturedSystemParts[0], [VOICE_ASR_NOTE]);
 });
 
 test("VoiceChatPipeline 搭配真實 ChatEngine：多人發言分段送出，方括號名字在 TTS 與短期歷史前即被清除", async () => {
@@ -1345,8 +1372,9 @@ test("VoiceChatPipeline 搭配真實 ChatEngine：多人發言分段送出，方
     persona: "你是大肥魚",
     completer: {
       async complete(messages: ChatMessage[]) {
-        completerCalls.push(messages);
-        return completerCalls.length === 1 ? "[NICK] 早～[小明] 你也早" : "好喔";
+        // 在呼叫當下複製，之後才能驗證引擎沒有回頭修改已送出的內容。
+        completerCalls.push(structuredClone(messages));
+        return completerCalls.length === 1 ? "[NICK] 早～[小明] 你也早" : `好喔${completerCalls.length}`;
       },
     },
     contextTokens: 4000,
@@ -1369,7 +1397,7 @@ test("VoiceChatPipeline 搭配真實 ChatEngine：多人發言分段送出，方
     handleBotVoiceStateUpdate: () => undefined,
     destroyAll: () => undefined,
   };
-  const scripts = ["早安", "早啊大肥魚", "再來一句"];
+  const scripts = ["早安", "早啊大肥魚", "再來一句", "最後一句"];
   let idx = 0;
   const pipeline = new VoiceChatPipeline({
     voice: fakeVoice,
@@ -1419,15 +1447,15 @@ test("VoiceChatPipeline 搭配真實 ChatEngine：多人發言分段送出，方
 
   assert.equal(completerCalls.length, 1);
   const first = completerCalls[0]!;
-  assert.match(first[0]!.content, /語音頻道多人對話中.*直接用名字稱呼對方/);
   assert.equal(first[0]!.role, "system");
   assert.ok(first[0]!.content.includes(VOICE_ASR_NOTE), "送給 LLM 的 system 內容應包含語音辨識提醒");
-  assert.ok(
-    first[0]!.content.indexOf(VOICE_ASR_NOTE) < first[0]!.content.indexOf("語音頻道多人對話中"),
-    "語音辨識提醒應排在語音回覆風格指示之前",
-  );
+  assert.ok(!first[0]!.content.includes("語音頻道"), "system 不應含會隨單人／多人切換的風格指示");
+  // 風格指示改放「本輪脈絡」：排在近期對話之後、本輪發言之前，且不寫入短期歷史
+  assert.equal(first[1]!.role, "user");
+  assert.ok(first[1]!.content.startsWith(TURN_CONTEXT_HEADER));
+  assert.match(first[1]!.content, /語音頻道多人對話中.*直接用名字稱呼對方/);
   assert.deepEqual(
-    first.slice(1).map((m) => [m.role, m.content]),
+    first.slice(2).map((m) => [m.role, m.content]),
     [
       ["user", "NICK：早安"],
       ["user", "小明：早啊大肥魚"],
@@ -1448,13 +1476,113 @@ test("VoiceChatPipeline 搭配真實 ChatEngine：多人發言分段送出，方
   });
   assert.equal(completerCalls.length, 2);
   const second = completerCalls[1]!;
+  // 多人 → 單人切換：上一輪送出的整份 prompt 原封不動，只往後追加 回覆 → 本輪脈絡 → 本輪發言
+  assert.deepEqual(second.slice(0, first.length), first);
   assert.deepEqual(
-    second.slice(1).map((m) => [m.role, m.content]),
+    second.slice(first.length).map((m) => [m.role, m.content]),
     [
-      ["user", "NICK：早安"],
-      ["user", "小明：早啊大肥魚"],
       ["assistant", "NICK 早～小明 你也早"],
+      ["user", second.at(-2)!.content],
       ["user", "NICK：再來一句"],
     ],
   );
+  assert.ok(second.at(-2)!.content.startsWith(TURN_CONTEXT_HEADER));
+  assert.match(second.at(-2)!.content, /（語音頻道對話中，/);
+  assert.ok(!second.at(-2)!.content.includes("多人對話"));
+
+  // 第三輪仍是前一輪的逐字延伸；語音沒有訊息 ID，純追加
+  await pipeline.handleSpeechSegment({
+    guildId: "g1",
+    channelId: "vc1",
+    userId: "u1",
+    speaker: "[NICK]",
+    pcm48kStereo: pcm,
+    durationMs: 300,
+    startedAt: 2000,
+    endedAt: 2300,
+  });
+  assert.equal(completerCalls.length, 3);
+  const third = completerCalls[2]!;
+  assert.deepEqual(third.slice(0, second.length), second);
+  assert.deepEqual(third[second.length], { role: "assistant", content: "好喔2" });
+  assert.equal(third.at(-1)!.content, "NICK：最後一句");
+  // 送給引擎的發言與風格指示仍是 formatVoiceBatchPrompt 的輸出，未被改寫
+  const single = formatVoiceBatchPrompt([
+    { guildId: "g1", channelId: "vc1", userId: "u1", speaker: "[NICK]", text: "最後一句", startedAt: 2000, endedAt: 2300, asrMs: 0 },
+  ]);
+  assert.equal(third.at(-1)!.content, `${single.replySpeaker}：${single.userPrompt}`);
+  assert.equal(third.at(-2)!.content, `${TURN_CONTEXT_HEADER}\n\n${single.styleInstruction}`);
+});
+
+test("VoiceChatPipeline：promptCacheLayout=false 時所有段落依舊順序放在 extraSystemPrompt", async () => {
+  const captured: Array<{
+    extra: readonly string[];
+    turnContext: unknown;
+    turnContextTail: unknown;
+  }> = [];
+  const fakeVoice: VoiceController = {
+    async join() {
+      return { channelName: "房", testTonePlayed: false };
+    },
+    leave: () => true,
+    stopPlayback: () => true,
+    playTestTone: () => true,
+    playPcmAndWait: async () => true,
+    getStatus: () => null,
+    getActiveSpeakerCount: () => 0,
+    handleBotVoiceStateUpdate: () => undefined,
+    destroyAll: () => undefined,
+  };
+  const run = async (promptCacheLayout: boolean | undefined): Promise<void> => {
+    const pipeline = new VoiceChatPipeline({
+      voice: fakeVoice,
+      replier: {
+        async reply(_ch, _text, _speaker, opts) {
+          const extra = opts?.extraSystemPrompt;
+          captured.push({
+            extra: typeof extra === "string" ? [extra] : (extra ?? []),
+            turnContext: opts?.turnContext?.map((section) => section.text),
+            turnContextTail: opts?.turnContextTail?.map((section) => section.text),
+          });
+          return "好喔";
+        },
+        resetChannel: () => undefined,
+      },
+      asr: {
+        name: "fake-asr",
+        async transcribe() {
+          return "今天吃什麼";
+        },
+      },
+      tts: null,
+      getGuildPersonaSection: () => "【伺服器人設】",
+      getActivityContext: () => "【成員活動】",
+      getRecentTextContext: () => ({ systemNote: "【文字頻道銜接】" }),
+      ...(promptCacheLayout === undefined ? {} : { promptCacheLayout }),
+      onLog: () => undefined,
+    });
+    await pipeline.handleSpeechSegment({
+      guildId: "g1",
+      channelId: "vc1",
+      userId: "u1",
+      speaker: "NICK",
+      pcm48kStereo: generateTestTonePcm(300, 0.2),
+      durationMs: 300,
+      startedAt: 100,
+      endedAt: 400,
+    });
+  };
+  await run(false);
+  await run(undefined);
+  const style = formatVoiceBatchPrompt([
+    { guildId: "g1", channelId: "vc1", userId: "u1", speaker: "NICK", text: "今天吃什麼", startedAt: 100, endedAt: 400, asrMs: 0 },
+  ]).styleInstruction;
+  // 舊配置：語音辨識提醒 → 人設 → 文字銜接 → 活動感知 → 風格指示，全部在 system
+  assert.deepEqual(captured[0]!.extra, [VOICE_ASR_NOTE, "【伺服器人設】", "【文字頻道銜接】", "【成員活動】", style]);
+  assert.equal(captured[0]!.turnContext, undefined);
+  assert.equal(captured[0]!.turnContextTail, undefined);
+  // 預設（快取友善）：system 只留固定段落，變動段落進本輪脈絡，風格指示在最後
+  assert.deepEqual(captured[1]!.extra, [VOICE_ASR_NOTE, "【伺服器人設】"]);
+  assert.deepEqual(captured[1]!.turnContext, ["【文字頻道銜接】", "【成員活動】"]);
+  assert.deepEqual(captured[1]!.turnContextTail, [style]);
 });

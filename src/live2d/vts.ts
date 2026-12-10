@@ -1265,8 +1265,11 @@ export class VtsAdapter {
     return { id: matched.id, name: matched.name };
   }
 
-  /** 產生要動態注入 system prompt 的 Live2D 表情／動作說明（未連線或無可用項目時回傳 undefined）。 */
-  getPromptCapabilitySection(): string | undefined {
+  /**
+   * 產生要動態注入 system prompt 的 Live2D 表情／動作說明（未連線或無可用項目時回傳 undefined）。
+   * includeState 為 false 時不含會變動的「目前表情」行（改由 getPromptStateSection 提供）。
+   */
+  getPromptCapabilitySection(opts: { includeState?: boolean } = {}): string | undefined {
     if (!this.authenticated) return undefined;
     const { exprNames, hotkeyNames, gestureNames } = this.collectPromptCapabilities();
     if (exprNames.length === 0 && hotkeyNames.length === 0 && gestureNames.length === 0) {
@@ -1299,29 +1302,43 @@ export class VtsAdapter {
     if (exprNames.length > 0) lines.push(`- 可用表情與道具：${exprNames.join("、")}、reset（恢復預設）`);
     if (gestureNames.length > 0) lines.push(`- 可用肢體動作：${gestureNames.join("、")}`);
     if (hotkeyNames.length > 0) lines.push(`- 可用模型動畫與操控：${hotkeyNames.join("、")}`);
-    if (exprNames.length > 0) {
-      const activeLabels: string[] = [];
-      const seenActive = new Set<string>();
-      for (const activeFile of this.activeExpressions) {
-        const normFile = normalizeLabel(activeFile);
-        const aliasEntry = Object.entries(this.options.config.expressions).find(
-          ([, val]) => val.toLowerCase() === activeFile.toLowerCase() || normalizeLabel(val) === normFile,
-        );
-        const cachedMatch = this.cachedExpressions.find(
-          (e) => e.file.toLowerCase() === activeFile.toLowerCase() || normalizeLabel(e.file) === normFile,
-        );
-        const label =
-          aliasEntry?.[0] ??
-          toTraditionalTaiwan(stripExpExtension(cachedMatch?.name || activeFile)).trim();
-        const key = label.toLowerCase();
-        if (label && !seenActive.has(key)) {
-          seenActive.add(key);
-          activeLabels.push(label);
-        }
-      }
-      lines.push(`- 目前表情：${activeLabels.length > 0 ? activeLabels.join("、") : "預設"}`);
+    if (exprNames.length > 0 && opts.includeState !== false) {
+      lines.push(this.buildActiveExpressionLine());
     }
     return lines.join("\n");
+  }
+
+  /**
+   * 目前表情狀態段落（每次切換表情都會變）：供放進「本輪脈絡」而非 system prompt，避免破壞端點的前綴快取。
+   * 未連線或沒有可用表情時回傳 undefined。
+   */
+  getPromptStateSection(): string | undefined {
+    if (!this.authenticated) return undefined;
+    if (this.collectPromptCapabilities().exprNames.length === 0) return undefined;
+    return ["## Live2D 目前狀態", this.buildActiveExpressionLine()].join("\n");
+  }
+
+  private buildActiveExpressionLine(): string {
+    const activeLabels: string[] = [];
+    const seenActive = new Set<string>();
+    for (const activeFile of this.activeExpressions) {
+      const normFile = normalizeLabel(activeFile);
+      const aliasEntry = Object.entries(this.options.config.expressions).find(
+        ([, val]) => val.toLowerCase() === activeFile.toLowerCase() || normalizeLabel(val) === normFile,
+      );
+      const cachedMatch = this.cachedExpressions.find(
+        (e) => e.file.toLowerCase() === activeFile.toLowerCase() || normalizeLabel(e.file) === normFile,
+      );
+      const label =
+        aliasEntry?.[0] ??
+        toTraditionalTaiwan(stripExpExtension(cachedMatch?.name || activeFile)).trim();
+      const key = label.toLowerCase();
+      if (label && !seenActive.has(key)) {
+        seenActive.add(key);
+        activeLabels.push(label);
+      }
+    }
+    return `- 目前表情：${activeLabels.length > 0 ? activeLabels.join("、") : "預設"}`;
   }
 
   /** 執行由回覆內聯標籤解析出的多個指令（最多同時套用 1 個表情／重設＋1 個肢體動作＋1 個模型動畫）。 */

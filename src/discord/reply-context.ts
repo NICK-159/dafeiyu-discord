@@ -3,7 +3,7 @@ import {
   type ChannelArchiveStore,
   formatRagReference,
 } from "../memory/archive.js";
-import type { ReplyContext } from "../core/chat.js";
+import type { ReplyContext, TurnContextSection } from "../core/chat.js";
 import type { LivenessConfig } from "../config.js";
 import type { ChatMessage } from "../core/llm.js";
 import { formatPersonalMemoryReference } from "../core/text.js";
@@ -21,15 +21,26 @@ import type { ChannelDiaryEntry, ChannelDiaryStore, LivenessTracker } from "./li
 const DEFAULT_HISTORY_FETCH_LIMIT = 16;
 
 /**
- * 每次回覆要帶入的近期頻道訊息則數上限（Discord 單次讀取上限為 100）。
+ * 每次回覆要讀取的近期頻道訊息則數上限（Discord 單次讀取上限為 100）。
  * Discord 即時讀取與本機 Debug 工具的歸檔起始歷史共用同一個計算。
  */
 export function resolveHistoryFetchLimit(historyMaxMessages?: number): number {
   return Math.min(100, Math.max(1, historyMaxMessages ?? DEFAULT_HISTORY_FETCH_LIMIT));
 }
 
+/**
+ * 快取版面（逐字稿追加）下每次讀取的頻道訊息則數：固定讀到 Discord 單次上限，
+ * 好讓「上次之後新出現的訊息」盡量都抓得到、能接在逐字稿後面；整批重建時仍只帶入最新 historyMaxMessages 則。
+ */
+export const PROMPT_CACHE_FETCH_LIMIT = 100;
+
 export function guildMemoryScope(guildId: string): string {
   return `guild:${guildId}`;
+}
+
+/** 個人記憶在逐字稿簿記中的成員鍵（同一位成員在同一個記憶範圍內固定）。 */
+export function memoryTranscriptKey(scope: string, ownerId: string): string {
+  return `${scope}:${ownerId}`;
 }
 
 /**
@@ -41,7 +52,10 @@ export interface ReplyContextSources {
   archiveStore?: Pick<ChannelArchiveStore, "searchWithContext"> | null | undefined;
   diaryStore?: Pick<ChannelDiaryStore, "listRecent"> | null | undefined;
   guildPersonaStore?: Pick<GuildPersonaStore, "getPromptSection"> | null | undefined;
-  livenessTracker?: Pick<LivenessTracker, "buildPromptSection"> | null | undefined;
+  livenessTracker?:
+    | Pick<LivenessTracker, "buildPromptSection" | "buildStaticPromptSection" | "buildTurnStateSections">
+    | null
+    | undefined;
   liveness?:
     | Pick<LivenessConfig, "reactionsEnabled" | "followupEnabled" | "moodEnabled" | "diaryEnabled">
     | undefined;
@@ -53,6 +67,11 @@ export interface ReplyContextSources {
         recentHistory: readonly ChatMessage[],
       ) => Promise<RagQueryPlan>)
     | undefined;
+  /**
+   * 是否採用利於端點對話快取的段落配置（預設 true）：穩定段落留在 extraSystemPrompt，
+   * 每輪變動的段落（小日記、活動感知、目前狀態）改放 turnContext。false 時回到舊的單一 extraSystemPrompt。
+   */
+  promptCacheLayout?: boolean | undefined;
 }
 
 export interface TextReplyContextInput {
@@ -68,8 +87,11 @@ export interface TextReplyContextInput {
   historyOverride?: ChatMessage[] | undefined;
   /** 檢索頻道歷史時要排除的訊息 ID（已出現在近期對話、本次訊息與被引用訊息）。 */
   excludeIds?: ReadonlySet<string> | undefined;
-  /** 呼叫端專屬的附加系統段落（例如 Discord 活動感知），接在人設與互動節奏段落之後；於組裝當下才取值。 */
-  appendSections?: (() => readonly (string | undefined)[]) | undefined;
+  /**
+   * 呼叫端專屬的附加段落（例如 Discord 成員活動感知，內容每輪可能不同）；於組裝當下才取值。
+   * 快取友善配置下放進 turnContext（小日記之後、目前狀態之前）；舊配置接在 system 的人設與互動節奏段落之後。
+   */
+  appendSections?: (() => readonly TurnContextSection[]) | undefined;
 }
 
 export interface TextReplyContext {
@@ -80,12 +102,16 @@ export interface TextReplyContext {
   memberMemories: MemberPublicFacts[];
   recentDiaries: ChannelDiaryEntry[];
   guildPersonaSection: string | undefined;
+  /** 互動節奏段落：快取友善配置下只含固定的標籤規則；舊配置為含狀態行與日記的完整段落。 */
   livenessSection: string | undefined;
+  /** 留在 system prompt 的穩定段落（伺服器人設 → 互動標籤規則）。 */
   extraSystemPrompt: string | undefined;
+  /** 每輪變動、放進「本輪脈絡」訊息的段落（小日記 → 呼叫端附加段落 → 目前狀態）；舊配置下為空陣列。 */
+  turnContext: TurnContextSection[];
   /** 可直接展開傳給 Replier.reply() 的選項（只含本函式負責的欄位）。 */
   replyOptions: Pick<
     ReplyContext,
-    "historyOverride" | "formatMemory" | "formatArchive" | "extraSystemPrompt"
+    "historyOverride" | "formatMemory" | "formatArchive" | "extraSystemPrompt" | "turnContext" | "memoryKey"
   >;
 }
 
@@ -145,19 +171,38 @@ export async function buildTextReplyContext(
     guildId && sources.guildPersonaStore
       ? sources.guildPersonaStore.getPromptSection(guildId)
       : undefined;
-  const livenessSection = sources.livenessTracker
-    ? sources.livenessTracker.buildPromptSection(channelId, {
-        allowReact: livenessCfg?.reactionsEnabled ?? false,
-        allowFollowup: livenessCfg?.followupEnabled ?? false,
-        allowMood: livenessCfg?.moodEnabled ?? true,
-        recentDiaries,
-      })
-    : undefined;
-  // 順序固定：伺服器人設 → 互動節奏 → 呼叫端附加段落。
-  const extraSystemPrompt =
-    [guildPersonaSection, livenessSection, ...(input.appendSections?.() ?? [])]
-      .filter(Boolean)
-      .join("\n\n") || undefined;
+  const cacheLayout = sources.promptCacheLayout ?? true;
+  const livenessOpts = {
+    allowReact: livenessCfg?.reactionsEnabled ?? false,
+    allowFollowup: livenessCfg?.followupEnabled ?? false,
+    allowMood: livenessCfg?.moodEnabled ?? true,
+  };
+  const appended = (input.appendSections?.() ?? []).filter((section) => Boolean(section.text));
+  let livenessSection: string | undefined;
+  let extraSystemPrompt: string | undefined;
+  let turnContext: TurnContextSection[] = [];
+  if (cacheLayout) {
+    // system 只留跨輪不變的段落：伺服器人設 → 互動標籤規則。
+    livenessSection = sources.livenessTracker?.buildStaticPromptSection(livenessOpts);
+    extraSystemPrompt = [guildPersonaSection, livenessSection].filter(Boolean).join("\n\n") || undefined;
+    // 每輪變動的段落進「本輪脈絡」：小日記 → 呼叫端附加段落（成員活動感知）→ 目前狀態。
+    const state = sources.livenessTracker?.buildTurnStateSections(channelId, { recentDiaries });
+    // 狀態行每輪都送；小日記與附加段落在延續輪只有文字變了才重送。
+    turnContext = [
+      { key: "近期深海日記", text: state?.diary },
+      ...appended,
+      { key: "目前狀態", text: state?.status, always: true },
+    ].filter((section) => Boolean(section.text));
+  } else {
+    livenessSection = sources.livenessTracker
+      ? sources.livenessTracker.buildPromptSection(channelId, { ...livenessOpts, recentDiaries })
+      : undefined;
+    // 舊順序固定：伺服器人設 → 互動節奏 → 呼叫端附加段落。
+    extraSystemPrompt =
+      [guildPersonaSection, livenessSection, ...appended.map((section) => section.text)]
+        .filter(Boolean)
+        .join("\n\n") || undefined;
+  }
 
   return {
     personalFacts,
@@ -168,6 +213,7 @@ export async function buildTextReplyContext(
     guildPersonaSection,
     livenessSection,
     extraSystemPrompt,
+    turnContext,
     replyOptions: {
       ...(historyOverride !== undefined ? { historyOverride } : {}),
       ...(personalFacts.length > 0
@@ -177,6 +223,8 @@ export async function buildTextReplyContext(
         ? { formatArchive: (maxTokens) => formatRagReference(archiveSnippets, memberMemories, maxTokens) }
         : {}),
       ...(extraSystemPrompt ? { extraSystemPrompt } : {}),
+      ...(turnContext.length > 0 ? { turnContext } : {}),
+      ...(cacheLayout && guildId ? { memoryKey: memoryTranscriptKey(guildMemoryScope(guildId), authorId) } : {}),
     },
   };
 }

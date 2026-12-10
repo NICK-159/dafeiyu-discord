@@ -370,3 +370,53 @@ test("RecentGuildTextBridge 銜接同伺服器文字脈絡與 3 分鐘內暫存�
   bridge.clearGuild("g1");
   assert.deepEqual(bridge.getContextForVoice("g1", "看這張圖"), {});
 });
+
+test("LivenessTracker：固定規則段落在不同時間、心情與頻道下逐位元相同，變動內容只出現在狀態段落", () => {
+  let fakeNow = new Date("2026-12-07T13:00:00Z").getTime(); // 台北 21:00
+  const tracker = new LivenessTracker({ now: () => fakeNow });
+  const opts = { allowReact: true, allowFollowup: true, allowMood: true };
+  const diaries = [
+    { channelId: "c1", diaryDate: "2026-12-06", summary: "大家在吵火鍋", msgCount: 3, updatedAt: fakeNow },
+  ];
+
+  const staticBefore = tracker.buildStaticPromptSection(opts);
+  const stateBefore = tracker.buildTurnStateSections("c1", { recentDiaries: diaries });
+  const legacyBefore = tracker.buildPromptSection("c1", { ...opts, recentDiaries: diaries });
+
+  tracker.setMood("c1", "氣噗噗");
+  tracker.recordInteraction("c1");
+  fakeNow += 7 * 3600_000 + 123_000; // 換到台北凌晨、不同作息
+  const staticAfter = tracker.buildStaticPromptSection(opts);
+  const stateAfter = tracker.buildTurnStateSections("c1", { recentDiaries: diaries });
+
+  assert.ok(staticBefore);
+  assert.equal(staticAfter, staticBefore);
+  assert.equal(tracker.buildStaticPromptSection(opts), tracker.buildStaticPromptSection({ ...opts }));
+  assert.match(staticBefore, /^## 互動節奏與標籤規則\n- 表情反應/);
+  assert.match(staticBefore, /\[mood:心情詞\]/);
+  assert.match(staticBefore, /偶發補話/);
+  assert.match(staticBefore, /絕不要在正文提及或解釋標籤。$/);
+  assert.ok(!/現在台灣時間|目前心情|深海日記/.test(staticBefore), "固定規則不含任何每輪變動的內容");
+
+  // 狀態段落隨時間、心情與互動間隔改變
+  assert.match(stateBefore.status, /^## 目前狀態\n- 現在台灣時間：.*｜你正在：.*｜目前心情：平靜｜本頻道互動：/);
+  assert.notEqual(stateAfter.status, stateBefore.status);
+  assert.equal(stateBefore.diary, "- 近期深海日記（僅當背景回憶，不必硬提）：[2026-12-06] 大家在吵火鍋");
+  assert.equal(tracker.buildTurnStateSections("c2").diary, undefined);
+  assert.equal("diary" in tracker.buildTurnStateSections("c2", { recentDiaries: [] }), false);
+
+  // 開關不同時規則不同；全部關閉時沒有固定段落
+  assert.notEqual(tracker.buildStaticPromptSection({ ...opts, allowReact: false }), staticBefore);
+  assert.equal(
+    tracker.buildStaticPromptSection({ allowReact: false, allowFollowup: false, allowMood: false }),
+    undefined,
+  );
+
+  // 內容只是換位置：舊版單一段落＝標題＋狀態行＋日記行＋規則各行
+  const statusLine = stateBefore.status.split("\n")[1]!;
+  const ruleLines = staticBefore.split("\n").slice(1);
+  assert.equal(
+    legacyBefore,
+    ["## 目前狀態與互動節奏", statusLine, stateBefore.diary, ...ruleLines].join("\n"),
+  );
+});

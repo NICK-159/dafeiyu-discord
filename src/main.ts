@@ -1,5 +1,5 @@
 import { createInterface } from "node:readline";
-import { ChatEngine } from "./core/chat.js";
+import { ChatEngine, type PromptLayoutInfo, type TurnContextSection } from "./core/chat.js";
 import { runChatLoop } from "./cli.js";
 import {
   ConfigError,
@@ -8,7 +8,7 @@ import {
   loadEnv,
   loadPersona,
 } from "./config.js";
-import { ChatCompletionsClient, createAuxiliaryLlmConfig } from "./core/llm.js";
+import { ChatCompletionsClient, createAuxiliaryLlmConfig, formatLlmUsageLog } from "./core/llm.js";
 import { createKeepAliveFetch, type KeepAliveFetch } from "./core/keepAliveFetch.js";
 import { GuildPersonaStore } from "./discord/guild-persona.js";
 import { getChannelActivityContext } from "./discord/activity.js";
@@ -35,10 +35,20 @@ async function main(): Promise<void> {
   // 主對話與背景輔助任務共用同一個 LLM 連線池，閒置連線保持 LLM_KEEPALIVE_MS。
   const pool = createKeepAliveFetch(config.llm.keepAliveMs);
   llmPool = pool;
-  const completer = new ChatCompletionsClient(config.llm, pool.fetchImpl);
+  // 非終端機模式下，每次請求輸出一行 token 用量與快取命中紀錄（不含 prompt 內容），用來觀察端點的前綴快取。
+  const usageLogger = (label: string) =>
+    cliMode
+      ? {}
+      : {
+          onUsage: (usage: Parameters<typeof formatLlmUsageLog>[1]) => {
+            console.log(formatLlmUsageLog(label, usage));
+          },
+        };
+  const completer = new ChatCompletionsClient(config.llm, pool.fetchImpl, usageLogger("主對話"));
   const auxCompleter = new ChatCompletionsClient(
     createAuxiliaryLlmConfig(config.llm, config.llm.auxReasoningEffort),
     pool.fetchImpl,
+    usageLogger("輔助"),
   );
   const formatText = config.convertToTraditional ? toTraditionalTaiwan : undefined;
   const tools = createToolsFromConfig(config.tools, {
@@ -98,25 +108,60 @@ async function main(): Promise<void> {
     historyMaxMessages: config.historyMaxMessages,
     queueMaxPending: config.queueMaxPending,
     budgetPercentages: config.budgetPercentages,
+    promptCacheLayout: config.promptCacheLayout,
+    // 整批重建 prompt 時輸出一行原因（不含 prompt 內容），搭配 [llm] 用量紀錄觀察快取命中；終端機模式不輸出。
+    ...(cliMode
+      ? {}
+      : {
+          onPromptLayout: (info: PromptLayoutInfo) => {
+            if (info.mode === "rebuild") {
+              const streak =
+                info.consecutiveBudgetRebuilds !== undefined && info.consecutiveBudgetRebuilds >= 3
+                  ? `（已連續 ${info.consecutiveBudgetRebuilds} 輪）`
+                  : "";
+              console.log(
+                `[llm] 整批重建 prompt｜頻道 ${info.channelId}｜原因：${info.reason ?? "未知"}${streak}`,
+              );
+            }
+          },
+        }),
+    // system prompt 補充段：快取友善配置下只放跨輪不變的文字（Live2D 能力說明、心情標籤規則）；
+    // 每輪變動的部分（Live2D 目前表情、時間感與心情狀態）改由 getTurnContextAddon 放進「本輪脈絡」。
     getSystemPromptAddon: (channelId: string, opts?: { skipLive2d?: boolean }) => {
+      const cacheLayout = config.promptCacheLayout;
       const parts: string[] = [];
       if (!opts?.skipLive2d) {
         const live2dSection =
-          vts?.getPromptCapabilitySection() ||
+          vts?.getPromptCapabilitySection({ includeState: !cacheLayout }) ||
           (channelId.startsWith("voice:") ? activityModelCatalog?.getPromptCapabilitySection() : undefined);
         if (live2dSection) parts.push(live2dSection);
       }
       // 終端機或語音模式也帶入簡潔時間感與心情狀態（Discord 文字由 discord.ts 帶入完整互動段）
       if (cliMode || channelId.startsWith("voice:")) {
-        parts.push(
-          livenessTracker.buildPromptSection(channelId, {
-            allowReact: false,
-            allowFollowup: false,
-            allowMood: config.liveness.moodEnabled,
-          }),
-        );
+        const livenessOpts = {
+          allowReact: false,
+          allowFollowup: false,
+          allowMood: config.liveness.moodEnabled,
+        };
+        const section = cacheLayout
+          ? livenessTracker.buildStaticPromptSection(livenessOpts)
+          : livenessTracker.buildPromptSection(channelId, livenessOpts);
+        if (section) parts.push(section);
       }
       return parts.length > 0 ? parts.join("\n\n") : undefined;
+    },
+    getTurnContextAddon: (channelId: string, opts?: { skipLive2d?: boolean }) => {
+      if (!config.promptCacheLayout) return undefined;
+      const parts: TurnContextSection[] = [];
+      if (!opts?.skipLive2d) parts.push({ key: "Live2D 目前表情", text: vts?.getPromptStateSection() });
+      if (cliMode || channelId.startsWith("voice:")) {
+        parts.push({
+          key: "目前狀態",
+          text: livenessTracker.buildTurnStateSections(channelId).status,
+          always: true,
+        });
+      }
+      return parts;
     },
     transformReply: (raw: string, channelId: string, opts?: { skipLive2d?: boolean }) => {
       let current = raw;
@@ -328,6 +373,7 @@ async function main(): Promise<void> {
           return guild ? getChannelActivityContext(guild, channelId) : undefined;
         },
         getRecentTextContext: (guildId, voiceText) => recentTextBridge.getContextForVoice(guildId, voiceText),
+        promptCacheLayout: config.promptCacheLayout,
       });
       voice.setHooks({
         onSpeechSegment: (segment) => {
@@ -469,6 +515,7 @@ async function main(): Promise<void> {
       commandChannels: discordConfig.commandChannels,
       userCooldownMs: discordConfig.userCooldownMs,
       historyMaxMessages: config.historyMaxMessages,
+      promptCacheLayout: config.promptCacheLayout,
       memoryStore,
       autoMemory,
       archiveStore,

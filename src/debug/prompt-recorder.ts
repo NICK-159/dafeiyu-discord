@@ -43,6 +43,22 @@ export function createRecordingCompleter(
     },
   };
 
+  if (inner.completeDetailed) {
+    recorder.completeDetailed = async (messages) => {
+      const call: RecordedLlmCall = { label, kind: "complete", messages: snapshot(messages), toolNames: [] };
+      try {
+        const response = await inner.completeDetailed!(messages);
+        call.response = response.content;
+        return response;
+      } catch (error) {
+        call.error = describe(error);
+        throw error;
+      } finally {
+        onCall(call);
+      }
+    };
+  }
+
   if (inner.completeWithTools) {
     recorder.completeWithTools = async (
       messages: readonly LlmMessage[],

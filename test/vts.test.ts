@@ -416,6 +416,11 @@ test("VtsAdapter 30 FPS 虛擬鏡頭迴圈輸出完整追蹤軸，且白名單�
     vts.setActivityState("thinking");
     assert.equal(await vts.applyDirectives(["臉紅", "搖頭"]), true);
     assert.match(vts.getPromptCapabilitySection() ?? "", /目前表情：臉紅/);
+    // 快取友善配置：能力說明不含會變動的「目前表情」，切換表情前後逐位元相同；狀態另由 getPromptStateSection 提供
+    const stableSection = vts.getPromptCapabilitySection({ includeState: false }) ?? "";
+    assert.ok(!stableSection.includes("目前表情"));
+    assert.equal(stableSection, prompt.replace(/\n- 目前表情：預設$/, ""));
+    assert.equal(vts.getPromptStateSection(), "## Live2D 目前狀態\n- 目前表情：臉紅");
     await new Promise((r) => setTimeout(r, 90));
 
     const paramIds = new Set(

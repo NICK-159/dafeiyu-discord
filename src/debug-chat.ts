@@ -1,6 +1,11 @@
 import { createInterface } from "node:readline";
 import { ConfigError, loadAppConfig, loadEnv, loadPersona } from "./config.js";
-import { ChatCompletionsClient, createAuxiliaryLlmConfig } from "./core/llm.js";
+import {
+  ChatCompletionsClient,
+  createAuxiliaryLlmConfig,
+  formatLlmUsageLog,
+  type LlmUsageInfo,
+} from "./core/llm.js";
 import { toTraditionalTaiwan } from "./core/traditional.js";
 import { DebugChatSession, runDebugChatLoop } from "./debug/debug-session.js";
 import { DebugDbError, createReadOnlySources, openReadOnlyDatabase } from "./debug/readonly-sources.js";
@@ -66,6 +71,13 @@ async function main(): Promise<void> {
     },
   });
 
+  // 每次請求印出一行 token 用量與快取沿用量（不含 prompt 內容），用來觀察逐字稿追加是否讓端點重用快取。
+  const usageLogger = (label: string) => ({
+    onUsage: (usage: LlmUsageInfo) => {
+      console.log(formatLlmUsageLog(label, usage));
+    },
+  });
+
   const db = openReadOnlyDatabase(config.dbPath);
   const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "你> " });
   let closed = false;
@@ -75,9 +87,11 @@ async function main(): Promise<void> {
   try {
     const session = new DebugChatSession({
       persona,
-      completer: new ChatCompletionsClient(config.llm),
+      completer: new ChatCompletionsClient(config.llm, undefined, usageLogger("主對話")),
       auxCompleter: new ChatCompletionsClient(
         createAuxiliaryLlmConfig(config.llm, config.llm.auxReasoningEffort),
+        undefined,
+        usageLogger("輔助"),
       ),
       sources: createReadOnlySources(db),
       contextTokens: config.llm.contextTokens,
@@ -85,6 +99,7 @@ async function main(): Promise<void> {
       historyMaxMessages: config.historyMaxMessages,
       queueMaxPending: config.queueMaxPending,
       budgetPercentages: config.budgetPercentages,
+      promptCacheLayout: config.promptCacheLayout,
       memoryEnabled: config.memory.enabled,
       archiveEnabled: config.archive.enabled,
       liveness: config.liveness,

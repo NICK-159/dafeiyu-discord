@@ -18,6 +18,8 @@ import {
   RecentIdSet,
   UserCooldown,
   buildChannelHistory,
+  prepareFetchedHistory,
+  selectChannelHistory,
   formatPersonalMemoryReference,
   handleSlashCommand,
   isCommandChannelAllowed,
@@ -27,6 +29,11 @@ import {
   type TriggerContext,
 } from "../src/discord/discord.js";
 import { MemoryStore } from "../src/memory/memory.js";
+import {
+  PROMPT_CACHE_FETCH_LIMIT,
+  memoryTranscriptKey,
+  resolveHistoryFetchLimit,
+} from "../src/discord/reply-context.js";
 
 const ALLOWED_CHANNEL = "111111111111111111";
 const OTHER_CHANNEL = "333333333333333333";
@@ -544,4 +551,135 @@ test("import discord 模組不會自動登入", async () => {
       replier: { reply: async () => "", resetChannel: () => undefined },
     }),
   );
+});
+
+// ───────────────────────── 快取版面：帶 ID 的頻道訊息與逐字稿失效 ─────────────────────────
+
+test("prepareFetchedHistory：近期對話與排除清單維持舊語意（最新 N 則），另附全部訊息的 ID 與抓取範圍", () => {
+  const msg = (id: number, authorId: string, content: string, extra: Record<string, unknown> = {}) => ({
+    id: String(id),
+    createdTimestamp: id,
+    authorId,
+    authorIsBot: authorId === "bot1",
+    isWebhook: false,
+    isSystem: false,
+    speaker: authorId === "bot1" ? "大肥魚" : authorId,
+    content,
+    ...extra,
+  });
+  // 抓回的順序不拘（Discord 由新到舊）；含重設前、其他機器人、空白訊息
+  const raw = [
+    msg(1009, "bot1", "回二"),
+    msg(1008, "u2", "二"),
+    msg(1007, "other", "別的機器人", { authorIsBot: true }),
+    msg(1006, "u1", "   "),
+    msg(1005, "bot1", "回一"),
+    msg(1004, "u1", "一"),
+    msg(1003, "u1", "重設前"),
+  ];
+  const prepared = prepareFetchedHistory(raw, {
+    botId: "bot1",
+    resetAfterTimestamp: 1003,
+    historyLow: 3,
+    fetchLimit: PROMPT_CACHE_FETCH_LIMIT,
+    triggerId: "1010",
+  });
+  // 舊語意：只看最新 3 則抓回的訊息（1007～1009），過濾後剩 2 則
+  assert.deepEqual([...prepared.recentIds].sort(), ["1007", "1008", "1009"]);
+  assert.deepEqual(prepared.historyOverride, [
+    { role: "user", content: "u2：二" },
+    { role: "assistant", content: "回二" },
+  ]);
+  // 交給引擎的是全部抓回並過濾後的訊息（由舊到新、帶 ID），未過濾的最舊 ID 與是否抓滿
+  assert.deepEqual(prepared.replyFields, {
+    historyEntries: [
+      { id: "1004", role: "user", content: "u1：一" },
+      { id: "1005", role: "assistant", content: "回一" },
+      { id: "1008", role: "user", content: "u2：二" },
+      { id: "1009", role: "assistant", content: "回二" },
+    ],
+    triggerId: "1010",
+    oldestFetchedId: "1003",
+    fetchSaturated: false,
+  });
+  assert.equal(
+    prepareFetchedHistory(raw, { botId: "bot1", historyLow: 3, fetchLimit: 7, triggerId: "1010" }).replyFields
+      .fetchSaturated,
+    true,
+    "抓回則數達上限時視為可能還有更舊的沒抓到",
+  );
+  // 舊版面的抓取上限就是近期則數：結果與 buildChannelHistory 完全相同
+  const legacy = prepareFetchedHistory(raw, { botId: "bot1", resetAfterTimestamp: 1003, historyLow: 16, fetchLimit: 16, triggerId: "1010" });
+  assert.deepEqual(legacy.historyOverride, buildChannelHistory(raw, "bot1", 1003));
+  assert.equal(legacy.recentIds.size, raw.length);
+  assert.deepEqual(selectChannelHistory([], "bot1"), []);
+  const empty = prepareFetchedHistory([], { botId: "bot1", historyLow: 3, fetchLimit: 100, triggerId: "5" });
+  assert.deepEqual(empty.replyFields, { historyEntries: [], triggerId: "5", fetchSaturated: false });
+  assert.equal(resolveHistoryFetchLimit(16), 16);
+  assert.equal(resolveHistoryFetchLimit(500), 100);
+  assert.equal(PROMPT_CACHE_FETCH_LIMIT, 100);
+});
+
+test("handleSlashCommand：/reset、記憶指令與 /persona 修改會讓相關的 prompt 逐字稿失效", async () => {
+  const invalidated: unknown[] = [];
+  const resets: string[] = [];
+  const replier: Replier = {
+    async reply() { return ""; },
+    resetChannel(channelId) { resets.push(channelId); },
+    invalidateTranscripts(selector) { invalidated.push(selector ?? "all"); },
+  };
+  const store = new MemoryStore(":memory:");
+  let personaPrompt: string | null = null;
+  const guildPersonaStore = {
+    get: () => (personaPrompt ? { prompt: personaPrompt, updatedBy: null } : null),
+    set: (_guildId: string, prompt: string) => {
+      personaPrompt = prompt;
+      return { prompt };
+    },
+    clear: () => {
+      const had = personaPrompt !== null;
+      personaPrompt = null;
+      return had;
+    },
+  } as unknown as NonNullable<NonNullable<Parameters<typeof handleSlashCommand>[3]>["guildPersonaStore"]>;
+  try {
+    const run = (commandName: string, args: Record<string, string> = {}, canManageGuild = true): Promise<void> =>
+      handleSlashCommand(
+        {
+          commandName,
+          guildId: GUILD,
+          channelId: ALLOWED_CHANNEL,
+          userId: "user-a",
+          canManageGuild,
+          getStringOption: (name) => args[name] ?? null,
+          async reply() {},
+        },
+        whitelistPolicy,
+        replier,
+        { memoryStore: store, guildPersonaStore },
+      );
+    const memoryKey = memoryTranscriptKey(`guild:${GUILD}`, "user-a");
+
+    await run("reset");
+    assert.deepEqual(resets, [ALLOWED_CHANNEL]);
+    assert.deepEqual(invalidated, [{ channelPrefix: "voice:" }], "/reset 連同語音逐字稿一起失效");
+
+    invalidated.length = 0;
+    await run("remember", { 名稱: "飲料", 內容: "四季春" });
+    await run("memories");
+    await run("forget", { 名稱: "飲料" });
+    await run("forget-all");
+    assert.deepEqual(invalidated, [{ memoryKey }, { memoryKey }, { memoryKey }], "查看記憶不會讓逐字稿失效");
+
+    invalidated.length = 0;
+    await run("persona", { 操作: "view" });
+    await run("persona", { 操作: "set", 內容: "講話溫柔一點" }, false);
+    assert.deepEqual(invalidated, [], "查看或無權限修改不影響逐字稿");
+    await run("persona", { 操作: "set", 內容: "講話溫柔一點" });
+    await run("persona", { 操作: "reset" });
+    await run("persona", { 操作: "reset" });
+    assert.deepEqual(invalidated, ["all", "all"], "人設實際變更才失效；原本就沒有設定時不必");
+  } finally {
+    store.close();
+  }
 });

@@ -14,7 +14,7 @@ import {
 } from "discord.js";
 import type { ArchivedMessage, ChannelArchiveStore } from "../memory/archive.js";
 import type { AutoMemoryExtractor } from "../memory/auto-memory.js";
-import { describeError, type Replier } from "../core/chat.js";
+import { describeError, type HistoryEntry, type Replier, type ReplyContext } from "../core/chat.js";
 import type { CommandChannelPolicy, LivenessConfig, VisionConfig } from "../config.js";
 import { GuildPersonaError, type GuildPersonaStore } from "./guild-persona.js";
 import type { ChatMessage } from "../core/llm.js";
@@ -43,7 +43,13 @@ import type { VoiceChatPipeline } from "../voice/voice-chat.js";
 import type { VoiceController } from "../voice/voice.js";
 import type { VtsAdapter } from "../live2d/vts.js";
 import { activityIntents, getChannelActivityContext } from "./activity.js";
-import { buildTextReplyContext, guildMemoryScope, resolveHistoryFetchLimit } from "./reply-context.js";
+import {
+  PROMPT_CACHE_FETCH_LIMIT,
+  buildTextReplyContext,
+  guildMemoryScope,
+  memoryTranscriptKey,
+  resolveHistoryFetchLimit,
+} from "./reply-context.js";
 
 const TYPING_REFRESH_MS = 8000;
 const DEFAULT_USER_COOLDOWN_MS = 3000;
@@ -308,6 +314,15 @@ export function buildChannelHistory(
   botId: string,
   resetAfterTimestamp: number = 0,
 ): ChatMessage[] {
+  return selectChannelHistory(messages, botId, resetAfterTimestamp).map(({ role, content }) => ({ role, content }));
+}
+
+/** 同 buildChannelHistory，但每則保留訊息 ID（供引擎判斷哪些訊息已在 prompt 逐字稿中）。 */
+export function selectChannelHistory(
+  messages: readonly HistoryMessageInput[],
+  botId: string,
+  resetAfterTimestamp: number = 0,
+): HistoryEntry[] {
   const sorted = [...messages]
     .filter((msg) => {
       if (msg.createdTimestamp <= resetAfterTimestamp) return false;
@@ -317,14 +332,54 @@ export function buildChannelHistory(
     })
     .sort((a, b) => a.createdTimestamp - b.createdTimestamp || compareSnowflake(a.id, b.id));
 
-  return sorted.map((msg) => {
+  return sorted.map((msg): HistoryEntry => {
     const content = msg.content.trim();
     if (msg.authorId === botId) {
-      return { role: "assistant", content };
+      return { id: msg.id, role: "assistant", content };
     }
     const label = cleanSpeakerName(msg.speaker);
-    return { role: "user", content: label ? `${label}：${content}` : content };
+    return { id: msg.id, role: "user", content: label ? `${label}：${content}` : content };
   });
+}
+
+/** 一次抓回的頻道訊息整理結果：舊語意的近期對話與 ID 清單，加上交給引擎判斷差集的欄位。 */
+export interface FetchedHistory {
+  /** 最新 historyLow 則抓回訊息過濾後的近期對話（RAG 查詢判斷與舊版面使用）。 */
+  historyOverride: ChatMessage[];
+  /** 最新 historyLow 則抓回訊息的 ID（未過濾）：被回覆摘要與 RAG 排除清單維持舊語意。 */
+  recentIds: Set<string>;
+  /** 快取版面下交給 Replier.reply() 的欄位：全部抓回並過濾後的訊息（帶 ID）、觸發訊息 ID 與抓取範圍。 */
+  replyFields: Pick<ReplyContext, "historyEntries" | "triggerId" | "oldestFetchedId" | "fetchSaturated">;
+}
+
+/** 把一次抓回的頻道訊息（順序不拘）整理成回覆所需的歷史資料；純函式，不碰 discord.js。 */
+export function prepareFetchedHistory(
+  messages: readonly HistoryMessageInput[],
+  opts: {
+    botId: string;
+    resetAfterTimestamp?: number;
+    /** 舊語意的近期則數（resolveHistoryFetchLimit 的結果）。 */
+    historyLow: number;
+    /** 這次抓取的則數上限；抓回則數達到它就視為「可能還有更舊的沒抓到」。 */
+    fetchLimit: number;
+    triggerId: string;
+  },
+): FetchedHistory {
+  const fetchedIds = messages.map((msg) => msg.id).sort(compareSnowflake);
+  const recentIds = new Set(fetchedIds.slice(-opts.historyLow));
+  const entries = selectChannelHistory(messages, opts.botId, opts.resetAfterTimestamp ?? 0);
+  return {
+    historyOverride: entries
+      .filter((entry) => recentIds.has(entry.id))
+      .map(({ role, content }) => ({ role, content })),
+    recentIds,
+    replyFields: {
+      historyEntries: entries,
+      triggerId: opts.triggerId,
+      ...(fetchedIds[0] !== undefined ? { oldestFetchedId: fetchedIds[0] } : {}),
+      fetchSaturated: fetchedIds.length >= opts.fetchLimit,
+    },
+  };
 }
 
 export { formatPersonalMemoryReference };
@@ -399,6 +454,8 @@ export async function handleSlashCommand(
     options.recentTextBridge?.clearGuild(interaction.guildId);
     options.voiceChat?.clearGuildContext?.(interaction.guildId);
     await replier.resetChannel(interaction.channelId);
+    // 語音頻道的 prompt 逐字稿也一併重建（語音頻道 ID 與文字頻道不同，這裡不分伺服器全部失效）。
+    replier.invalidateTranscripts?.({ channelPrefix: "voice:" });
     await interaction.reply({
       content: "已清除這個頻道的近期對話。",
       flags: MessageFlags.Ephemeral,
@@ -640,6 +697,7 @@ export async function handleSlashCommand(
 
     if (action === "reset") {
       const removed = guildPersona.clear(interaction.guildId);
+      if (removed) replier.invalidateTranscripts?.();
       await interaction.reply({
         content: removed
           ? "已重設這個伺服器的專屬風格補充，大肥魚已恢復純預設人設（立即生效）。"
@@ -655,6 +713,7 @@ export async function handleSlashCommand(
         rawContent,
         interaction.speaker ?? interaction.userId,
       );
+      replier.invalidateTranscripts?.();
       await interaction.reply({
         content: `已更新這個伺服器的大肥魚專屬風格補充（${Array.from(saved.prompt).length} 字，疊加於大肥魚核心人設並立即生效）。`,
         flags: MessageFlags.Ephemeral,
@@ -679,6 +738,10 @@ export async function handleSlashCommand(
   }
 
   const scope = guildMemoryScope(interaction.guildId);
+  // 記憶被手動修改或刪除後，曾送出這位成員記憶的 prompt 逐字稿都要重建，舊內容才不會留在 prompt 裡。
+  const invalidateMemoryTranscripts = (): void => {
+    replier.invalidateTranscripts?.({ memoryKey: memoryTranscriptKey(scope, interaction.userId) });
+  };
   try {
     if (commandName === "remember") {
       const key = (interaction.getStringOption("名稱") ?? "").trim();
@@ -687,6 +750,7 @@ export async function handleSlashCommand(
         source: "manual",
         ...(interaction.speaker ? { ownerName: interaction.speaker } : {}),
       });
+      invalidateMemoryTranscripts();
       await interaction.reply({
         content: `已儲存你的個人記憶「${key}」（同名項目會更新，僅你自己能查看列表）。`,
         flags: MessageFlags.Ephemeral,
@@ -704,6 +768,7 @@ export async function handleSlashCommand(
     if (commandName === "forget") {
       const key = (interaction.getStringOption("名稱") ?? "").trim();
       const removed = store.forget(scope, interaction.userId, key);
+      invalidateMemoryTranscripts();
       await interaction.reply({
         content: removed ? `已刪除你的個人記憶「${key}」。` : `找不到名為「${key}」的個人記憶。`,
         flags: MessageFlags.Ephemeral,
@@ -712,6 +777,7 @@ export async function handleSlashCommand(
     }
     if (commandName === "forget-all") {
       store.clear(scope, interaction.userId);
+      invalidateMemoryTranscripts();
       await interaction.reply({
         content: "已刪除你在這個伺服器的全部個人記憶。",
         flags: MessageFlags.Ephemeral,
@@ -754,6 +820,8 @@ export interface DiscordBotOptions {
   replier: Replier;
   userCooldownMs?: number;
   historyMaxMessages?: number;
+  /** 是否採用利於端點對話快取的「逐字稿追加」版面（預設 true）；見 ChatEngine 與 buildTextReplyContext。 */
+  promptCacheLayout?: boolean;
   memoryStore?: MemoryStore | null;
   autoMemory?: AutoMemoryExtractor | null;
   archiveStore?: ChannelArchiveStore | null;
@@ -1127,15 +1195,26 @@ async function handleMessage(
     }
   }
 
+  // 抓取任何脈絡之前先記下逐字稿世代：之後到引擎處理這一輪之前若有 /reset、記憶或人設指令，
+  // 引擎會發現世代不同，這一輪就不延續、不提交逐字稿（手上的頻道訊息、記憶與 RAG 可能已過期）。
+  const transcriptEpoch = options.replier.getTranscriptEpoch?.();
+
   // 1. 即時讀取頻道近期既有訊息，確保當下對話脈絡絕不漏接。
   let historyOverride: ChatMessage[] | undefined;
   let fetchedIds: Set<string> | undefined;
-  const fetchLimit = resolveHistoryFetchLimit(options.historyMaxMessages);
+  // 快取版面下固定讀到單次上限：引擎只把「上次之後新出現的訊息」接在逐字稿後面，讀得多才銜接得上；
+  // 被回覆摘要與 RAG 排除清單仍只看最新 historyLow 則（舊語意）。
+  const historyLow = resolveHistoryFetchLimit(options.historyMaxMessages);
+  const cacheLayout = options.promptCacheLayout ?? true;
+  const fetchLimit = cacheLayout ? PROMPT_CACHE_FETCH_LIMIT : historyLow;
+  let historyFields: Pick<
+    ReplyContext,
+    "historyEntries" | "triggerId" | "oldestFetchedId" | "fetchSaturated" | "historyUnavailable"
+  > = cacheLayout ? { historyUnavailable: true } : {};
   try {
     const fetched = await channel.messages.fetch({ before: message.id, limit: fetchLimit });
-    fetchedIds = new Set(fetched.keys());
     const resetAfter = resetTimestamps.get(message.channelId) ?? 0;
-    historyOverride = buildChannelHistory(
+    const prepared = prepareFetchedHistory(
       [...fetched.values()].map((item) => {
         const cleaned = cleanContent(stripBotMention(item.content, botId, botRoleId), channel).trim();
         const itemHasImage = extractAttachments(item).some(isImageLikeAttachment);
@@ -1150,9 +1229,11 @@ async function handleMessage(
           content: cleaned || (itemHasImage ? "[圖片]" : ""),
         };
       }),
-      botId,
-      resetAfter,
+      { botId, resetAfterTimestamp: resetAfter, historyLow, fetchLimit, triggerId: message.id },
     );
+    historyOverride = prepared.historyOverride;
+    fetchedIds = prepared.recentIds;
+    if (cacheLayout) historyFields = prepared.replyFields;
   } catch (error) {
     console.warn(
       "[discord] 無法讀取頻道既有訊息，改用本次啟動後的暫存對話：",
@@ -1190,9 +1271,13 @@ async function handleMessage(
     historyOverride,
     excludeIds,
     appendSections: () => [
-      options.activityAwarenessEnabled && message.guild
-        ? getChannelActivityContext(message.guild, message.channelId)
-        : undefined,
+      {
+        key: "成員活動狀態",
+        text:
+          options.activityAwarenessEnabled && message.guild
+            ? getChannelActivityContext(message.guild, message.channelId)
+            : undefined,
+      },
     ],
   });
 
@@ -1209,6 +1294,8 @@ async function handleMessage(
   try {
     answer = await options.replier.reply(message.channelId, text, speaker, {
       ...replyContext.replyOptions,
+      ...historyFields,
+      ...(transcriptEpoch !== undefined ? { transcriptEpoch } : {}),
       ...(images.length > 0 ? { images } : {}),
       ...(voiceActiveNow ? { skipLive2d: true } : {}),
       onRawReply: (rawReply) => {
@@ -1260,13 +1347,20 @@ async function handleMessage(
   const chunks = rawParts.flatMap((part) => splitMessage(part));
   const [first, ...rest] = chunks;
   if (first === undefined) return;
-  await message.reply({ content: first, allowedMentions: NO_PINGS });
+  // 回覆的每個分段一送出就登記訊息 ID：內容已在引擎的逐字稿裡，之後從頻道抓回時不再重複追加。
+  // 錯誤訊息與補話不登記，之後照一般頻道訊息處理。
+  const noteOwnMessage = (sent: unknown): void => {
+    if (!repliedOk) return;
+    const id = (sent as { id?: unknown } | null | undefined)?.id;
+    if (typeof id === "string") options.replier.noteOwnMessages?.(message.channelId, [id], message.id);
+  };
+  noteOwnMessage(await message.reply({ content: first, allowedMentions: NO_PINGS }));
   for (const chunk of rest) {
     if (livenessCfg?.burstReply) {
       channel.sendTyping().catch(() => undefined);
       await sleep(computeBurstDelayMs(chunk));
     }
-    await channel.send({ content: chunk, allowedMentions: NO_PINGS });
+    noteOwnMessage(await channel.send({ content: chunk, allowedMentions: NO_PINGS }));
   }
 
   // 偶發「補話」：嚴格受每頻道冷卻時間限制，絕不洗頻

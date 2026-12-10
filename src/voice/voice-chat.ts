@@ -354,6 +354,11 @@ export interface VoiceChatPipelineOptions {
   getActivityContext?: (guildId: string, channelId: string) => string | undefined;
   /** 取得同伺服器剛才文字頻道的近期對話與暫存貼圖脈絡（選填）。 */
   getRecentTextContext?: (guildId: string, voiceText: string) => VoiceTextBridgeContext;
+  /**
+   * 是否採用利於端點對話快取的段落配置（預設 true）：system 只留固定段落，
+   * 旁聽／文字銜接／活動感知與單人／多人風格指示改放「本輪脈絡」。false 時全部照舊放 extraSystemPrompt。
+   */
+  promptCacheLayout?: boolean;
   onLog?: (message: string) => void;
 }
 
@@ -644,19 +649,40 @@ export class VoiceChatPipeline {
     let answer: string;
     let taggedAnswer: string | undefined;
     try {
+      // 取用任何脈絡之前先記下逐字稿世代：在佇列等待期間若有 /reset、記憶或人設指令，引擎就不提交這一輪。
+      const transcriptEpoch = replier.getTranscriptEpoch?.();
       const guildPersonaSection = this.options.getGuildPersonaSection?.(guildId);
       const ambient = this.consumeAmbientNote(state);
       const textBridge = this.options.getRecentTextContext?.(guildId, batch.combinedText) ?? {};
-      // 各段獨立計算預算；語音辨識提醒固定放最前，語音回覆風格指示固定放在最後，緊貼生成位置
-      const extraSystemPrompt = [
-        VOICE_ASR_NOTE,
-        guildPersonaSection,
-        ambient?.note,
-        textBridge.systemNote,
-        this.options.getActivityContext?.(guildId, batch.channelId),
-        useSpeechLangTags ? SPEECH_LANG_TAG_PROMPT_SECTION : undefined,
-        batch.styleInstruction,
-      ].filter((part): part is string => Boolean(part));
+      const isPart = (part: string | undefined): part is string => Boolean(part);
+      const activityContext = this.options.getActivityContext?.(guildId, batch.channelId);
+      const langTagSection = useSpeechLangTags ? SPEECH_LANG_TAG_PROMPT_SECTION : undefined;
+      const cacheLayout = this.options.promptCacheLayout ?? true;
+      // 各段獨立計算預算。快取友善配置：system 只放固定段落（語音辨識提醒在最前），
+      // 每輪變動的旁聽／文字銜接／活動感知放「本輪脈絡」，單人／多人風格指示固定放最後、緊貼生成位置。
+      // 舊配置（回退）：全部依原順序放 extraSystemPrompt。
+      const extraSystemPrompt = (
+        cacheLayout
+          ? [VOICE_ASR_NOTE, guildPersonaSection, langTagSection]
+          : [
+              VOICE_ASR_NOTE,
+              guildPersonaSection,
+              ambient?.note,
+              textBridge.systemNote,
+              activityContext,
+              langTagSection,
+              batch.styleInstruction,
+            ]
+      ).filter(isPart);
+      // 旁聽內容與文字頻道近況是「這一輪剛發生的事」：有內容就送、沒有也不必撤回（always）；
+      // 成員活動狀態只在文字有變時重送。
+      const turnContext = cacheLayout
+        ? [
+            { key: "語音旁聽內容", text: ambient?.note, always: true },
+            { key: "文字頻道近況", text: textBridge.systemNote, always: true },
+            { key: "成員活動狀態", text: activityContext },
+          ].filter((section) => Boolean(section.text))
+        : [];
       // 本輪模型看得到的人名：發話者、旁聽背景與文字頻道銜接的作者（大肥魚自己的名字由 unwrapSpeakerBrackets 預設加入）
       const knownNames = [
         ...batch.speakerNames,
@@ -669,7 +695,12 @@ export class VoiceChatPipeline {
         batch.replySpeaker,
         {
           priority: "high",
+          ...(transcriptEpoch !== undefined ? { transcriptEpoch } : {}),
           extraSystemPrompt,
+          ...(turnContext.length > 0 ? { turnContext } : {}),
+          ...(cacheLayout
+            ? { turnContextTail: [{ key: "語音回覆風格", text: batch.styleInstruction, always: true }] }
+            : {}),
           ...(batch.userTurns ? { userTurns: batch.userTurns } : {}),
           onRawReply: (raw) => unwrapSpeakerBrackets(raw, knownNames),
           ...(textBridge.images && textBridge.images.length > 0 ? { images: textBridge.images } : {}),

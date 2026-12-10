@@ -1,6 +1,12 @@
 import type { ChatLoopOutput } from "../cli.js";
 import type { BudgetPercentages, LivenessConfig } from "../config.js";
-import { ChatEngine, describeError, sanitizeSpeaker } from "../core/chat.js";
+import {
+  ChatEngine,
+  describeError,
+  sanitizeSpeaker,
+  type HistoryEntry,
+  type PromptLayoutInfo,
+} from "../core/chat.js";
 import type { ChatCompleter, ChatMessage } from "../core/llm.js";
 import { sanitizeMentions } from "../core/text.js";
 import { LivenessTracker, parseAndStripLivenessTags } from "../discord/liveness.js";
@@ -47,6 +53,8 @@ export interface DebugSessionOptions {
   historyMaxMessages: number;
   queueMaxPending: number;
   budgetPercentages?: BudgetPercentages;
+  /** 是否採用利於端點對話快取的「逐字稿追加」版面（預設 true，同 PROMPT_CACHE_LAYOUT）。 */
+  promptCacheLayout?: boolean;
   memoryEnabled: boolean;
   archiveEnabled: boolean;
   liveness: LivenessConfig;
@@ -76,6 +84,8 @@ export interface DebugTurnResult {
   mood: string;
   llmCalls: RecordedLlmCall[];
   toolCalls: string[];
+  /** 快取版面下本輪 prompt 的組裝方式（延續上一輪逐字稿或整批重建與原因）。 */
+  promptLayout?: PromptLayoutInfo;
 }
 
 function formatTaipeiTime(timestamp: number): string {
@@ -102,9 +112,13 @@ export class DebugChatSession {
     name: DEFAULT_STRANGER_NAME,
     kind: "stranger",
   };
-  private history: ChatMessage[] = [];
+  /** 模擬的頻道訊息（歸檔種子帶歸檔訊息 ID，模擬輪帶遞增的合成 ID），比照 Discord 路徑交給引擎判斷差集。 */
+  private history: HistoryEntry[] = [];
   /** 目前頻道歸檔種子訊息的 ID（對應 Discord 即時讀取的近期訊息，RAG 檢索時排除）。 */
   private seedIds = new Set<string>();
+  /** 下一個合成訊息 ID：恆大於歸檔種子與先前模擬輪的 ID。 */
+  private nextSyntheticId = 1n;
+  private lastLayout: PromptLayoutInfo | undefined;
   showDebug = false;
   showPrompt = false;
 
@@ -131,6 +145,7 @@ export class DebugChatSession {
       historyMaxMessages: options.historyMaxMessages,
       queueMaxPending: options.queueMaxPending,
       ...(options.budgetPercentages ? { budgetPercentages: options.budgetPercentages } : {}),
+      ...(options.promptCacheLayout !== undefined ? { promptCacheLayout: options.promptCacheLayout } : {}),
       // 比照 Discord 文字路徑的 transformReply：兜底剝除殘留的 [react/mood/followup] 標籤。
       transformReply: (raw, channelId) => {
         const parsed = parseAndStripLivenessTags(raw);
@@ -141,6 +156,10 @@ export class DebugChatSession {
       },
       ...(options.formatText ? { formatReply: options.formatText } : {}),
       ...(tools ? { tools, onToolCall: (name: string) => void this.toolCalls.push(name) } : {}),
+      onPromptLayout: (info) => {
+        this.lastLayout = info;
+      },
+      ...(options.now ? { now: options.now } : {}),
     });
 
     const guilds = this.sources.listGuilds();
@@ -161,7 +180,13 @@ export class DebugChatSession {
 
   /** 目前模擬對話歷史的副本（歸檔種子＋本次模擬輪）。 */
   getHistory(): ChatMessage[] {
-    return this.history.map((message) => ({ ...message }));
+    return this.history.map(({ role, content }) => ({ role, content }));
+  }
+
+  private allocateMessageId(): string {
+    const id = this.nextSyntheticId;
+    this.nextSyntheticId += 1n;
+    return id.toString();
   }
 
   /** 近期對話則數上限：與 Discord 文字路徑每次讀取頻道訊息的則數採同一個計算。 */
@@ -255,18 +280,22 @@ export class DebugChatSession {
     return `已切換到伺服器 ${arg}。身分維持 ${this.describeIdentity()}，個人記憶與人設改以此伺服器查詢。\n`;
   }
 
-  private toHistory(messages: readonly SequencedArchivedMessage[]): ChatMessage[] {
+  private toHistory(messages: readonly SequencedArchivedMessage[]): HistoryEntry[] {
     const botId = this.options.botId;
-    const history: ChatMessage[] = [];
+    const history: HistoryEntry[] = [];
     for (const message of messages) {
       const content = message.content.trim();
       if (!content) continue;
       if (botId && message.authorId === botId) {
-        history.push({ role: "assistant", content });
+        history.push({ id: message.messageId, role: "assistant", content });
         continue;
       }
       const label = sanitizeSpeaker(message.speaker);
-      history.push({ role: "user", content: label ? `${label}：${content}` : content });
+      history.push({
+        id: message.messageId,
+        role: "user",
+        content: label ? `${label}：${content}` : content,
+      });
     }
     return history;
   }
@@ -287,6 +316,12 @@ export class DebugChatSession {
     this.channel = arg;
     this.seedIds = new Set(seed.map((message) => message.messageId));
     this.history = this.toHistory(seed);
+    // 合成 ID 接在歸檔訊息 ID 之後，引擎才能用 ID 大小判斷新舊。
+    for (const message of seed) {
+      if (/^\d+$/.test(message.messageId) && BigInt(message.messageId) >= this.nextSyntheticId) {
+        this.nextSyntheticId = BigInt(message.messageId) + 1n;
+      }
+    }
     this.engine.resetChannel(arg);
     const notes: string[] = [];
     if (seed.length === 0) {
@@ -358,9 +393,17 @@ export class DebugChatSession {
     const { liveness } = this.options;
     const identity = this.identity;
     const channelId = this.engineChannelId;
+    // 比照 Discord 文字路徑：取得任何脈絡之前先記下逐字稿世代。
+    const transcriptEpoch = this.engine.getTranscriptEpoch();
     const historyOverride = this.getHistory();
+    // 比照 Discord 文字路徑：把帶 ID 的頻道訊息、本次觸發訊息 ID 與抓取範圍交給引擎，
+    // 由引擎在佇列內決定延續上一輪逐字稿或整批重建（PROMPT_CACHE_LAYOUT=false 時引擎只用 historyOverride）。
+    const historyEntries = this.history.map((entry) => ({ ...entry }));
+    const triggerId = this.allocateMessageId();
+    const oldestFetchedId = historyEntries[0]?.id;
     this.calls = [];
     this.toolCalls = [];
+    this.lastLayout = undefined;
 
     const context = await buildTextReplyContext(
       {
@@ -370,6 +413,7 @@ export class DebugChatSession {
         guildPersonaStore: this.sources.guildPersonaStore,
         livenessTracker: this.tracker,
         liveness,
+        promptCacheLayout: this.options.promptCacheLayout,
         // 比照正式流程：RAG 查詢規劃走輔助模型並排入同一條序列佇列。
         planRag: (speaker, userText, recentHistory) =>
           planRagLookup(this.auxCompleter, speaker, userText, recentHistory, (task) =>
@@ -396,6 +440,11 @@ export class DebugChatSession {
     try {
       answer = await this.engine.reply(channelId, text, identity.name, {
         ...context.replyOptions,
+        historyEntries,
+        transcriptEpoch,
+        triggerId,
+        ...(oldestFetchedId !== undefined ? { oldestFetchedId } : {}),
+        fetchSaturated: historyEntries.length >= this.historyLimit,
         // 與 Discord 文字路徑的 onRawReply 相同：擷取反應表情、心情與補話，但只顯示、不實際送出。
         onRawReply: (rawReply) => {
           const parsed = parseAndStripLivenessTags(rawReply);
@@ -415,10 +464,14 @@ export class DebugChatSession {
     let followupAllowed = false;
     if (ok) {
       const label = sanitizeSpeaker(identity.name);
+      // 提問沿用觸發訊息 ID、回覆另給一個合成 ID 並登記為 bot 自己的訊息：
+      // 兩者的內容都已在引擎的逐字稿裡，下一輪不會被當成頻道新訊息重複送出。
+      const replyId = this.allocateMessageId();
       this.history.push(
-        { role: "user", content: label ? `${label}：${text}` : text },
-        { role: "assistant", content: answer },
+        { id: triggerId, role: "user", content: label ? `${label}：${text}` : text },
+        { id: replyId, role: "assistant", content: answer },
       );
+      this.engine.noteOwnMessages(channelId, [replyId], triggerId);
       const overflow = this.history.length - this.historyLimit;
       if (overflow > 0) this.history.splice(0, overflow);
       if (followup) {
@@ -444,6 +497,7 @@ export class DebugChatSession {
       mood: this.tracker.getMood(channelId),
       llmCalls: [...this.calls],
       toolCalls: [...this.toolCalls],
+      ...(this.lastLayout ? { promptLayout: this.lastLayout } : {}),
     };
   }
 
@@ -496,6 +550,18 @@ export class DebugChatSession {
       }
       out.push(`[明細] 伺服器人設段落：${context.guildPersonaSection ? `\n${context.guildPersonaSection}` : "（無）"}`);
       out.push(`[明細] 互動節奏與情緒提示段落：${context.livenessSection ? `\n${context.livenessSection}` : "（無）"}`);
+      if (context.turnContext.length > 0) {
+        out.push(
+          `[明細] 本輪脈絡段落（延續輪只送有變動的段落）：\n${context.turnContext.map((section) => section.text).join("\n\n")}`,
+        );
+      }
+      if (result.promptLayout) {
+        out.push(
+          result.promptLayout.mode === "append"
+            ? "[明細] prompt 組裝：延續上一輪逐字稿（只往後追加）"
+            : `[明細] prompt 組裝：整批重建（${result.promptLayout.reason ?? "未知原因"}）`,
+        );
+      }
       const callSummary = result.llmCalls.map((call) => call.label).join(" → ") || "（無）";
       out.push(
         `[明細] LLM 請求 ${result.llmCalls.length} 次：${callSummary}${result.toolCalls.length > 0 ? `｜工具呼叫：${result.toolCalls.join("、")}` : ""}`,
