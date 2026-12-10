@@ -4,13 +4,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { loadEnv, resolvePersonaPath } from "../config.js";
-import {
-  ASR_MODEL_BASE_URL,
-  ASR_MODEL_FILES,
-  ASR_MODEL_REPO,
-  ASR_MODEL_SOURCE_MARKER,
-  planAsrModelDownload,
-} from "./asr-model.js";
+import { ASR_MODEL_SOURCE_MARKER, planAsrModelDownload, selectAsrModelSpec } from "./asr-model.js";
 
 async function fileExists(filePath: string): Promise<boolean> {
   try {
@@ -32,6 +26,7 @@ async function readMarker(markerPath: string): Promise<string | null> {
 /** 將檔案下載到 `<目標>.part` 並回傳暫存路徑；失敗時刪除暫存檔。 */
 async function downloadToPart(url: string, targetPath: string): Promise<string> {
   const name = path.basename(targetPath);
+  await mkdir(path.dirname(targetPath), { recursive: true });
   console.log(`[asr] 正在下載 ${name}…`);
   const response = await fetch(url, { redirect: "follow" });
   if (!response.ok || !response.body) {
@@ -68,16 +63,19 @@ async function downloadToPart(url: string, targetPath: string): Promise<string> 
 
 async function main(): Promise<void> {
   loadEnv();
-  const dir = resolvePersonaPath(process.env.ASR_MODEL_DIR?.trim() || "data/models/sense-voice");
+  // 用法：npm run download:asr [-- sensevoice|qwen3]；未指定時依 ASR_PROVIDER 決定
+  const spec = selectAsrModelSpec(process.argv[2], process.env.ASR_PROVIDER);
+  const dir = resolvePersonaPath(process.env[spec.dirEnv]?.trim() || spec.defaultDir);
+  console.log(`[asr] 目標模型：${spec.label}（${spec.repo}）`);
   await mkdir(dir, { recursive: true });
   const markerPath = path.join(dir, ASR_MODEL_SOURCE_MARKER);
   const existingFiles: string[] = [];
-  for (const name of ASR_MODEL_FILES) {
+  for (const name of spec.files) {
     if (await fileExists(path.join(dir, name))) existingFiles.push(name);
   }
-  const plan = planAsrModelDownload({ marker: await readMarker(markerPath), existingFiles });
+  const plan = planAsrModelDownload({ marker: await readMarker(markerPath), existingFiles }, spec.repo, spec.files);
   if (plan.upToDate) {
-    console.log(`[asr] 模型已是最新來源（${ASR_MODEL_REPO}），略過下載：${dir}`);
+    console.log(`[asr] 模型已是最新來源（${spec.repo}），略過下載：${dir}`);
     return;
   }
   if (existingFiles.length > 0 && plan.reason !== "missing-files") {
@@ -87,9 +85,9 @@ async function main(): Promise<void> {
   // 先把全部檔案下載成 .part，全數成功後才逐一覆蓋，避免出現「新 tokens + 舊模型」的混搭
   const staged: Array<{ name: string; tempPath: string; targetPath: string }> = [];
   try {
-    for (const name of ASR_MODEL_FILES) {
+    for (const name of spec.files) {
       const targetPath = path.join(dir, name);
-      const tempPath = await downloadToPart(`${ASR_MODEL_BASE_URL}/${name}`, targetPath);
+      const tempPath = await downloadToPart(`${spec.baseUrl}/${name}`, targetPath);
       staged.push({ name, tempPath, targetPath });
     }
   } catch (error) {
@@ -104,11 +102,11 @@ async function main(): Promise<void> {
       await rename(item.tempPath, item.targetPath);
     } catch {
       // 多半是執行中的大肥魚鎖住舊模型檔（EPERM／EBUSY）；保留 .part 不刪
-      throw new Error(`無法覆蓋 ${item.name}，請先停止大肥魚後重跑 npm run download:asr`);
+      throw new Error(`無法覆蓋 ${item.name}，請先停止大肥魚後重跑 ${spec.downloadCommand}`);
     }
   }
   // 全部檔案就位後才寫入來源標記
-  await writeFile(markerPath, `${ASR_MODEL_REPO}\n`, "utf8");
+  await writeFile(markerPath, `${spec.repo}\n`, "utf8");
   console.log(`[asr] 模型就緒：${dir}`);
 }
 

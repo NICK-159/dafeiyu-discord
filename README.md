@@ -91,9 +91,10 @@ cp .env.example .env
 | `VOICE_SILENCE_MS` | 語音停頓多久判定為一句話結束（毫秒，300～5000） | `1000` |
 | `VOICE_MAX_SEGMENT_SEC` | 單段收音最長秒數（5～120，僅記憶體處理不存檔） | `30` |
 | `VOICE_WAKE_WORDS` | 語音喚醒詞，逗號分隔（留空為開口直聊，例如 `大肥魚,肥魚`） | 留空（直聊） |
-| `ASR_PROVIDER` | 語音辨識來源：`sherpa`（本機 CPU，需執行 `npm run download:asr`）、`openai` 或 `none` | `sherpa` |
-| `ASR_MODEL_DIR` | 本機 SenseVoice 模型目錄 | `data/models/sense-voice` |
-| `ASR_LANGUAGE` | 辨識語言提示：`zh`、`en`、`ja`、`ko`、`yue` 或 `auto`。僅為偏好提示，設 `zh` 時整句日文／英文通常仍會照原語言輸出；`auto` 對很短的句子較容易誤判語言，同一句內混講仍不可靠 | `zh` |
+| `ASR_PROVIDER` | 語音辨識來源：`sherpa`（本機 CPU SenseVoice，需執行 `npm run download:asr`）、`sherpa-qwen3`（本機 CPU Qwen3-ASR 0.6B，較準但較慢，需執行 `npm run download:asr:qwen3`，見下方「語音辨識模型取捨」）、`openai` 或 `none` | `sherpa` |
+| `ASR_MODEL_DIR` | 本機 SenseVoice 模型目錄（`ASR_PROVIDER=sherpa`） | `data/models/sense-voice` |
+| `ASR_QWEN3_MODEL_DIR` | 本機 Qwen3-ASR 模型目錄（`ASR_PROVIDER=sherpa-qwen3`） | `data/models/qwen3-asr-0.6b` |
+| `ASR_LANGUAGE` | 辨識語言提示：`zh`、`en`、`ja`、`ko`、`yue` 或 `auto`。僅為偏好提示，設 `zh` 時整句日文／英文通常仍會照原語言輸出；`auto` 對很短的句子較容易誤判語言，同一句內混講仍不可靠。`sherpa-qwen3` 另接受其他 Qwen3-ASR 語言代碼（如 `fr`、`de`）或英文全名，建議用 `auto` 讓模型自行判斷中英日 | `zh`（`sherpa-qwen3` 為 `auto`） |
 | `ASR_THREADS` | 本機 CPU 辨識執行緒數（1～16） | `4` |
 | `ASR_API_URL` / `ASR_MODEL` / `ASR_API_KEY` | `ASR_PROVIDER=openai` 時的轉錄端點、模型與選填金鑰 | 無 |
 | `TTS_PROVIDER` | 語音合成來源：`edge`、`openai`、`fish-rvc`（本機常駐 Fish Speech + RVC 多語聲線）或 `none` | `edge` |
@@ -333,6 +334,32 @@ npm run download:asr
 ```
 
 下載本機 CPU 語音辨識模型（通用版 SenseVoice INT8，來源為 Hugging Face `csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`，約 228 MB）到 `ASR_MODEL_DIR`。使用預設 `ASR_PROVIDER=sherpa` 時需執行一次。模型目錄內會寫入 `.model-source` 來源標記；若目錄中是舊版或來源不明的模型（沒有標記或標記不符），再次執行會自動重新下載並覆蓋。升級程式後需重跑 `npm run download:asr`，否則會繼續沿用舊的粵語模型。
+
+```sh
+npm run download:asr:qwen3
+```
+
+下載 Qwen3-ASR 0.6B INT8（sherpa-onnx 官方匯出版，來源為 Hugging Face `csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25`，約 940 MB）到 `ASR_QWEN3_MODEL_DIR`，供 `ASR_PROVIDER=sherpa-qwen3` 使用；同樣以 `.model-source` 標記判斷是否需要重新下載。`ASR_PROVIDER=sherpa-qwen3` 時直接執行 `npm run download:asr` 也會下載這個模型；`npm run download:asr -- sensevoice` 或 `-- qwen3` 可明確指定。
+
+#### 語音辨識模型取捨
+
+兩者都只用 CPU、不佔 GPU 顯存。下表為本機實測（i5-13600K、`ASR_THREADS=4`、sherpa-onnx-node 2.0.3，同時有其他程式佔用 CPU；每個音檔跑 5 次取中位數，僅為單機量測，並非真實 Discord 通話驗收）：
+
+| | SenseVoice Small（`sherpa`） | Qwen3-ASR 0.6B（`sherpa-qwen3`） |
+| --- | --- | --- |
+| 模型大小 | 約 228 MB | 約 940 MB |
+| 載入時間 | 約 0.9 秒 | 約 2.5 秒 |
+| 記憶體（行程 RSS） | 約 0.4 GB | 約 1.5 GB |
+| 約 1.5 秒短句 | 約 0.04 秒 | 約 0.4～0.5 秒 |
+| 5.6 秒中文 | 約 0.11 秒 | 約 0.8～1.1 秒 |
+| 7.2 秒日文／英文 | 約 0.14～0.17 秒 | 約 1.0～1.6 秒 |
+| 20 秒 | 約 0.4 秒 | 約 3.1～3.4 秒 |
+
+- Qwen3-ASR 在測試音檔上的辨識錯字較少，且同一段音訊中先後出現中、英、日三種語言時都能各自轉寫；SenseVoice 在同樣的混合音檔會漏掉整段英文。
+- Qwen3-ASR 每句大約多出 0.4～1.5 秒延遲（與句長成正比），記憶體多約 1 GB；`ASR_THREADS` 從 4 調到 8 沒有變快。
+- Qwen3-ASR 自帶標點；中文輸出可能簡體、繁體混雜，會由既有的簡轉繁流程統一為繁體。
+- Qwen3-ASR 單段音訊約 30 秒內可完整轉寫，更長的片段尾端可能被截斷（`VOICE_MAX_SEGMENT_SEC` 預設 30 即在範圍內）。
+- 切換方式：執行 `npm run download:asr:qwen3` 後，在 `.env` 設 `ASR_PROVIDER=sherpa-qwen3`、`ASR_LANGUAGE=auto`，重新啟動即可；改回 `ASR_PROVIDER=sherpa`、`ASR_LANGUAGE=zh` 即恢復 SenseVoice。
 
 ```sh
 npm run reset:extract

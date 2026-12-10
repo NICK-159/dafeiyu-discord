@@ -2,6 +2,7 @@ import { access } from "node:fs/promises";
 import path from "node:path";
 import { createRequire } from "node:module";
 import type { AsrConfig } from "../config.js";
+import { ASR_MODEL_SPECS, toQwen3AsrLanguage } from "./asr-model.js";
 
 export interface AsrProvider {
   readonly name: string;
@@ -78,6 +79,7 @@ export function cleanTranscriptText(raw: string): string {
 
 interface SherpaOfflineStream {
   acceptWaveform(obj: { sampleRate: number; samples: Float32Array }): void;
+  setOption(key: string, value: string): void;
 }
 
 interface SherpaOfflineRecognizer {
@@ -91,7 +93,7 @@ interface SherpaModule {
   };
 }
 
-export interface SherpaSenseVoiceOptions {
+export interface SherpaOfflineAsrOptions {
   modelDir: string;
   language?: string;
   numThreads?: number;
@@ -99,16 +101,25 @@ export interface SherpaSenseVoiceOptions {
 }
 
 /**
- * 本機 CPU 離線中文／多語辨識（sherpa-onnx-node + 通用版 SenseVoice INT8，不佔 GPU 顯存）。
- * 啟用 useInverseTextNormalization 後輸出含標點與數字正規化；language 可為 zh／en／ja／ko／yue／auto。
+ * sherpa-onnx-node 離線辨識的共用流程：靜音過濾、降採樣、延遲載入模型、序列化推論與文字後處理。
+ * 子類別只需提供模型檔清單、modelConfig 與（選用的）每段音訊串流選項。
  */
-export class SherpaSenseVoiceAsrProvider implements AsrProvider {
-  readonly name = "sherpa-sensevoice";
+abstract class SherpaOfflineAsrProvider implements AsrProvider {
+  abstract readonly name: string;
   private recognizerPromise: Promise<SherpaOfflineRecognizer> | null = null;
   /** 內部序列佇列：多人同時結束說話時避免多個 CPU ONNX 推論並發搶執行緒。 */
   private decodeTail: Promise<void> = Promise.resolve();
 
-  constructor(private readonly options: SherpaSenseVoiceOptions) {}
+  constructor(protected readonly options: SherpaOfflineAsrOptions) {}
+
+  /** 載入前必須存在的檔案或目錄（相對於 modelDir）。 */
+  protected abstract requiredPaths(): readonly string[];
+  /** 找不到模型檔時提示使用者執行的下載指令。 */
+  protected abstract downloadCommand(): string;
+  /** sherpa-onnx 的 modelConfig 中與模型相關的部分（numThreads／provider／debug 由共用流程補上）。 */
+  protected abstract buildModelConfig(resolve: (relativePath: string) => string): Record<string, unknown>;
+  /** 每段音訊解碼前設定串流選項（例如 Qwen3-ASR 的語言提示）；預設不做事。 */
+  protected configureStream(_stream: SherpaOfflineStream): void {}
 
   private runSerialized<T>(task: () => Promise<T>): Promise<T> {
     const result = this.decodeTail.then(task, task);
@@ -130,13 +141,12 @@ export class SherpaSenseVoiceAsrProvider implements AsrProvider {
   }
 
   private async loadRecognizer(): Promise<SherpaOfflineRecognizer> {
-    const modelPath = path.join(this.options.modelDir, "model.int8.onnx");
-    const tokensPath = path.join(this.options.modelDir, "tokens.txt");
+    const resolve = (relativePath: string): string => path.join(this.options.modelDir, relativePath);
     try {
-      await Promise.all([access(modelPath), access(tokensPath)]);
+      await Promise.all(this.requiredPaths().map((relativePath) => access(resolve(relativePath))));
     } catch {
       throw new Error(
-        `找不到本機語音辨識模型檔（${this.options.modelDir}），請先執行 npm run download:asr 下載`,
+        `找不到本機語音辨識模型檔（${this.options.modelDir}），請先執行 ${this.downloadCommand()} 下載`,
       );
     }
 
@@ -145,13 +155,7 @@ export class SherpaSenseVoiceAsrProvider implements AsrProvider {
     return sherpa.OfflineRecognizer.createAsync({
       featConfig: { sampleRate: 16000, featureDim: 80 },
       modelConfig: {
-        senseVoice: {
-          model: modelPath,
-          language: this.options.language ?? "zh",
-          // sherpa-onnx-node 的欄位名稱是 useInverseTextNormalization（寫成 useItn 會被忽略，不輸出標點與數字正規化）
-          useInverseTextNormalization: 1,
-        },
-        tokens: tokensPath,
+        ...this.buildModelConfig(resolve),
         numThreads: this.options.numThreads ?? 4,
         provider: "cpu",
         debug: 0,
@@ -166,11 +170,92 @@ export class SherpaSenseVoiceAsrProvider implements AsrProvider {
     return this.runSerialized(async () => {
       const recognizer = await this.getRecognizer();
       const stream = recognizer.createStream();
+      this.configureStream(stream);
       stream.acceptWaveform({ sampleRate: 16000, samples });
       const result = await recognizer.decodeAsync(stream);
       const cleaned = cleanTranscriptText(result.text ?? "");
       return this.options.formatText && cleaned ? this.options.formatText(cleaned) : cleaned;
     });
+  }
+}
+
+export type SherpaSenseVoiceOptions = SherpaOfflineAsrOptions;
+
+/**
+ * 本機 CPU 離線中文／多語辨識（sherpa-onnx-node + 通用版 SenseVoice INT8，不佔 GPU 顯存）。
+ * 啟用 useInverseTextNormalization 後輸出含標點與數字正規化；language 可為 zh／en／ja／ko／yue／auto。
+ */
+export class SherpaSenseVoiceAsrProvider extends SherpaOfflineAsrProvider {
+  readonly name = "sherpa-sensevoice";
+
+  protected requiredPaths(): readonly string[] {
+    return ASR_MODEL_SPECS.sensevoice.files;
+  }
+
+  protected downloadCommand(): string {
+    return ASR_MODEL_SPECS.sensevoice.downloadCommand;
+  }
+
+  protected buildModelConfig(resolve: (relativePath: string) => string): Record<string, unknown> {
+    return {
+      senseVoice: {
+        model: resolve("model.int8.onnx"),
+        language: this.options.language ?? "zh",
+        // sherpa-onnx-node 的欄位名稱是 useInverseTextNormalization（寫成 useItn 會被忽略，不輸出標點與數字正規化）
+        useInverseTextNormalization: 1,
+      },
+      tokens: resolve("tokens.txt"),
+    };
+  }
+}
+
+export type SherpaQwen3Options = SherpaOfflineAsrOptions;
+
+/** 單段最多生成的 token 數與總長度上限：sherpa-onnx 預設 128／512 在約 30 秒以上的音訊會被截斷。 */
+const QWEN3_MAX_NEW_TOKENS = 256;
+const QWEN3_MAX_TOTAL_LEN = 1024;
+
+/**
+ * 本機 CPU Qwen3-ASR 0.6B INT8（sherpa-onnx-node，不佔 GPU 顯存）。
+ * 比 SenseVoice 準、自帶標點，但為自迴歸解碼，延遲與記憶體用量都高出許多。
+ * 欄位名稱以 sherpa-onnx 原生 addon（non-streaming-asr.cc 的 qwen3Asr）為準；
+ * 語言不在 modelConfig 內，而是每段音訊以 stream.setOption("language", 英文全名) 指定，不設即自動偵測。
+ * 中文輸出可能簡繁混雜，交由 formatText（簡轉繁）統一。
+ */
+export class SherpaQwen3AsrProvider extends SherpaOfflineAsrProvider {
+  readonly name = "sherpa-qwen3-asr";
+  private readonly qwen3Language: string | undefined;
+
+  constructor(options: SherpaQwen3Options) {
+    super(options);
+    this.qwen3Language = toQwen3AsrLanguage(options.language);
+  }
+
+  protected requiredPaths(): readonly string[] {
+    return ASR_MODEL_SPECS.qwen3.files;
+  }
+
+  protected downloadCommand(): string {
+    return ASR_MODEL_SPECS.qwen3.downloadCommand;
+  }
+
+  protected buildModelConfig(resolve: (relativePath: string) => string): Record<string, unknown> {
+    return {
+      qwen3Asr: {
+        convFrontend: resolve("conv_frontend.onnx"),
+        encoder: resolve("encoder.int8.onnx"),
+        decoder: resolve("decoder.int8.onnx"),
+        tokenizer: resolve("tokenizer"),
+        maxNewTokens: QWEN3_MAX_NEW_TOKENS,
+        maxTotalLen: QWEN3_MAX_TOTAL_LEN,
+        hotwords: "",
+      },
+      tokens: "",
+    };
+  }
+
+  protected override configureStream(stream: SherpaOfflineStream): void {
+    if (this.qwen3Language) stream.setOption("language", this.qwen3Language);
   }
 }
 
@@ -233,6 +318,14 @@ export function createAsrProvider(
   if (config.provider === "sherpa") {
     return new SherpaSenseVoiceAsrProvider({
       modelDir: config.modelDir,
+      language: config.language,
+      numThreads: config.threads,
+      ...(formatText ? { formatText } : {}),
+    });
+  }
+  if (config.provider === "sherpa-qwen3") {
+    return new SherpaQwen3AsrProvider({
+      modelDir: config.qwen3ModelDir,
       language: config.language,
       numThreads: config.threads,
       ...(formatText ? { formatText } : {}),

@@ -20,6 +20,7 @@
     "reset:extract": "node --disable-warning=ExperimentalWarning --import tsx src/memory/db-reset.ts extract",
     "reset:db": "node --disable-warning=ExperimentalWarning --import tsx src/memory/db-reset.ts db",
     "download:asr": "node --disable-warning=ExperimentalWarning --import tsx src/voice/download-asr.ts",
+    "download:asr:qwen3": "node --disable-warning=ExperimentalWarning --import tsx src/voice/download-asr.ts qwen3",
     "download:activity": "node --disable-warning=ExperimentalWarning --import tsx src/activity/download-vendor.ts",
     "test": "node --disable-warning=ExperimentalWarning --import tsx --test test/*.test.ts"
   },

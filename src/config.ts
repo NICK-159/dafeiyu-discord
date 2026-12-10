@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
+import { toQwen3AsrLanguage } from "./voice/asr-model.js";
 
 /** 專案根目錄：src/ 與 dist/ 皆位於根目錄下一層，因此 tsx 與 build 後行為一致，且不依賴 cwd。 */
 export const PROJECT_ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -74,12 +75,15 @@ export interface VisionConfig {
   downloadTimeoutMs: number;
 }
 
-export type AsrProviderKind = "sherpa" | "openai" | "none";
+export type AsrProviderKind = "sherpa" | "sherpa-qwen3" | "openai" | "none";
 export type TtsProviderKind = "edge" | "openai" | "fish-rvc" | "none";
 
 export interface AsrConfig {
   provider: AsrProviderKind;
+  /** ASR_PROVIDER=sherpa 的 SenseVoice 模型目錄。 */
   modelDir: string;
+  /** ASR_PROVIDER=sherpa-qwen3 的 Qwen3-ASR 模型目錄。 */
+  qwen3ModelDir: string;
   language: string;
   threads: number;
   apiUrl: string | undefined;
@@ -367,8 +371,17 @@ function loadVoiceConfig(env: Env): VoiceConfig {
     .filter(Boolean);
 
   const rawAsr = (env.ASR_PROVIDER?.trim().toLowerCase() || "sherpa") as string;
-  if (rawAsr !== "sherpa" && rawAsr !== "openai" && rawAsr !== "none") {
-    throw new ConfigError("ASR_PROVIDER 只支援 sherpa、openai 或 none");
+  if (rawAsr !== "sherpa" && rawAsr !== "sherpa-qwen3" && rawAsr !== "openai" && rawAsr !== "none") {
+    throw new ConfigError("ASR_PROVIDER 只支援 sherpa、sherpa-qwen3、openai 或 none");
+  }
+  // Qwen3-ASR 會自動偵測語言，未設定時不指定；其他來源維持預設 zh
+  const asrLanguage = env.ASR_LANGUAGE?.trim() || (rawAsr === "sherpa-qwen3" ? "auto" : "zh");
+  if (rawAsr === "sherpa-qwen3") {
+    try {
+      toQwen3AsrLanguage(asrLanguage);
+    } catch (error) {
+      throw new ConfigError(`ASR_LANGUAGE 設定錯誤：${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   const asrApiUrlRaw = env.ASR_API_URL?.trim();
   const asrModel = env.ASR_MODEL?.trim();
@@ -495,7 +508,8 @@ function loadVoiceConfig(env: Env): VoiceConfig {
     asr: {
       provider: rawAsr,
       modelDir: resolvePersonaPath(env.ASR_MODEL_DIR?.trim() || "data/models/sense-voice"),
-      language: env.ASR_LANGUAGE?.trim() || "zh",
+      qwen3ModelDir: resolvePersonaPath(env.ASR_QWEN3_MODEL_DIR?.trim() || "data/models/qwen3-asr-0.6b"),
+      language: asrLanguage,
       threads: readInt(env, "ASR_THREADS", 4, 1, 16),
       apiUrl: asrApiUrl,
       model: asrModel || undefined,

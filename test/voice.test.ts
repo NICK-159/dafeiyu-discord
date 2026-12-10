@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { MessageFlags, type VoiceBasedChannel } from "discord.js";
 import {
   OpenAiAsrProvider,
+  SherpaQwen3AsrProvider,
+  SherpaSenseVoiceAsrProvider,
   cleanTranscriptText,
+  createAsrProvider,
   downsample48kStereoTo16kMonoFloat32,
   encodePcm16kMonoWav,
   isSilenceOrNoise,
@@ -12,7 +17,12 @@ import {
   ASR_MODEL_BASE_URL,
   ASR_MODEL_FILES,
   ASR_MODEL_REPO,
+  ASR_MODEL_SPECS,
+  QWEN3_ASR_MODEL_FILES,
+  QWEN3_ASR_MODEL_REPO,
   planAsrModelDownload,
+  selectAsrModelSpec,
+  toQwen3AsrLanguage,
 } from "../src/voice/asr-model.js";
 import { ChatEngine, type Replier } from "../src/core/chat.js";
 import type { ChatMessage } from "../src/core/llm.js";
@@ -281,6 +291,118 @@ test("loadAppConfig 驗證語音傳輸、ASR 與 TTS 設定", () => {
     () => loadAppConfig({ ...BASE_ENV, VOICE_ENABLED: "true", TTS_PROVIDER: "openai" }),
     ConfigError,
   );
+});
+
+test("loadAppConfig 解析 ASR_PROVIDER=sherpa-qwen3 與其模型目錄、語言預設", () => {
+  const def = loadAppConfig(BASE_ENV);
+  assert.equal(def.voice.asr.language, "zh");
+  assert.equal(path.basename(def.voice.asr.modelDir), "sense-voice");
+  assert.equal(path.basename(def.voice.asr.qwen3ModelDir), "qwen3-asr-0.6b");
+
+  const qwen3 = loadAppConfig({ ...BASE_ENV, ASR_PROVIDER: "Sherpa-Qwen3" });
+  assert.equal(qwen3.voice.asr.provider, "sherpa-qwen3");
+  assert.equal(qwen3.voice.asr.language, "auto", "Qwen3 未設定語言時應自動偵測");
+  assert.equal(qwen3.voice.asr.threads, 4);
+
+  const custom = loadAppConfig({
+    ...BASE_ENV,
+    ASR_PROVIDER: "sherpa-qwen3",
+    ASR_LANGUAGE: "ja",
+    ASR_THREADS: "6",
+    ASR_QWEN3_MODEL_DIR: "data/models/my-qwen3",
+  });
+  assert.equal(custom.voice.asr.language, "ja");
+  assert.equal(custom.voice.asr.threads, 6);
+  assert.equal(path.basename(custom.voice.asr.qwen3ModelDir), "my-qwen3");
+
+  assert.throws(
+    () => loadAppConfig({ ...BASE_ENV, ASR_PROVIDER: "sherpa-qwen3", ASR_LANGUAGE: "klingon" }),
+    ConfigError,
+  );
+  // SenseVoice 不套用 Qwen3 的語言檢查
+  assert.equal(loadAppConfig({ ...BASE_ENV, ASR_LANGUAGE: "klingon" }).voice.asr.language, "klingon");
+});
+
+test("toQwen3AsrLanguage 將語言代碼對映為 Qwen3-ASR 的英文全名，auto 表示不指定", () => {
+  assert.equal(toQwen3AsrLanguage(undefined), undefined);
+  assert.equal(toQwen3AsrLanguage(""), undefined);
+  assert.equal(toQwen3AsrLanguage(" AUTO "), undefined);
+  assert.equal(toQwen3AsrLanguage("zh"), "Chinese");
+  assert.equal(toQwen3AsrLanguage("EN"), "English");
+  assert.equal(toQwen3AsrLanguage("ja"), "Japanese");
+  assert.equal(toQwen3AsrLanguage("ko"), "Korean");
+  assert.equal(toQwen3AsrLanguage("yue"), "Cantonese");
+  assert.equal(toQwen3AsrLanguage("japanese"), "Japanese");
+  assert.throws(() => toQwen3AsrLanguage("klingon"), /不支援語言/);
+});
+
+test("selectAsrModelSpec 依命令列參數或 ASR_PROVIDER 決定下載的模型", () => {
+  assert.equal(selectAsrModelSpec(undefined, undefined).id, "sensevoice");
+  assert.equal(selectAsrModelSpec(undefined, "sherpa").id, "sensevoice");
+  assert.equal(selectAsrModelSpec(undefined, "openai").id, "sensevoice");
+  assert.equal(selectAsrModelSpec(undefined, " Sherpa-Qwen3 ").id, "qwen3");
+  assert.equal(selectAsrModelSpec("qwen3", "sherpa").id, "qwen3", "命令列參數優先於 ASR_PROVIDER");
+  assert.equal(selectAsrModelSpec("sensevoice", "sherpa-qwen3").id, "sensevoice");
+  assert.throws(() => selectAsrModelSpec("whisper", undefined), /未知的模型名稱/);
+
+  const qwen3 = ASR_MODEL_SPECS.qwen3;
+  assert.equal(qwen3.repo, QWEN3_ASR_MODEL_REPO);
+  assert.equal(qwen3.baseUrl, `https://huggingface.co/${QWEN3_ASR_MODEL_REPO}/resolve/main`);
+  assert.equal(qwen3.dirEnv, "ASR_QWEN3_MODEL_DIR");
+  assert.equal(qwen3.defaultDir, "data/models/qwen3-asr-0.6b");
+  assert.deepEqual([...qwen3.files].sort(), [
+    "conv_frontend.onnx",
+    "decoder.int8.onnx",
+    "encoder.int8.onnx",
+    "tokenizer/merges.txt",
+    "tokenizer/tokenizer_config.json",
+    "tokenizer/vocab.json",
+  ]);
+  assert.equal(ASR_MODEL_SPECS.sensevoice.repo, ASR_MODEL_REPO);
+  assert.equal(ASR_MODEL_SPECS.sensevoice.dirEnv, "ASR_MODEL_DIR");
+
+  // 來源標記比對可套用到 Qwen3 的 repo 與檔案清單；SenseVoice 的標記不會被誤認
+  const files = [...QWEN3_ASR_MODEL_FILES];
+  assert.equal(
+    planAsrModelDownload({ marker: QWEN3_ASR_MODEL_REPO, existingFiles: files }, qwen3.repo, qwen3.files).upToDate,
+    true,
+  );
+  assert.equal(
+    planAsrModelDownload({ marker: ASR_MODEL_REPO, existingFiles: files }, qwen3.repo, qwen3.files).reason,
+    "source-mismatch",
+  );
+  assert.equal(
+    planAsrModelDownload(
+      { marker: QWEN3_ASR_MODEL_REPO, existingFiles: files.filter((name) => name !== "decoder.int8.onnx") },
+      qwen3.repo,
+      qwen3.files,
+    ).reason,
+    "missing-files",
+  );
+});
+
+test("createAsrProvider 依設定建立對應 provider，模型缺檔時提示正確的下載指令（不載入真模型）", async () => {
+  const base = loadAppConfig(BASE_ENV).voice.asr;
+  const missingDir = path.join(os.tmpdir(), "dafeiyu-asr-model-does-not-exist");
+
+  assert.equal(createAsrProvider({ ...base, provider: "none" }), null);
+
+  const senseVoice = createAsrProvider({ ...base, provider: "sherpa", modelDir: missingDir });
+  assert.ok(senseVoice instanceof SherpaSenseVoiceAsrProvider);
+  assert.equal(senseVoice.name, "sherpa-sensevoice");
+
+  const qwen3 = createAsrProvider({ ...base, provider: "sherpa-qwen3", language: "auto", qwen3ModelDir: missingDir });
+  assert.ok(qwen3 instanceof SherpaQwen3AsrProvider);
+  assert.equal(qwen3.name, "sherpa-qwen3-asr");
+
+  // 靜音在載入模型前就被過濾
+  assert.equal(await qwen3.transcribe(Buffer.alloc(PCM_BYTES_PER_SECOND)), "");
+
+  const tone = generateTestTonePcm(300, 0.2);
+  await assert.rejects(() => qwen3.transcribe(tone), /npm run download:asr:qwen3/);
+  await assert.rejects(() => senseVoice.transcribe(tone), /npm run download:asr 下載/);
+
+  assert.throws(() => new SherpaQwen3AsrProvider({ modelDir: missingDir, language: "klingon" }), /不支援語言/);
 });
 
 test("ASR 純函式：降採樣、靜音過濾、WAV 封裝與標籤清理", () => {
