@@ -45,6 +45,8 @@ test("CLI 在管線結束後仍完成多輪回覆，且不對已關閉的 readli
       assert.equal(received.length, 2);
       assert.match(stdout, /測試回覆1/);
       assert.match(stdout, /測試回覆2/);
+      // 終端機模式不安裝 log 時間前綴
+      assert.doesNotMatch(stdout, /^\[\d{4}-/m);
       assert.equal(stderr, "");
     } finally {
       clearTimeout(timer);

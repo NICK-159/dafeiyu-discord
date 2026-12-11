@@ -4,12 +4,20 @@ import {
   ChatEngine,
   TRANSCRIPT_BUDGET_RATIO,
   TRANSCRIPT_IDLE_TTL_MS,
+  TOOL_BUDGET_EXHAUSTED_NOTICE,
   TURN_CONTEXT_HEADER,
   type ChatEngineOptions,
   type PromptLayoutInfo,
   type ReplyContext,
 } from "../src/core/chat.js";
-import type { ChatCompleter, LlmMessage, LlmTokenUsage, LlmTurn, ToolDefinition } from "../src/core/llm.js";
+import {
+  LlmError,
+  type ChatCompleter,
+  type LlmMessage,
+  type LlmTokenUsage,
+  type LlmTurn,
+  type ToolDefinition,
+} from "../src/core/llm.js";
 import { estimateMessageTokens } from "../src/core/text.js";
 import { prepareFetchedHistory, type HistoryMessageInput } from "../src/discord/discord.js";
 import { PROMPT_CACHE_FETCH_LIMIT } from "../src/discord/reply-context.js";
@@ -243,7 +251,7 @@ test("逐字稿追加：分段送出的回覆不會再以頻道訊息重複出�
   assert.equal(countOf(calls[2]!, "第二段"), 0);
 });
 
-test("逐字稿追加：工具兩輪＋強制輪之後，下一輪以前一輪最後送出的陣列（含工具往返）為開頭", async () => {
+test("逐字稿追加：工具兩輪＋強制輪之後，下一輪以前一輪最後送出的陣列（含工具往返與額度提示）為開頭", async () => {
   const seen: Array<{ messages: LlmMessage[]; hasTools: boolean }> = [];
   const completer: ChatCompleter = {
     async complete() {
@@ -268,9 +276,14 @@ test("逐字稿追加：工具兩輪＋強制輪之後，下一輪以前一輪�
 
   const first = await ask(engine, channel, "小明", "現在幾點");
   assert.equal(first, "回覆3");
-  assert.deepEqual(seen.map((call) => call.hasTools), [true, true, false]);
+  // 強制輪仍附帶 tools：端點把工具清單渲染在 prompt 開頭，拿掉就接不上快取
+  assert.deepEqual(seen.map((call) => call.hasTools), [true, true, true]);
   const lastSent = seen[2]!.messages;
   assert.equal(lastSent.filter((message) => message.role === "tool").length, 2);
+  // 強制輪是前一次請求的逐字延伸：工具往返之後只多一則額度提示
+  assert.deepStrictEqual(lastSent.slice(0, seen[1]!.messages.length), seen[1]!.messages);
+  assert.deepStrictEqual(lastSent.at(-1), NOTICE_MESSAGE);
+  assert.equal(countOf(lastSent, TOOL_BUDGET_EXHAUSTED_NOTICE), 1);
 
   const second = await ask(engine, channel, "小美", "謝啦");
   assert.equal(second, "回覆4");
@@ -286,6 +299,270 @@ test("逐字稿追加：工具兩輪＋強制輪之後，下一輪以前一輪�
   await ask(engine, channel, "小明", "不客氣");
   assert.deepStrictEqual(seen[4]!.messages.slice(0, next.length), next);
   assert.deepStrictEqual(seen[4]!.messages[next.length], { role: "assistant", content: "回覆4" });
+  // 提示只留下當輪那一則，之後的請求照常附帶 tools
+  assert.equal(countOf(seen[4]!.messages, TOOL_BUDGET_EXHAUSTED_NOTICE), 1);
+  assert.deepEqual(seen.map((call) => call.hasTools), [true, true, true, true, true]);
+});
+
+const NOTICE_MESSAGE: LlmMessage = { role: "user", content: TOOL_BUDGET_EXHAUSTED_NOTICE };
+
+interface ToolCallRecord {
+  messages: LlmMessage[];
+  hasTools: boolean;
+}
+
+/** 錄製用的工具模型：handler 依第幾次請求決定回傳工具呼叫、文字或丟出錯誤。 */
+function toolRecorder(handler: (n: number, hasTools: boolean) => LlmTurn): {
+  seen: ToolCallRecord[];
+  completer: ChatCompleter;
+} {
+  const seen: ToolCallRecord[] = [];
+  return {
+    seen,
+    completer: {
+      async complete() {
+        throw new Error("有工具時應走 completeWithTools");
+      },
+      async completeWithTools(messages: readonly LlmMessage[], tools?: readonly ToolDefinition[]): Promise<LlmTurn> {
+        const hasTools = Boolean(tools?.length);
+        seen.push({ messages: structuredClone(messages) as LlmMessage[], hasTools });
+        return handler(seen.length, hasTools);
+      },
+    },
+  };
+}
+
+const lookupCall = (id: string, content: string | null = null): LlmTurn => ({
+  type: "tool_calls",
+  content,
+  toolCalls: [{ id, name: "lookup", arguments: "{}" }],
+});
+
+/** 只有一個會計數的工具；description 可加長來放大工具定義的 token 數。 */
+function countingRegistry(description = "查資料"): { registry: ToolRegistry; executions: () => number } {
+  let executions = 0;
+  const registry = new ToolRegistry();
+  registry.register({
+    name: "lookup",
+    definition: {
+      type: "function",
+      function: { name: "lookup", description, parameters: { type: "object", properties: {} } },
+    },
+    async execute() {
+      executions += 1;
+      return "查無明確結果";
+    },
+  });
+  return { registry, executions: () => executions };
+}
+
+/** 執行期間攔下 console.warn（保險重問會輸出一行），結束後還原。 */
+async function captureWarnings<T>(run: () => Promise<T>): Promise<{ result: T; warnings: string[] }> {
+  const warnings: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => void warnings.push(args.map(String).join(" "));
+  try {
+    return { result: await run(), warnings };
+  } finally {
+    console.warn = original;
+  }
+}
+
+const hasRejectedCall = (messages: readonly LlmMessage[], id: string): boolean =>
+  messages.some(
+    (message) =>
+      (message.role === "assistant" && "tool_calls" in message && message.tool_calls.some((call) => call.id === id)) ||
+      (message.role === "tool" && message.tool_call_id === id),
+  );
+
+test("工具額度用完：強制輪仍要求工具時不執行，改以同一份內容不帶 tools 重問；下一輪照常延續", async () => {
+  // 第 3 次（強制輪）仍回工具呼叫，且同時帶了 content：兩者都不採用
+  const { seen, completer } = toolRecorder((n) =>
+    n <= 2 ? lookupCall(`t${n}`) : n === 3 ? lookupCall("t3", "我再查一下") : { type: "text", content: `回覆${n}` },
+  );
+  const { registry, executions } = countingRegistry();
+  const toolCalls: string[] = [];
+  const { engine, layouts } = makeEngine(completer, {
+    tools: registry,
+    maxToolRounds: 2,
+    onToolCall: (name) => void toolCalls.push(name),
+  });
+  const channel = new FakeChannel();
+
+  const { result: first, warnings } = await captureWarnings(() => ask(engine, channel, "小明", "幫我查一下"));
+  assert.equal(first, "回覆4");
+  assert.deepEqual(seen.map((call) => call.hasTools), [true, true, true, false]);
+  // 重問送出的內容與強制輪完全相同：含提示，不含被拒絕的那批工具呼叫
+  assert.deepStrictEqual(seen[3]!.messages, seen[2]!.messages);
+  assert.deepStrictEqual(seen[3]!.messages.at(-1), NOTICE_MESSAGE);
+  assert.equal(hasRejectedCall(seen[3]!.messages, "t3"), false);
+  assert.equal(seen[3]!.messages.some((message) => message.content === "我再查一下"), false);
+  // 被拒絕的工具呼叫沒有執行，也沒有通知 onToolCall
+  assert.equal(executions(), 2);
+  assert.deepEqual(toolCalls, ["lookup", "lookup"]);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /^\[llm\] 工具額度用完後模型仍要求工具/);
+
+  // 下一輪以重問實際送出的那份為開頭，緊接上一輪回覆；提示沒有重複，請求照常附帶 tools
+  const second = await ask(engine, channel, "小美", "謝啦");
+  assert.equal(second, "回覆5");
+  assert.deepEqual(modes(layouts), ["rebuild", "append"]);
+  const lastSent = seen[3]!.messages;
+  assert.deepStrictEqual(seen[4]!.messages.slice(0, lastSent.length), lastSent);
+  assert.deepStrictEqual(seen[4]!.messages.slice(lastSent.length), [
+    { role: "assistant", content: "回覆4" },
+    { role: "user", content: "小美：謝啦" },
+  ]);
+  assert.equal(seen[4]!.hasTools, true);
+  assert.equal(hasRejectedCall(seen[4]!.messages, "t3"), false);
+});
+
+test("工具額度用完：重問仍沒有文字時丟出可辨識的 LlmError，短期歷史與逐字稿都不寫入", async () => {
+  const missing = new LlmError("invalid_response", "模型 API 回應缺少 message.content");
+  const script = (n: number): LlmTurn => {
+    if (n <= 3) return lookupCall(`t${n}`);
+    if (n === 4) throw missing;
+    return { type: "text", content: `回覆${n}` };
+  };
+  const assertBudgetError = (error: unknown): true => {
+    assert.ok(error instanceof LlmError);
+    assert.equal(error.kind, "invalid_response");
+    assert.match(error.message, /工具額度用完/);
+    assert.equal(error.cause, missing);
+    return true;
+  };
+
+  // 快取版面：失敗那一輪不留逐字稿，下一輪整批重建
+  const cached = toolRecorder(script);
+  const { engine, layouts } = makeEngine(cached.completer, { tools: countingRegistry().registry, maxToolRounds: 2 });
+  const channel = new FakeChannel();
+  const { warnings } = await captureWarnings(async () => {
+    await assert.rejects(ask(engine, channel, "小明", "幫我查一下"), assertBudgetError);
+  });
+  assert.equal(warnings.length, 1);
+  assert.equal(cached.seen.length, 4);
+  await ask(engine, channel, "小美", "在嗎");
+  assert.deepEqual(layouts.map((info) => [info.mode, info.reason]), [
+    ["rebuild", "沒有逐字稿"],
+    ["rebuild", "沒有逐字稿"],
+  ]);
+  const rebuilt = cached.seen[4]!.messages;
+  assert.equal(countOf(rebuilt, TOOL_BUDGET_EXHAUSTED_NOTICE), 0);
+  assert.equal(rebuilt.some((message) => message.role === "tool" || "tool_calls" in message), false);
+
+  // 舊版面（短期歷史由引擎自己保存）：失敗那一輪的提問與工具往返都沒有寫入
+  const legacy = toolRecorder(script);
+  const { engine: legacyEngine } = makeEngine(legacy.completer, {
+    tools: countingRegistry().registry,
+    maxToolRounds: 2,
+    promptCacheLayout: false,
+  });
+  await captureWarnings(async () => {
+    await assert.rejects(legacyEngine.reply(CH, "幫我查一下", "小明"), assertBudgetError);
+  });
+  await legacyEngine.reply(CH, "在嗎", "小美");
+  assert.deepStrictEqual(legacy.seen[4]!.messages.slice(1), [{ role: "user", content: "小美：在嗎" }]);
+});
+
+test("工具額度用完：強制輪回空白內容也走重問；逾時等其他錯誤原樣丟出且不重問", async () => {
+  const empty = toolRecorder((n) => {
+    if (n <= 2) return lookupCall(`t${n}`);
+    if (n === 3) throw new LlmError("empty", "模型 API 回傳了空白內容");
+    return { type: "text", content: `回覆${n}` };
+  });
+  const emptyTools = countingRegistry();
+  const { engine } = makeEngine(empty.completer, { tools: emptyTools.registry, maxToolRounds: 2 });
+  const { result, warnings } = await captureWarnings(() => ask(engine, new FakeChannel(), "小明", "幫我查一下"));
+  assert.equal(result, "回覆4");
+  assert.deepEqual(empty.seen.map((call) => call.hasTools), [true, true, true, false]);
+  assert.deepStrictEqual(empty.seen[3]!.messages, empty.seen[2]!.messages);
+  assert.equal(emptyTools.executions(), 2);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /工具額度用完/);
+
+  const timeoutError = new LlmError("timeout", "模型 API 逾時");
+  const timeout = toolRecorder((n) => {
+    if (n <= 2) return lookupCall(`t${n}`);
+    throw timeoutError;
+  });
+  const { engine: timeoutEngine } = makeEngine(timeout.completer, {
+    tools: countingRegistry().registry,
+    maxToolRounds: 2,
+  });
+  const outcome = await captureWarnings(async () => {
+    await assert.rejects(ask(timeoutEngine, new FakeChannel(), "小明", "幫我查一下"), (error) => error === timeoutError);
+  });
+  assert.equal(timeout.seen.length, 3);
+  assert.equal(outcome.warnings.length, 0);
+
+  // 重問時發生的逾時同樣原樣丟出，不包成工具額度錯誤
+  const retryTimeout = toolRecorder((n) => {
+    if (n <= 3) return lookupCall(`t${n}`);
+    throw timeoutError;
+  });
+  const { engine: retryEngine } = makeEngine(retryTimeout.completer, {
+    tools: countingRegistry().registry,
+    maxToolRounds: 2,
+  });
+  await captureWarnings(async () => {
+    await assert.rejects(ask(retryEngine, new FakeChannel(), "小明", "幫我查一下"), (error) => error === timeoutError);
+  });
+  assert.equal(retryTimeout.seen.length, 4);
+});
+
+test("工具額度用完：maxToolRounds 為 1 時第二次請求就是帶 tools 與提示的強制輪", async () => {
+  const { seen, completer } = toolRecorder((n) => (n === 1 ? lookupCall("t1") : { type: "text", content: `回覆${n}` }));
+  const { registry, executions } = countingRegistry();
+  const { engine } = makeEngine(completer, { tools: registry, maxToolRounds: 1 });
+  const answer = await ask(engine, new FakeChannel(), "小明", "幫我查一下");
+  assert.equal(answer, "回覆2");
+  assert.deepEqual(seen.map((call) => call.hasTools), [true, true]);
+  assert.equal(executions(), 1);
+  const initial = seen[0]!.messages;
+  assert.deepStrictEqual(seen[1]!.messages.slice(0, initial.length), initial);
+  assert.deepStrictEqual(seen[1]!.messages.slice(initial.length), [
+    { role: "assistant", content: null, tool_calls: [{ id: "t1", type: "function", function: { name: "lookup", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "t1", content: "查無明確結果" },
+    NOTICE_MESSAGE,
+  ]);
+});
+
+test("工具額度用完：強制輪帶 tools 時扣掉工具定義的 token，不帶 tools 的重問則不扣", async () => {
+  const contextTokens = 8000;
+  const maxOutputTokens = 500;
+  const threshold = Math.floor((contextTokens - maxOutputTokens - 128) * TRANSCRIPT_BUDGET_RATIO);
+  // 把工具定義放大，讓「有沒有扣掉」足以決定下一輪是延續還是重建
+  const description = "查資料：".concat("這是一段用來放大工具定義長度的說明文字。".repeat(40));
+  const definitionTokens = countingRegistry(description).registry.estimateDefinitionsTokens();
+  assert.ok(definitionTokens >= 200, `工具定義估計 ${definitionTokens} tokens，不足以區分兩種簿記`);
+  // 端點回報的 prompt_tokens：扣掉工具定義後下一輪剛好放得下，沒扣就超過門檻。
+  // 下一輪估計 = 逐字稿 tokens + 工具定義 + 工具結果保留 256 + 新追加訊息。
+  const promptTokens = threshold - 256 - Math.floor(definitionTokens / 2);
+  const usage: LlmTokenUsage = { promptTokens, completionTokens: 5 };
+
+  const nextLayout = async (rejectForcedTurn: boolean): Promise<PromptLayoutInfo> => {
+    const finalCall = rejectForcedTurn ? 4 : 3;
+    const { seen, completer } = toolRecorder((n) =>
+      n < finalCall ? lookupCall(`t${n}`) : { type: "text", content: "好", usage },
+    );
+    const { engine, layouts } = makeEngine(completer, {
+      contextTokens,
+      maxOutputTokens,
+      tools: countingRegistry(description).registry,
+      maxToolRounds: 2,
+    });
+    const channel = new FakeChannel();
+    await captureWarnings(() => ask(engine, channel, "小明", "查"));
+    assert.deepEqual(seen.map((call) => call.hasTools), rejectForcedTurn ? [true, true, true, false] : [true, true, true]);
+    await ask(engine, channel, "小明", "嗯");
+    return layouts[1]!;
+  };
+
+  // 強制輪（帶 tools）成功：回報的用量含工具定義，扣掉後下一輪延續
+  assert.equal((await nextLayout(false)).mode, "append");
+  // 重問（不帶 tools）成功：同樣的回報值不含工具定義，不能再扣，下一輪因門檻重建
+  const afterRetry = await nextLayout(true);
+  assert.deepEqual([afterRetry.mode, afterRetry.reason], ["rebuild", "估計 token 超過門檻"]);
 });
 
 test("逐字稿追加：有圖片的那一輪整批重建且不留逐字稿，下一輪重建後 prompt 不含 base64", async () => {

@@ -22,6 +22,7 @@ import {
 } from "./discord/liveness.js";
 import { createToolsFromConfig } from "./tools/tools.js";
 import { toTraditionalTaiwan } from "./core/traditional.js";
+import { installConsoleTimestamps } from "./core/log-timestamp.js";
 
 /** LLM 專用連線池；放在模組層，讓啟動失敗的收尾也能關閉。 */
 let llmPool: KeepAliveFetch | undefined;
@@ -29,6 +30,8 @@ let llmPool: KeepAliveFetch | undefined;
 async function main(): Promise<void> {
   loadEnv();
   const cliMode = process.argv.slice(2).includes("--cli");
+  // bot 模式的 log 每行開頭加上本地時間；終端機互動模式的輸出是對話畫面，不加。
+  if (!cliMode) installConsoleTimestamps();
 
   const config = loadAppConfig();
   const persona = await loadPersona(config.personaPath);

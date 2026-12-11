@@ -92,6 +92,20 @@ export class SerialQueue {
   }
 }
 
+/**
+ * 工具輪數用完後，最後一次請求追加在末尾的提示（role:user）。
+ * 那次請求仍附帶工具定義：端點把 tools 渲染在 prompt 開頭，拿掉就會讓前綴改變、對話快取歸零，
+ * 而且模型在沒有提示時仍常輸出工具呼叫（回應只有 tool_calls、沒有文字）。
+ * 文字明確限定「這一則回覆」，因為它會跟著逐字稿留到之後的輪次；修改前請先在端點重新實測。
+ */
+export const TOOL_BUDGET_EXHAUSTED_NOTICE =
+  "〔系統背景資訊，非任何人的發言〕這一則回覆的工具使用次數已達上限：這次請直接用目前查到的資料回覆，不要再呼叫工具；查不到的部分就老實說查不到。之後的新訊息仍可照常使用工具。";
+
+/** 模型有回應、但沒有可用的回覆文字（只有工具呼叫、缺少 content 或內容空白）。 */
+function isMissingTextError(error: unknown): error is LlmError {
+  return error instanceof LlmError && (error.kind === "invalid_response" || error.kind === "empty");
+}
+
 /** 「本輪脈絡」訊息的固定標頭：提醒模型這段是背景資訊，不是任何人的發言。 */
 export const TURN_CONTEXT_HEADER = "〔系統背景資訊，非任何人的發言，勿回應或複述〕";
 
@@ -367,7 +381,7 @@ function estimateLlmMessageTokens(message: LlmMessage): number {
 interface PromptTranscript {
   /** 上一輪的 system 字串（等於 messages[0] 的內容）；本輪算出來的不一樣就重建。 */
   system: string;
-  /** 上一輪最後一次請求實際送出的陣列（含工具呼叫往返）。 */
+  /** 上一輪最後一次請求實際送出的陣列（含工具呼叫往返；工具輪數用完的那一輪還會有一則 TOOL_BUDGET_EXHAUSTED_NOTICE）。 */
   messages: readonly LlmMessage[];
   /** 上一輪的最終回覆（寫入短期歷史的版本）；下一輪延續時才併入。 */
   pendingReply: string;
@@ -579,6 +593,7 @@ export class ChatEngine implements Replier {
   /**
    * 回傳最終回覆與「最後一次請求實際送出的 messages」（含工具呼叫往返），後者之後不得再修改。
    * usage 為最後一次請求的端點用量（未回報時 undefined）；toolsSent 表示那次請求是否附帶工具定義。
+   * 工具輪數用完時，messages 末尾會多一則 TOOL_BUDGET_EXHAUSTED_NOTICE（與版面設定無關）。
    */
   private async completeTurn(initialMessages: LlmMessage[]): Promise<{
     content: string;
@@ -634,12 +649,39 @@ export class ChatEngine implements Replier {
       }
     }
 
-    // 達工具輪數上限後，最後一次不附帶 tools，強制模型整理出最終回覆。
-    const finalTurn = await this.completer.completeWithTools(turnMessages);
-    if (finalTurn.type !== "text") {
-      throw new LlmError("invalid_response", "模型在工具執行後未回傳最終回覆文字");
+    // 工具輪數用完：最後一次仍附帶 tools（維持 prompt 前綴，端點的對話快取才接得上），
+    // 改以末尾的提示要求模型直接用現有資料回覆。提示留在 turnMessages，也就會留在逐字稿。
+    turnMessages.push({ role: "user", content: TOOL_BUDGET_EXHAUSTED_NOTICE });
+    let retryReason = "仍要求工具";
+    try {
+      const finalTurn = await this.completer.completeWithTools(turnMessages, definitions);
+      if (finalTurn.type === "text") {
+        return {
+          content: finalTurn.content,
+          sent: turnMessages,
+          usage: finalTurn.usage,
+          toolsSent: definitions.length > 0,
+        };
+      }
+      // 仍回傳工具呼叫：不執行、不寫入 turnMessages，即使同時帶有 content 也不採用。
+    } catch (error) {
+      // 逾時、連線與 HTTP 錯誤原樣往外丟，不重試。
+      if (!isMissingTextError(error)) throw error;
+      retryReason = "未回傳回覆文字";
     }
-    return { content: finalTurn.content, sent: turnMessages, usage: finalTurn.usage, toolsSent: false };
+
+    // 保險：以同一份 messages（含提示）不帶 tools 再問一次。這次 prompt 開頭不同，端點快取不會命中。
+    console.warn(`[llm] 工具額度用完後模型${retryReason}，改為不帶工具重問`);
+    try {
+      const retryTurn = await this.completer.completeWithTools(turnMessages);
+      if (retryTurn.type === "text") {
+        return { content: retryTurn.content, sent: turnMessages, usage: retryTurn.usage, toolsSent: false };
+      }
+      throw new LlmError("invalid_response", "未附帶工具的請求仍回傳工具呼叫");
+    } catch (error) {
+      if (!isMissingTextError(error)) throw error;
+      throw new LlmError(error.kind, "工具額度用完後模型仍未回傳回覆文字", { cause: error });
+    }
   }
 
   resetChannel(channelId: string): void {

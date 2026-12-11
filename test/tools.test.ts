@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ChatEngine } from "../src/core/chat.js";
+import { ChatEngine, TOOL_BUDGET_EXHAUSTED_NOTICE } from "../src/core/chat.js";
 import { ConfigError, loadAppConfig } from "../src/config.js";
 import {
   ChatCompletionsClient,
@@ -314,9 +314,11 @@ test("ChatEngine 完成兩輪工具往返且只在短期歷史保留最終問答
   assert.equal(seenCalls.length, 3);
   assert.equal(seenCalls[0]?.hasTools, true);
   assert.equal(seenCalls[1]?.hasTools, true);
-  // 第 3 次達 maxToolRounds 上限，不附帶 tools 強制輸出回覆
-  assert.equal(seenCalls[2]?.hasTools, false);
+  // 第 3 次達 maxToolRounds 上限：仍附帶 tools（維持 prompt 開頭），改以末尾的提示要求直接回覆
+  assert.equal(seenCalls[2]?.hasTools, true);
   const lastMsgs = seenCalls[2]?.messages ?? [];
+  assert.deepStrictEqual(lastMsgs.at(-1), { role: "user", content: TOOL_BUDGET_EXHAUSTED_NOTICE });
+  assert.equal(lastMsgs.filter((m) => m.content === TOOL_BUDGET_EXHAUSTED_NOTICE).length, 1);
   assert.ok(lastMsgs.some((m) => m.role === "tool" && m.tool_call_id === "t1"));
   assert.ok(lastMsgs.some((m) => m.role === "tool" && m.tool_call_id === "t2"));
 
@@ -325,6 +327,8 @@ test("ChatEngine 完成兩輪工具往返且只在短期歷史保留最終問答
   await engine.reply("ch1", "還有嗎", "阿明");
   const nextRoundMsgs = seenCalls[3]?.messages ?? [];
   assert.ok(!nextRoundMsgs.some((m) => m.role === "tool"));
+  // 舊版面每輪重組：工具額度提示只存在於當輪送出的內容，不會進短期歷史
+  assert.ok(!nextRoundMsgs.some((m) => m.content === TOOL_BUDGET_EXHAUSTED_NOTICE));
   assert.ok(nextRoundMsgs.some((m) => m.role === "assistant" && m.content === firstReply));
   assert.equal(nextRoundMsgs.filter((m) => m.role === "assistant" && m.content === firstReply).length, 1);
 });
