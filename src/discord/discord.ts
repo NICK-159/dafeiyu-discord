@@ -31,7 +31,7 @@ import {
 } from "./liveness.js";
 import { MemoryError } from "../memory/memory-errors.js";
 import type { MemoryStore } from "../memory/memory.js";
-import type { RagQueryPlan } from "../memory/rag.js";
+import type { PlanRagFn } from "../memory/rag.js";
 import { formatPersonalMemoryReference, sanitizeMentions, splitMessage } from "../core/text.js";
 import {
   collectDiscordImages,
@@ -827,11 +827,7 @@ export interface DiscordBotOptions {
   archiveStore?: ChannelArchiveStore | null;
   archiveMaxBackfill?: number;
   /** 由 LLM 決定是否查詢頻道歷史與點名成員的公開記憶。 */
-  planRag?: (
-    speaker: string,
-    userText: string,
-    recentHistory: readonly ChatMessage[],
-  ) => Promise<RagQueryPlan>;
+  planRag?: PlanRagFn;
   /** 圖片理解設定（共用同一文字模型；未設定或 enabled=false 時不讀取圖片）。 */
   vision?: VisionConfig;
   /** 正式 Bot 語音控制器（未設定時不啟用語音指令與語音事件）。 */
@@ -1269,6 +1265,10 @@ async function handleMessage(
     baseText,
     isMemoryChannel,
     historyOverride,
+    // RAG 查詢判斷延續上一輪請求所需的欄位（讀不到頻道訊息或舊版面時為空，判斷退回單次請求）。
+    historyEntries: historyFields.historyEntries,
+    triggerId: historyFields.triggerId,
+    transcriptEpoch,
     excludeIds,
     appendSections: () => [
       {

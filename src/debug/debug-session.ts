@@ -16,7 +16,7 @@ import {
   type TextReplyContext,
 } from "../discord/reply-context.js";
 import type { SequencedArchivedMessage } from "../memory/archive.js";
-import { planRagLookup } from "../memory/rag.js";
+import { createRagPlanner, ragPlannerTokenLimit, type RagPlanner } from "../memory/rag.js";
 import type { ToolRegistry } from "../tools/tools.js";
 import {
   createRecordingCompleter,
@@ -101,6 +101,7 @@ export class DebugChatSession {
   readonly tracker: LivenessTracker;
   private readonly engine: ChatEngine;
   private readonly auxCompleter: ChatCompleter;
+  private readonly ragPlanner: RagPlanner;
   private readonly sources: ReadOnlyDebugSources;
   private readonly options: DebugSessionOptions;
   private calls: RecordedLlmCall[] = [];
@@ -159,6 +160,15 @@ export class DebugChatSession {
       onPromptLayout: (info) => {
         this.lastLayout = info;
       },
+      ...(options.now ? { now: options.now } : {}),
+    });
+    // 比照正式流程：RAG 查詢規劃走輔助模型並排入同一條序列佇列；快取版面下延續上一輪的判斷請求。
+    this.ragPlanner = createRagPlanner({
+      completer: this.auxCompleter,
+      enabled: options.promptCacheLayout ?? true,
+      runInQueue: (task) => this.engine.enqueue(task),
+      getEpoch: () => this.engine.getTranscriptEpoch(),
+      maxTokens: ragPlannerTokenLimit(options.contextTokens, options.maxOutputTokens),
       ...(options.now ? { now: options.now } : {}),
     });
 
@@ -414,11 +424,8 @@ export class DebugChatSession {
         livenessTracker: this.tracker,
         liveness,
         promptCacheLayout: this.options.promptCacheLayout,
-        // 比照正式流程：RAG 查詢規劃走輔助模型並排入同一條序列佇列。
-        planRag: (speaker, userText, recentHistory) =>
-          planRagLookup(this.auxCompleter, speaker, userText, recentHistory, (task) =>
-            this.engine.enqueue(task),
-          ),
+        planRag: (speaker, userText, recentHistory, meta) =>
+          this.ragPlanner.plan(speaker, userText, recentHistory, meta),
       },
       {
         guildId: this.guild,
@@ -428,6 +435,9 @@ export class DebugChatSession {
         baseText: text,
         isMemoryChannel: this.channel !== null,
         historyOverride,
+        historyEntries,
+        triggerId,
+        transcriptEpoch,
         excludeIds: this.seedIds,
       },
     );

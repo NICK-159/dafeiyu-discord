@@ -259,7 +259,7 @@ async function main(): Promise<void> {
   // Discord 設定與 discord.js 只在此分支才讀取／載入；缺少 Token 會直接中止。
   const discordConfig = loadDiscordConfig();
   const { isCommandChannelAllowed, startDiscordBot } = await import("./discord/discord.js");
-  const { planRagLookup } = await import("./memory/rag.js");
+  const { createRagPlanner, ragPlannerTokenLimit } = await import("./memory/rag.js");
   const db = (await import("./memory/db.js")).openDatabase(config.dbPath);
   const guildPersonaStore = new GuildPersonaStore(db);
   const memoryStore =
@@ -504,6 +504,23 @@ async function main(): Promise<void> {
     );
   }
 
+  // RAG 查詢判斷：快取版面下每頻道沿用上一輪送出的判斷請求、只往後追加（見 createRagPlanner）；
+  // 與主對話共用同一條序列佇列與逐字稿世代。重建時輸出一行原因，不含 prompt 內容。
+  const ragPlanner = createRagPlanner({
+    completer: auxCompleter,
+    enabled: config.promptCacheLayout,
+    runInQueue: (task) => engine.enqueue(task),
+    getEpoch: () => engine.getTranscriptEpoch(),
+    maxTokens: ragPlannerTokenLimit(config.llm.contextTokens, config.llm.maxOutputTokens),
+    onLayout: (info) => {
+      if (info.mode === "rebuild") {
+        console.log(
+          `[llm] 整批重建檢索判斷 prompt｜頻道 ${info.channelId ?? "未知"}｜原因：${info.reason ?? "未知"}`,
+        );
+      }
+    },
+  });
+
   let client: Awaited<ReturnType<typeof startDiscordBot>>;
   try {
     client = await startDiscordBot({
@@ -520,8 +537,7 @@ async function main(): Promise<void> {
       autoMemory,
       archiveStore,
       archiveMaxBackfill: config.archive.maxBackfill,
-      planRag: (speaker, userText, recentHistory) =>
-        planRagLookup(auxCompleter, speaker, userText, recentHistory, (task) => engine.enqueue(task)),
+      planRag: (speaker, userText, recentHistory, meta) => ragPlanner.plan(speaker, userText, recentHistory, meta),
       vision: config.vision,
       voice,
       voiceChat,

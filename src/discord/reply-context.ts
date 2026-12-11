@@ -8,7 +8,7 @@ import type { LivenessConfig } from "../config.js";
 import type { ChatMessage } from "../core/llm.js";
 import { formatPersonalMemoryReference } from "../core/text.js";
 import type { MemberPublicFacts, MemoryFact, MemoryStore } from "../memory/memory.js";
-import type { RagQueryPlan } from "../memory/rag.js";
+import type { PlanRagFn, RagPlanMeta, RagQueryPlan } from "../memory/rag.js";
 import type { GuildPersonaStore } from "./guild-persona.js";
 import type { ChannelDiaryEntry, ChannelDiaryStore, LivenessTracker } from "./liveness.js";
 
@@ -59,14 +59,11 @@ export interface ReplyContextSources {
   liveness?:
     | Pick<LivenessConfig, "reactionsEnabled" | "followupEnabled" | "moodEnabled" | "diaryEnabled">
     | undefined;
-  /** 由 LLM 決定是否查詢頻道歷史與點名成員的公開記憶。 */
-  planRag?:
-    | ((
-        speaker: string,
-        userText: string,
-        recentHistory: readonly ChatMessage[],
-      ) => Promise<RagQueryPlan>)
-    | undefined;
+  /**
+   * 由 LLM 決定是否查詢頻道歷史與點名成員的公開記憶。
+   * 第四個參數帶頻道、帶 ID 的近期訊息與觸發訊息 ID，供快取版面下的判斷逐字稿延續使用。
+   */
+  planRag?: PlanRagFn | undefined;
   /**
    * 是否採用利於端點對話快取的段落配置（預設 true）：穩定段落留在 extraSystemPrompt，
    * 每輪變動的段落（小日記、活動感知、目前狀態）改放 turnContext。false 時回到舊的單一 extraSystemPrompt。
@@ -85,6 +82,13 @@ export interface TextReplyContextInput {
   isMemoryChannel: boolean;
   /** 近期對話；未取得時為 undefined（RAG 判斷以空陣列代入，且不覆寫引擎短期歷史）。 */
   historyOverride?: ChatMessage[] | undefined;
+  /**
+   * 帶訊息 ID 的近期頻道訊息、本次觸發訊息 ID 與抓取脈絡前讀到的逐字稿世代（同 ReplyContext 的同名欄位）；
+   * 只轉交給 planRag，讓 RAG 查詢判斷能延續上一輪的請求。未提供時 RAG 判斷每輪都是獨立的單次請求。
+   */
+  historyEntries?: RagPlanMeta["entries"];
+  triggerId?: string | undefined;
+  transcriptEpoch?: number | undefined;
   /** 檢索頻道歷史時要排除的訊息 ID（已出現在近期對話、本次訊息與被引用訊息）。 */
   excludeIds?: ReadonlySet<string> | undefined;
   /**
@@ -136,7 +140,12 @@ export async function buildTextReplyContext(
   let memberMemories: MemberPublicFacts[] = [];
   const canSearchArchive = isMemoryChannel && Boolean(sources.archiveStore);
   if (sources.planRag && (canSearchArchive || sources.memoryStore)) {
-    const plan = await sources.planRag(input.speaker, input.baseText, historyOverride ?? []);
+    const plan = await sources.planRag(input.speaker, input.baseText, historyOverride ?? [], {
+      channelId,
+      ...(input.historyEntries !== undefined ? { entries: input.historyEntries } : {}),
+      ...(input.triggerId !== undefined ? { triggerId: input.triggerId } : {}),
+      ...(input.transcriptEpoch !== undefined ? { epoch: input.transcriptEpoch } : {}),
+    });
     ragPlan = plan;
     if (canSearchArchive && sources.archiveStore && plan.queries.length > 0) {
       try {
