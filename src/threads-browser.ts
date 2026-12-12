@@ -1,4 +1,5 @@
 /// <reference lib="dom" />
+import { storyboard } from "./threads-video.js";
 import { chromium, type Page } from "playwright";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -256,7 +257,12 @@ export async function readThreads(lookup: Lookup) {
   const timer = setTimeout(() => void context.close().catch(() => {}), 25000);
   try {
     const page = context.pages()[0] ?? (await context.newPage());
-    return await readPage(page, lookup);
+    const rows = await readPage(page, lookup);
+    if (lookup.preview && lookup.kind === "conversation" && lookup.value && rows.length) {
+      const jpeg = await storyboard(page, lookup.value).catch(() => undefined);
+      if (jpeg) Object.assign(rows[0]!, { storyboard: jpeg });
+    }
+    return rows;
   } finally {
     clearTimeout(timer);
     await context.close();

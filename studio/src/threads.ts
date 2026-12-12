@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { Agent } from "@mastra/core/agent";
 import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
+import { describeFrames } from "../../src/tools/threads-vision.js";
 import { readerTools, type ReaderConfig } from "../../src/tools/threads-reader.js";
 import { threadsActions, threadsTool, wantsThreads } from "../../src/tools/threads-skill.js";
 
@@ -25,12 +26,16 @@ function latestText(input: unknown): string {
 }
 
 // Mastra 在 input processors 之前解析 skills 和 tools。隔離每次呼叫，避免並行對話共用開關。
-const enabled = new AsyncLocalStorage<boolean>();
+const enabled = new AsyncLocalStorage<string>();
+function threadsInput(input: unknown) {
+  const text = latestText(input);
+  return wantsThreads(text) ? text : "";
+}
 export class FishAgent extends Agent {
   override generate = ((...args: Parameters<Agent["generate"]>) =>
-    enabled.run(wantsThreads(latestText(args[0])), () => super.generate(...args))) as Agent["generate"];
+    enabled.run(threadsInput(args[0]), () => super.generate(...args))) as Agent["generate"];
   override stream = ((...args: Parameters<Agent["stream"]>) =>
-    enabled.run(wantsThreads(latestText(args[0])), () => super.stream(...args))) as Agent["stream"];
+    enabled.run(threadsInput(args[0]), () => super.stream(...args))) as Agent["stream"];
 }
 
 export function threadsIntegration(
@@ -48,7 +53,12 @@ export function threadsIntegration(
   )
     throw new Error("請確認 Threads 唯讀服務的網址與金鑰設定");
   const config: ReaderConfig = { url, key };
-  const handler = threadsTool(readerTools(config, request));
+  const describe = /^(true|1|yes|on)$/i.test(env.VISION_ENABLED ?? "") && env.LLM_API_URL && env.LLM_MODEL
+    ? describeFrames({ apiUrl: env.LLM_API_URL, model: env.LLM_MODEL, apiKey: env.LLM_API_KEY,
+        timeoutMs: 12000, maxOutputTokens: 200, temperature: 0.1 })
+    : undefined;
+  const readers = readerTools(config, request, describe);
+  const handler = threadsTool(readers);
   const strategy = readFileSync(resolve(checkout, "skills/threads/SKILL.md"), "utf8")
     .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim();
   const tool = createTool({
@@ -60,7 +70,7 @@ export function threadsIntegration(
         value: z.string().max(100).optional(),
       })
       .strict(),
-    execute: async (args) => (enabled.getStore() ? handler.execute(args) : "本輪未啟用 Threads。"),
+    execute: async (args) => (enabled.getStore() ? threadsTool(readers, enabled.getStore(), request).execute(args) : "本輪未啟用 Threads。"),
   });
   const path = resolve(checkout, "skills", "threads").replaceAll("\\", "/");
   return {

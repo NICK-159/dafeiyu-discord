@@ -14,7 +14,7 @@ RUN node node_modules/playwright/cli.js install --with-deps --no-shell chromium 
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o node -g node -m 0700 /app/data /home/node/.dafeiyu/threads
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends novnc websockify x11vnc xauth \
+    && apt-get install -y --no-install-recommends ffmpeg novnc websockify x11vnc xauth \
     && rm -rf /var/lib/apt/lists/*
 COPY scripts/ ./scripts/
 RUN sed -i 's/\r$//' scripts/threads-login.sh

@@ -23,6 +23,7 @@ import {
   parseAndStripLivenessTags,
 } from "./discord/liveness.js";
 import { ensureLocalReader } from "./threads-start.js";
+import { describeFrames } from "./tools/threads-vision.js";
 import { createToolsFromConfig } from "./tools/tools.js";
 import { toTraditionalTaiwan } from "./core/traditional.js";
 import { installConsoleTimestamps } from "./core/log-timestamp.js";
@@ -60,6 +61,7 @@ async function main(): Promise<void> {
   );
   const formatText = config.convertToTraditional ? toTraditionalTaiwan : undefined;
   const tools = createToolsFromConfig(config.tools, {
+    describeVideo: config.vision.enabled ? describeFrames(config.llm) : undefined,
     onSearchError: (message) => {
       console.warn(`[search] ${message}`);
     },

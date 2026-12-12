@@ -27,14 +27,14 @@ export class ToolRegistry {
     const scoped = [...this.tools.values()].filter(tool => tool.name.startsWith("threads_"));
     if (!scoped.length) return this;
     const active = wantsThreads(text);
-    const sharedLink = active && /^\s*<?https?:\/\/(?:www\.)?threads\.(?:com|net)\/(?:@[\w.]+\/post|t)\/[\w-]+\/?(?:[?#][^\s>]*)?>?\s*$/iu.test(text);
+    const sharedLink = active && /^\s*<?https?:\/\/(?:www\.)?threads\.(?:com|net)\/(?:@[\w.]+\/post|t|share)\/[\w-]+\/?(?:[?#][^\s>]*)?>?\s*$/iu.test(text);
     const turn = new ToolRegistry(active ? threadsInstructions() + (sharedLink
       ? "\n朋友只分享連結。讀貼文後只對分享者回一句，限30字，不加人名。近期群聊只作背景，相關時優先聊這篇對剛才話題的意義，禁止逐人答題。無關時只回應貼文本身。勿複述、猜動機或假裝聽過看過。"
       : "") : "", sharedLink);
     for (const tool of this.tools.values()) {
       if (!tool.name.startsWith("threads_")) turn.register(tool);
     }
-    if (active) turn.register(threadsTool(scoped));
+    if (active) turn.register(threadsTool(scoped, text));
     return turn;
   }
 
@@ -173,6 +173,7 @@ export function createCurrentTimeTool(
 }
 
 export interface CreateToolsOptions {
+  describeVideo?: (jpeg: string) => Promise<string>;
   now?: () => Date;
   onSearchError?: (message: string) => void;
 }
@@ -187,7 +188,7 @@ export function createToolsFromConfig(
   registry.register(createCurrentTimeTool(options.now));
 
   if (config.reader) {
-    for (const tool of readerTools(config.reader)) registry.register(tool);
+    for (const tool of readerTools(config.reader, fetch, options.describeVideo)) registry.register(tool);
   } else if (config.threads) {
     registry.register(
       createWebSearchTool(new ThreadsSearchProvider(config.threads), {

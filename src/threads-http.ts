@@ -6,6 +6,7 @@ export type Lookup = {
   kind: "feed" | "status" | "trending" | "search" | "profile" | "posts" | "post" | "replies" | "conversation";
   path: string;
   value?: string;
+  preview?: boolean;
 };
 
 export function parseLookup(raw: string): Lookup | null {
@@ -17,8 +18,9 @@ export function parseLookup(raw: string): Lookup | null {
     const q = new URLSearchParams("q=" + search[1]).get("q")!.trim();
     if (validQuery(q)) return { kind: "search", path: "/search?q=" + encodeURIComponent(q) };
   }
-  const post = /^\/threads\/posts\/([^/]+)(?:\/(replies|conversation))?$/.exec(raw);
+  const post = /^\/threads\/posts\/([^/]+)(?:\/(replies|conversation|preview))?$/.exec(raw);
   if (post && idPattern.test(post[1]!)) {
+    if (post[2] === "preview") return { kind: "conversation", path: "/post/" + post[1], value: post[1], preview: true };
     const kind = post[2] === "replies" || post[2] === "conversation" ? post[2] : "post";
     return { kind, path: "/post/" + post[1], value: post[1] };
   }

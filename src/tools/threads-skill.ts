@@ -52,8 +52,22 @@ export const threadsActions = [
   "trending",
 ] as const;
 
+export async function resolveShare(code: string, request: typeof fetch = fetch) {
+  if (!/^[\w-]{1,48}$/.test(code)) return;
+  const origin = "https://www.threads.com";
+  try {
+    const res = await request(origin + "/share/" + code, { redirect: "manual", signal: AbortSignal.timeout(3500) });
+    await res.body?.cancel();
+    const location = res.headers.get("location");
+    if (!location || res.status < 300 || res.status >= 400) return;
+    const target = new URL(location, origin);
+    if (target.origin !== origin || target.username || target.password) return;
+    return /^\/(?:@[\w.]+\/post|t)\/([\w-]{1,48})\/?$/.exec(target.pathname)?.[1];
+  } catch { return; }
+}
+
 /** 統一唯讀操作，保留底層工具本身的參數檢查。 */
-export function threadsTool(available: readonly AgentTool[]): AgentTool {
+export function threadsTool(available: readonly AgentTool[], currentText = "", request: typeof fetch = fetch): AgentTool {
   const handlers = new Map<string, AgentTool>();
   for (const action of threadsActions) {
     const tool = available.find((t) => t.name === "threads_" + action);
@@ -79,6 +93,17 @@ export function threadsTool(available: readonly AgentTool[]): AgentTool {
       },
     },
     async execute(args) {
+      if (handlers.has("post") && typeof args.value === "string" &&
+          ["search", "post", "original", "conversation", "replies"].includes(String(args.action))) {
+        const shares = currentText.matchAll(/(?:^|[^\w./-])https?:\/\/(?:www\.)?threads\.(?:com|net)\/share\/([\w-]{1,48})(?=[/?#\s>)，。]|$)/giu);
+        for (const [raw, code] of shares) {
+          if (!code || (args.value !== code && args.value.replace(/[?#].*$/, "").replace(/\/$/, "") !== raw.slice(raw.indexOf("http")))) continue;
+          const id = await resolveShare(code, request);
+          if (!id) return "目前無法解析分享連結，請提供原貼文網址。";
+          args = { ...args, action: args.action === "search" ? "post" : args.action, value: id };
+          break;
+        }
+      }
       const tool = typeof args.action === "string" && handlers.get(args.action);
       if (!tool || Object.keys(args).some((k) => k !== "action" && k !== "value")) return "不支援此操作。";
       const required = tool.definition.function.parameters.required;
