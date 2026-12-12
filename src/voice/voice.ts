@@ -36,6 +36,7 @@ export interface VoiceSegment {
   userId: string;
   speaker: string;
   /** 48kHz / 16-bit signed LE / stereo PCM（只存在記憶體，預設不保存原始錄音檔）。 */
+  liveTranscript?: Promise<string>;
   pcm48kStereo: Buffer;
   durationMs: number;
   startedAt: number;
@@ -53,6 +54,7 @@ export interface VoiceGuildStatus {
 }
 
 export interface VoiceHooks {
+  beginSpeech?: (guildId: string, channelId: string) => import("./gemini-live.js").LiveSpeech;
   onSpeechSegment?: (segment: VoiceSegment) => void | Promise<void>;
   onPlaybackStateChange?: (guildId: string, playing: boolean) => void;
   onPlaybackAudioStart?: (guildId: string, pcm48kStereo: Buffer) => void;
@@ -430,11 +432,13 @@ export class DiscordVoiceManager implements VoiceController {
       frameSize: 960,
     });
     const collector = new PcmSegmentCollector(this.maxSegmentSec);
+    let live = this.hooks.beginSpeech?.(session.guildId, session.channelId);
     let cleaned = false;
 
     const cleanup = (): void => {
       if (cleaned) return;
       cleaned = true;
+      live?.cancel();
       session.activeSpeakers.delete(userId);
       session.cleanupStreams.delete(cleanup);
       opusStream.unpipe(decoder);
@@ -446,6 +450,7 @@ export class DiscordVoiceManager implements VoiceController {
     opusStream.on("error", () => cleanup());
     decoder.on("error", () => cleanup());
     decoder.on("data", (chunk: Buffer) => {
+      live?.write(chunk);
       if (!collector.push(chunk)) {
         // 達到單段最長秒數上限，主動結束本次收音避免記憶體膨脹
         opusStream.destroy();
@@ -455,6 +460,8 @@ export class DiscordVoiceManager implements VoiceController {
     decoder.on("end", () => {
       const pcm = collector.finalize();
       const durationMs = collector.durationMs;
+      const liveTranscript = pcm && this.hooks.onSpeechSegment ? live?.finish(pcm) : undefined;
+      if (liveTranscript) live = undefined;
       cleanup();
       if (!pcm) return;
       const speaker = session.resolveSpeaker(userId);
@@ -467,6 +474,7 @@ export class DiscordVoiceManager implements VoiceController {
             channelId: session.channelId,
             userId,
             speaker,
+            liveTranscript,
             pcm48kStereo: pcm,
             durationMs,
             startedAt,

@@ -4,7 +4,10 @@ import { createRequire } from "node:module";
 import type { AsrConfig } from "../config.js";
 import { ASR_MODEL_SPECS, toQwen3AsrHotwords, toQwen3AsrLanguage } from "./asr-model.js";
 
+import { createLiveSpeech, type LiveSpeech } from "./gemini-live.js";
+
 export interface AsrProvider {
+  beginSpeech?: (terms?: string[]) => LiveSpeech;
   readonly name: string;
   transcribe(pcm48kStereo: Buffer): Promise<string>;
 }
@@ -321,6 +324,14 @@ export function createAsrProvider(
   formatText?: (text: string) => string,
 ): AsrProvider | null {
   if (config.provider === "none") return null;
+  if (config.provider === "gemini-live") {
+    const fallback = createAsrProvider({ ...config, provider: "sherpa-qwen3", language: "auto" }, formatText)!;
+    const beginSpeech = (terms: string[] = []) => {
+      const vocabulary = [...new Set([...(config.vocabulary ?? []), ...terms])].slice(0, 1000);
+      return createLiveSpeech(config.apiKey!, vocabulary, config.timeoutMs, fallback, isSilenceOrNoise, formatText);
+    };
+    return { name: "gemini-live", beginSpeech, transcribe: pcm => beginSpeech().finish(pcm) };
+  }
   if (config.provider === "sherpa") {
     return new SherpaSenseVoiceAsrProvider({
       modelDir: config.modelDir,

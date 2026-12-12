@@ -632,6 +632,12 @@ export class RecentGuildTextBridge {
     return this.options.now ? this.options.now() : Date.now();
   }
 
+  recentVocabularyContext(guildId: string): string {
+    const cutoff = this.now() - (this.options.textTtlMs ?? DEFAULT_BRIDGE_TEXT_TTL_MS);
+    return (this.guilds.get(guildId)?.turns ?? [])
+      .filter(turn => turn.at > cutoff).map(turn => turn.userText).join(" ");
+  }
+
   recordTextTurn(
     guildId: string,
     speaker: string,

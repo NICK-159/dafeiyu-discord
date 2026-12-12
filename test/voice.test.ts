@@ -257,6 +257,10 @@ test("handleSlashCommand 處理 /join、/leave、/stop、/voice-test（白名單
 });
 
 test("loadAppConfig 驗證語音傳輸、ASR 與 TTS 設定", () => {
+  const env = { ...BASE_ENV, ASR_PROVIDER: "gemini-live" };
+  assert.throws(() => loadAppConfig(env), /GEMINI_API_KEY/);
+  const live = loadAppConfig({ ...env, GEMINI_API_KEY: "test", GEMINI_ASR_CUSTOM_VOCABULARY: "大肥魚， Jett, Jett,初音ミク" });
+  assert.deepEqual(live.voice.asr.vocabulary, ["大肥魚", "Jett", "初音ミク"]);
   const def = loadAppConfig(BASE_ENV);
   assert.equal(def.voice.enabled, false);
   assert.equal(def.voice.silenceMs, 1000);

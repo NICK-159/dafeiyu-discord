@@ -558,7 +558,7 @@ export class VoiceChatPipeline {
     const asrStart = Date.now();
     let transcript = "";
     try {
-      transcript = await asr.transcribe(segment.pcm48kStereo);
+      transcript = await (segment.liveTranscript ?? asr.transcribe(segment.pcm48kStereo));
     } catch (error) {
       this.log(`語音辨識失敗：${error instanceof Error ? error.message : String(error)}`);
     } finally {

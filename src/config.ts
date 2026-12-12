@@ -81,10 +81,12 @@ export interface VisionConfig {
   downloadTimeoutMs: number;
 }
 
-export type AsrProviderKind = "sherpa" | "sherpa-qwen3" | "openai" | "none";
+export type AsrProviderKind = "gemini-live" | "sherpa" | "sherpa-qwen3" | "openai" | "none";
 export type TtsProviderKind = "edge" | "openai" | "fish-rvc" | "gpt-sovits" | "none";
 
 export interface AsrConfig {
+  vocabulary?: string[];
+  dynamicVocabulary?: boolean;
   provider: AsrProviderKind;
   /** ASR_PROVIDER=sherpa 的 SenseVoice 模型目錄。 */
   modelDir: string;
@@ -553,8 +555,11 @@ function loadVoiceConfig(env: Env): VoiceConfig {
     .filter(Boolean);
 
   const rawAsr = (env.ASR_PROVIDER?.trim().toLowerCase() || "sherpa") as string;
-  if (rawAsr !== "sherpa" && rawAsr !== "sherpa-qwen3" && rawAsr !== "openai" && rawAsr !== "none") {
-    throw new ConfigError("ASR_PROVIDER 只支援 sherpa、sherpa-qwen3、openai 或 none");
+  if (rawAsr === "gemini-live" && !env.GEMINI_API_KEY?.trim()) throw new ConfigError("gemini-live 需要 GEMINI_API_KEY");
+  const vocabulary = [...new Set((env.GEMINI_ASR_CUSTOM_VOCABULARY ?? "大肥魚,Discord").split(/[,，]/).map(s => s.trim()).filter(Boolean))];
+  if (rawAsr === "gemini-live" && vocabulary.length > 1000) throw new ConfigError("Gemini 自訂詞彙上限為 1000 個");
+  if (rawAsr !== "gemini-live" && rawAsr !== "sherpa" && rawAsr !== "sherpa-qwen3" && rawAsr !== "openai" && rawAsr !== "none") {
+    throw new ConfigError("ASR_PROVIDER 只支援 gemini-live、sherpa、sherpa-qwen3、openai 或 none");
   }
   // Qwen3-ASR 會自動偵測語言，未設定時不指定；其他來源維持預設 zh
   const asrLanguage = env.ASR_LANGUAGE?.trim() || (rawAsr === "sherpa-qwen3" ? "auto" : "zh");
@@ -775,7 +780,9 @@ function loadVoiceConfig(env: Env): VoiceConfig {
       threads: readInt(env, "ASR_THREADS", 4, 1, 16),
       apiUrl: asrApiUrl,
       model: asrModel || undefined,
-      apiKey: env.ASR_API_KEY?.trim() || undefined,
+      apiKey: rawAsr === "gemini-live" ? env.GEMINI_API_KEY?.trim() : env.ASR_API_KEY?.trim() || undefined,
+      vocabulary,
+      dynamicVocabulary: rawAsr === "gemini-live" && readBool(env, "GEMINI_ASR_DYNAMIC_VOCABULARY", true),
       timeoutMs: readInt(env, "ASR_TIMEOUT_MS", 15000, 1000, 60000),
     },
     tts: {

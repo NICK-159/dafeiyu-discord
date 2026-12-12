@@ -92,7 +92,10 @@ cp .env.example .env
 | `VOICE_SILENCE_MS` | 語音停頓多久判定為一句話結束（毫秒，300～5000） | `1000` |
 | `VOICE_MAX_SEGMENT_SEC` | 單段收音最長秒數（5～120，僅記憶體處理不存檔） | `30` |
 | `VOICE_WAKE_WORDS` | 語音喚醒詞，逗號分隔（留空為開口直聊，例如 `大肥魚,肥魚`） | 留空（直聊） |
-| `ASR_PROVIDER` | 語音辨識來源：`sherpa`（本機 CPU SenseVoice，需執行 `npm run download:asr`）、`sherpa-qwen3`（本機 CPU Qwen3-ASR 0.6B，較準但較慢，需執行 `npm run download:asr:qwen3`，見下方「語音辨識模型取捨」）、`openai` 或 `none` | `sherpa` |
+| `GEMINI_API_KEY` | 選用 `gemini-live` 時必填。每段發話會透過 FFmpeg SoXR 轉成 16 kHz 單聲道，串流傳送至 Google Gemini Transcribe Live 1，自動辨識語言。連線失敗或未取得定稿時改用本機 Qwen3-ASR，需備妥模型並設定 `ASR_QWEN3_MODEL_DIR`。 | 空 |
+| `GEMINI_ASR_DYNAMIC_VOCABULARY` | Gemini 每次發話會附上同語音頻道真人暱稱、已啟用活動感知時的可見遊戲名稱，以及同伺服器近 10 分鐘文字互動命中的內建遊戲詞彙。僅在本機比對聊天文字。設為 `false` 只送手動詞彙。 | `true` |
+| `GEMINI_ASR_CUSTOM_VOCABULARY` | 以逗號分隔遊戲術語與暱稱，最多 1,000 個，會隨連線送至 Google。 | `大肥魚,Discord` |
+| `ASR_PROVIDER` | 語音辨識來源：`gemini-live`、`sherpa`（本機 CPU SenseVoice，需執行 `npm run download:asr`）、`sherpa-qwen3`（本機 CPU Qwen3-ASR 0.6B，較準但較慢，需執行 `npm run download:asr:qwen3`，見下方「語音辨識模型取捨」）、`openai` 或 `none` | `sherpa` |
 | `ASR_MODEL_DIR` | 本機 SenseVoice 模型目錄（`ASR_PROVIDER=sherpa`） | `data/models/sense-voice` |
 | `ASR_QWEN3_MODEL_DIR` | 本機 Qwen3-ASR 模型目錄（`ASR_PROVIDER=sherpa-qwen3`） | `data/models/qwen3-asr-0.6b` |
 | `ASR_QWEN3_HOTWORDS` | Qwen3-ASR 熱詞，以逗號分隔（例：`大肥魚,肥魚`），僅 `ASR_PROVIDER=sherpa-qwen3` 時生效。用來提高機器人名字等專有名詞的辨識率，見下方「語音辨識模型取捨」 | 空（不使用） |

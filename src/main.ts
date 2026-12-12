@@ -11,6 +11,7 @@ import {
 import { ChatCompletionsClient, createAuxiliaryLlmConfig, formatLlmUsageLog } from "./core/llm.js";
 import { createKeepAliveFetch, type KeepAliveFetch } from "./core/keepAliveFetch.js";
 import { GuildPersonaStore } from "./discord/guild-persona.js";
+import { speechVocabulary } from "./discord/asr-vocabulary.js";
 import { getChannelActivityContext } from "./discord/activity.js";
 import {
   ChannelDiaryStore,
@@ -379,6 +380,12 @@ async function main(): Promise<void> {
         promptCacheLayout: config.promptCacheLayout,
       });
       voice.setHooks({
+        beginSpeech: asr?.beginSpeech ? (guildId, channelId) => asr.beginSpeech!(
+          config.voice.asr.dynamicVocabulary ? speechVocabulary(
+            client?.guilds.cache.get(guildId), channelId, discordConfig.activityAwarenessEnabled,
+            recentTextBridge.recentVocabularyContext(guildId),
+          ) : [],
+        ) : undefined,
         onSpeechSegment: (segment) => {
           voiceChannelToGuild.set(segment.channelId, segment.guildId);
           return voiceChat!.handleSpeechSegment(segment);
