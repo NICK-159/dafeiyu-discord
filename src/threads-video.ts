@@ -36,6 +36,10 @@ export async function storyboard(page: Page, id: string) {
     }
     return [];
   }, id));
+  return renderVideoUrls(urls);
+}
+
+export async function renderVideoUrls(urls: string[]) {
   const url = urls.find(videoSource);
   if (!url) return;
   const bytes = await timed("video-download", () => download(url));

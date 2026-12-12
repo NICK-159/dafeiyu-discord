@@ -57,7 +57,10 @@ export function readerServer(key: string, read: (lookup: Lookup) => Promise<unkn
     if (!lookup) return reply(400, { error: "invalid_lookup" });
     if (lookup.kind === "conversation" && req.headers["x-threads-preview"] === "post") lookup.fast = true;
     const author = req.headers["x-threads-author"];
-    if (lookup.fast && typeof author === "string" && userPattern.test(author)) lookup.author = author;
+    if ((lookup.fast || lookup.kind === "post") && typeof author === "string" && userPattern.test(author)) {
+      lookup.author = author;
+      lookup.fast = true;
+    }
     if (busy) return reply(429, { error: "busy" });
     busy = true;
     try {

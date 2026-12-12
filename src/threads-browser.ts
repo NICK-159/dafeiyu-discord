@@ -1,6 +1,6 @@
 /// <reference lib="dom" />
 import { timed, markStage } from "./threads-timing.js";
-import { parsePublicThread } from "./threads-html.js";
+import { readPublicPost, parsePublicThread } from "./threads-html.js";
 import { storyboard } from "./threads-video.js";
 import { chromium, type Page } from "playwright";
 import { homedir } from "node:os";
@@ -299,6 +299,12 @@ export async function readThreads(lookup: Lookup): Promise<unknown[]> {
       ),
     ),
   );
+  if (lookup.fast && lookup.author && lookup.value && (lookup.kind === "conversation" || lookup.kind === "post")) {
+    const rows = await readPublicPost(lookup.author, lookup.value, !!lookup.preview, {
+      onlyRoot: lookup.kind === "post",
+    }).catch(() => []);
+    if (rows.length) return rows;
+  }
   if (lookup.fast && lookup.kind === "conversation" && lookup.value) {
     // 僅替換首次公開導覽的路徑，保留短碼驗證。帳號改名或取得失敗仍以原路徑回退。
     const direct = lookup.author ? { ...lookup, path: "/@" + lookup.author + "/post/" + lookup.value } : lookup;

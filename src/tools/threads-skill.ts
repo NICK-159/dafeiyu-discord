@@ -135,7 +135,7 @@ export function threadsTool(available: readonly AgentTool[], currentText = "", r
           : args.value !== undefined && args.value !== ""
       )
         return "請確認查詢參數。";
-      if (args.action === "post" && !author) {
+      if ((args.action === "post" || args.action === "original") && !author) {
         const links = currentText.matchAll(/(?:^|[^\w./-])https?:\/\/(?:www\.)?threads\.(?:com|net)\/@([\w.]{1,30})\/post\/([\w-]{1,48})(?=[/?#\s>)，。]|$)/giu);
         for (const link of links) if (link[2] === args.value) { author = link[1]; break; }
       }

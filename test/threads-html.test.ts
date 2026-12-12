@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parsePublicThread } from "../src/threads-html.js";
+import { parsePublicThread, readPublicPost } from "../src/threads-html.js";
 import { directThreadsPost } from "../src/tools/threads-skill.js";
 
 test("只有明確單篇 Threads 連結才預讀", () => {
@@ -27,4 +27,56 @@ test("結構化資料僅保留能連回指定原文的留言，漏掉留言或�
   assert.deepEqual(parsePublicThread(html(root), "code1"), []);
   assert.deepEqual(parsePublicThread(html(root), "code2"), []);
   assert.deepEqual(parsePublicThread('<script type="application/json">{</script>', "code1"), []);
+});
+
+test("串流跨分塊讀中文與留言，在資料足夠後取消剩餘內容", async () => {
+  for (const onlyRoot of [true, false]) {
+    let cancelled = false;
+    let video = false;
+    const script = (pk: string) => new TextEncoder().encode('<script type="application/json">' +
+      JSON.stringify({ code: "p" + pk, pk, user: { username: "u" }, caption: { text: "內容" + pk },
+        video_versions: [{ url: "https://a.fbcdn.net/test.mp4" }],
+        text_post_app_info: { direct_reply_count: 1, reply_to_post_id: pk === "2" ? "1" : null } }) + "</script>");
+    const root = script("1");
+    const cut = root.indexOf(0xe5) + 1;
+    const chunks = [root.slice(0, cut), root.slice(cut, -3), root.slice(-3), script("2")];
+    const rows = await readPublicPost("u", "p1", !onlyRoot, {
+      onlyRoot,
+      request: async (url, init) => {
+        assert.equal(url, "https://www.threads.com/@u/post/p1");
+        assert.equal(init?.redirect, "manual");
+        assert.equal(new Headers(init?.headers).get("Accept"), "text/html");
+        return new Response(new ReadableStream({
+          pull(controller) {
+            const chunk = chunks.shift();
+            if (!chunk) controller.close();
+            else controller.enqueue(chunk);
+          },
+          cancel() { cancelled = true; },
+        }, { highWaterMark: 0 }), { headers: { "Content-Type": "text/html" } });
+      },
+      render: async () => {
+        video = true;
+        assert.equal(chunks.length, 1);
+        return "preview";
+      },
+    });
+    assert.equal(cancelled, true);
+    assert.equal(video, !onlyRoot);
+    assert.equal(rows.length, onlyRoot ? 1 : 2);
+    assert.equal(rows[0]?.text, "內容1");
+    assert.equal("storyboard" in rows[0]!, !onlyRoot);
+  }
+});
+
+test("原生讀取拒絕任意路徑及轉址，不把摘要頁誤認為完整資料", async () => {
+  let calls = 0;
+  const request = async () => { calls++; return Response.redirect("https://example.org"); };
+  assert.deepEqual(await readPublicPost("../x", "a", false, { request }), []);
+  assert.equal(calls, 0);
+  assert.deepEqual(await readPublicPost("u", "a", false, { request }), []);
+  assert.equal(calls, 1);
+  assert.deepEqual(await readPublicPost("u", "a", false, {
+    request: async () => new Response("<title>test</title>", { headers: { "Content-Type": "text/html" } }),
+  }), []);
 });
