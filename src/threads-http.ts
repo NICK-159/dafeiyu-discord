@@ -1,0 +1,62 @@
+import { createServer } from "node:http";
+import { timingSafeEqual } from "node:crypto";
+import { idPattern, userPattern, validQuery } from "./tools/threads-reader.js";
+
+export type Lookup = {
+  kind: "feed" | "status" | "trending" | "search" | "profile" | "posts" | "post" | "replies" | "conversation";
+  path: string;
+  value?: string;
+};
+
+export function parseLookup(raw: string): Lookup | null {
+  if (raw === "/threads/status") return { kind: "status", path: "/" };
+  if (raw === "/threads/feed") return { kind: "feed", path: "/" };
+  if (raw === "/threads/trending") return { kind: "trending", path: "/search" };
+  const search = /^\/threads\/search\?q=([^&#?]+)$/.exec(raw);
+  if (search) {
+    const q = new URLSearchParams("q=" + search[1]).get("q")!.trim();
+    if (validQuery(q)) return { kind: "search", path: "/search?q=" + encodeURIComponent(q) };
+  }
+  const post = /^\/threads\/posts\/([^/]+)(?:\/(replies|conversation))?$/.exec(raw);
+  if (post && idPattern.test(post[1]!)) {
+    const kind = post[2] === "replies" || post[2] === "conversation" ? post[2] : "post";
+    return { kind, path: "/post/" + post[1], value: post[1] };
+  }
+  const user = /^\/threads\/users\/([^/]+)(\/posts)?$/.exec(raw);
+  if (user && userPattern.test(user[1]!)) {
+    return { kind: user[2] ? "posts" : "profile", path: "/@" + user[1], value: user[1] };
+  }
+  return null;
+}
+
+export function readerServer(key: string, read: (lookup: Lookup) => Promise<unknown[]>) {
+  if (!/^[a-zA-Z0-9_-]{32,128}$/.test(key)) throw new Error("需要設定有效的 THREADS_READER_KEY");
+  const expected = Buffer.from("Bearer " + key);
+  let busy = false;
+  return createServer(async (req, res) => {
+    function reply(status: number, result: object) {
+      res.writeHead(status, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(JSON.stringify(result));
+    }
+    if (req.method !== "GET") return reply(405, { error: "read_only" });
+    const auth = Buffer.from(req.headers.authorization ?? "");
+    if (auth.length !== expected.length || !timingSafeEqual(auth, expected))
+      return reply(401, { error: "unauthorized" });
+    const lookup = parseLookup(req.url ?? "");
+    if (!lookup) return reply(400, { error: "invalid_lookup" });
+    if (busy) return reply(429, { error: "busy" });
+    busy = true;
+    try {
+      const data = await read(lookup);
+      if (!data.length) return reply(503, { error: "unavailable" });
+      reply(200, { data, partial: lookup.kind !== "status" });
+    } catch {
+      reply(503, { error: "unavailable" });
+    } finally {
+      busy = false;
+    }
+  });
+}

@@ -1,0 +1,35 @@
+services:
+  threads-reader:
+    image: dafeiyu:local
+    build: .
+    init: true
+    shm_size: 1gb
+    command: ["node", "dist/threads-server.js"]
+    environment:
+      THREADS_CONTAINER: "1"
+      THREADS_READER_KEY: ${THREADS_READER_KEY:?Set THREADS_READER_KEY}
+    volumes:
+      - threads:/home/node/.dafeiyu/threads
+    networks: [reader]
+  dafeiyu:
+    image: dafeiyu:local
+    init: true
+    profiles: [bot]
+    env_file: .env
+    environment:
+      THREADS_READER_URL: http://threads-reader:8787
+      THREADS_READER_KEY: ${THREADS_READER_KEY:?Set THREADS_READER_KEY}
+      THREADS_USERNAME: ""
+      THREADS_PASSWORD: ""
+      THREADS_AUTO_LOGIN: "false"
+    depends_on: [threads-reader]
+    volumes:
+      - data:/app/data
+    networks: [reader, default]
+networks:
+  reader: {}
+volumes:
+  threads:
+    name: dafeiyu-threads
+  data:
+    name: dafeiyu-data

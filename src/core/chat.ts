@@ -426,8 +426,7 @@ export class ChatEngine implements Replier {
   private readonly historyMaxMessages: number;
   private readonly promptBudget: number;
   private readonly systemTokens: number;
-  private readonly toolOverheadTokens: number;
-  private readonly toolDefinitionTokens: number;
+  private readonly baseTools: ToolRegistry | undefined;
   private readonly budgetPercentages: BudgetPercentages;
   private readonly getSystemPromptAddon:
     | ((channelId: string, opts?: { skipLive2d?: boolean }) => string | undefined)
@@ -484,15 +483,14 @@ export class ChatEngine implements Replier {
     this.promptBudget =
       options.contextTokens - options.maxOutputTokens - (options.safetyTokens ?? DEFAULT_SAFETY_TOKENS);
     this.systemTokens = estimateMessageTokens(options.persona);
-    this.toolDefinitionTokens =
-      this.tools && this.completer.completeWithTools ? this.tools.estimateDefinitionsTokens() : 0;
-    this.toolOverheadTokens =
-      this.tools && this.completer.completeWithTools
-        ? this.toolDefinitionTokens + TOOL_RESULT_RESERVE_TOKENS
-        : 0;
-    if (this.promptBudget - this.systemTokens - this.toolOverheadTokens < MIN_DYNAMIC_TOKENS) {
+    this.baseTools = this.completer.completeWithTools ? this.tools?.forTurn("") : undefined;
+    if (this.promptBudget - this.systemTokens - this.toolCost(this.baseTools) < MIN_DYNAMIC_TOKENS) {
       throw new RangeError("人設檔過長、工具過多或輸出 token 設定過大，無法在上下文預算內容納對話");
     }
+  }
+
+  private toolCost(tools?: ToolRegistry): number {
+    return tools?.size ? tools.estimateDefinitionsTokens() + TOOL_RESULT_RESERVE_TOKENS : 0;
   }
 
   /** 所有請求（不分頻道）都經由同一個序列佇列；失敗時不寫入歷史，也不更新逐字稿。 */
@@ -509,7 +507,17 @@ export class ChatEngine implements Replier {
         this.promptCacheLayout &&
         context?.transcriptEpoch !== undefined &&
         context.transcriptEpoch !== epoch;
-      const built = this.buildPrompt(channelId, userContents, context, label, staleContext);
+      const input = turns.length ? turns.map(t => t.replace(/^[^：\n]{1,32}：/u, "")).join("\n") : text;
+      let tools = this.completer.completeWithTools ? this.tools?.forTurn(input) : undefined;
+      // 技能策略與可執行工具必須一起加入或一起省略。
+      if (
+        tools?.instructions &&
+        this.promptBudget - this.toolCost(tools) -
+          estimateMessageTokens(this.persona + "\n\n" + tools.instructions) < MIN_DYNAMIC_TOKENS
+      ) {
+        tools = this.baseTools;
+      }
+      const built = this.buildPrompt(channelId, userContents, context, label, tools, staleContext);
       if (built.layout && this.onPromptLayout) {
         try {
           this.onPromptLayout(this.trackBudgetRebuilds(built.layout));
@@ -518,7 +526,7 @@ export class ChatEngine implements Replier {
         }
       }
       const normalizeVoice = (text: string) => channelId.startsWith("voice:") ? normalizeVoiceLanguageTags(text) : text;
-      const { content: rawAnswer, sent, usage, toolsSent } = await this.completeTurn(built.messages, context?.stream && {
+      const { content: rawAnswer, sent, usage, toolsSent } = await this.completeTurn(built.messages, tools, context?.stream && {
         signal: context.stream.signal,
         preview: raw => {
           if (context.stream!.signal.aborted) return;
@@ -548,7 +556,8 @@ export class ChatEngine implements Replier {
         this.histories.append(channelId, { role: "assistant", content: answer });
       }
       if (this.promptCacheLayout) {
-        this.settleTranscript(channelId, built.draft, sent, answer, epoch, usage, toolsSent);
+        const definitionTokens = toolsSent && tools ? tools.estimateDefinitionsTokens() : 0;
+        this.settleTranscript(channelId, built.draft, sent, answer, epoch, usage, definitionTokens);
       }
       return answer;
     }, context?.priority ?? "normal");
@@ -562,7 +571,7 @@ export class ChatEngine implements Replier {
     answer: string,
     epoch: number,
     usage: LlmTokenUsage | undefined,
-    toolsSent: boolean,
+    definitionTokens: number,
   ): void {
     this.transcripts.delete(channelId);
     if (!draft || epoch !== this.transcriptEpoch) return;
@@ -573,7 +582,7 @@ export class ChatEngine implements Replier {
     if (usage && usage.promptTokens > 0) {
       // 端點回報的 prompt_tokens 就是 sent 的實際長度（附帶工具時含工具定義，下一輪會另外加回，這裡先扣掉）。
       // completion_tokens 可能含思考鏈，而留在逐字稿的只有最終回覆，所以取它與本地估計中較小的一個。
-      const promptTokens = Math.max(0, usage.promptTokens - (toolsSent ? this.toolDefinitionTokens : 0));
+      const promptTokens = Math.max(0, usage.promptTokens - definitionTokens);
       const replyTokens =
         usage.completionTokens !== undefined
           ? Math.min(replyEstimate, usage.completionTokens + MESSAGE_OVERHEAD_TOKENS)
@@ -611,13 +620,13 @@ export class ChatEngine implements Replier {
    * usage 為最後一次請求的端點用量（未回報時 undefined）；toolsSent 表示那次請求是否附帶工具定義。
    * 工具輪數用完時，messages 末尾會多一則 TOOL_BUDGET_EXHAUSTED_NOTICE（與版面設定無關）。
    */
-  private async completeTurn(initialMessages: LlmMessage[], stream?: ReplyStream): Promise<{
+  private async completeTurn(initialMessages: LlmMessage[], tools: ToolRegistry | undefined, stream?: ReplyStream): Promise<{
     content: string;
     sent: readonly LlmMessage[];
     usage: LlmTokenUsage | undefined;
     toolsSent: boolean;
   }> {
-    if (!this.tools || !this.completer.completeWithTools) {
+    if (!tools?.size || !this.completer.completeWithTools) {
       if (this.completer.completeDetailed) {
         const result = await this.completer.completeDetailed(initialMessages, stream);
         return { content: result.content, sent: initialMessages, usage: result.usage, toolsSent: false };
@@ -630,7 +639,7 @@ export class ChatEngine implements Replier {
       };
     }
 
-    const definitions = this.tools.definitions;
+    const definitions = tools.definitions;
     const turnMessages: LlmMessage[] = [...initialMessages];
 
     for (let round = 0; round < this.maxToolRounds; round++) {
@@ -656,7 +665,7 @@ export class ChatEngine implements Replier {
       );
       for (const call of calls) {
         this.onToolCall?.(call.name, call.arguments);
-        const result = await this.tools.execute(call, perCallMaxTokens);
+        const result = await tools.execute(call, perCallMaxTokens);
         turnMessages.push({
           role: "tool",
           tool_call_id: call.id,
@@ -763,6 +772,7 @@ export class ChatEngine implements Replier {
     userContents: readonly string[],
     context: ReplyContext | undefined,
     speakerLabel: string,
+    tools: ToolRegistry | undefined,
     staleContext = false,
   ): BuiltPrompt {
     const images = context?.images ?? [];
@@ -790,17 +800,18 @@ export class ChatEngine implements Replier {
       ...extraParts,
       ...(this.promptCacheLayout ? [] : turnSections.map((section) => section.text)),
     ]);
-    let systemContent = this.persona;
-    let systemTokens = this.systemTokens;
+    const toolOverheadTokens = this.toolCost(tools);
+    let systemContent = tools?.instructions ? this.persona + "\n\n" + tools.instructions : this.persona;
+    let systemTokens = tools?.instructions ? estimateMessageTokens(systemContent) : this.systemTokens;
     for (const part of addonParts) {
       const candidate = `${systemContent}\n\n${part}`;
       const candidateTokens = estimateMessageTokens(candidate);
-      if (this.promptBudget - candidateTokens - this.toolOverheadTokens >= MIN_DYNAMIC_TOKENS) {
+      if (this.promptBudget - candidateTokens - toolOverheadTokens >= MIN_DYNAMIC_TOKENS) {
         systemContent = candidate;
         systemTokens = candidateTokens;
       }
     }
-    const systemDynamicBudget = this.promptBudget - systemTokens - this.toolOverheadTokens;
+    const systemDynamicBudget = this.promptBudget - systemTokens - toolOverheadTokens;
 
     // 以下預算一律照「整批重建」的版面計算，延續輪也用同一套結果：
     // 記憶、RAG 與提問的文字才不會因為本輪走哪條路而不同（文字不變，延續輪才不必重送）。
@@ -1076,7 +1087,7 @@ export class ChatEngine implements Replier {
       finalUserMessage,
     ];
     // transcript.tokens 已含上一輪回覆（端點有回報用量時是實際值），這裡只加新追加部分的估計與工具保留。
-    let estimated = transcript.tokens + this.toolOverheadTokens;
+    let estimated = transcript.tokens + toolOverheadTokens;
     for (let i = 1; i < appended.length; i++) estimated += estimateLlmMessageTokens(appended[i]!);
     if (estimated > Math.floor(this.promptBudget * TRANSCRIPT_BUDGET_RATIO)) {
       return rebuild(BUDGET_REBUILD_REASON, true);

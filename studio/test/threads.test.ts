@@ -1,0 +1,81 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { resolve } from "node:path";
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import { FishAgent, threadsIntegration } from "../src/threads.js";
+
+test("Mastra 依當輪訊息載入原生技能和工具，串流和一般對話互不影響", async () => {
+  const key = "x".repeat(40);
+  const requests: string[] = [];
+  const integration = threadsIntegration(
+    resolve(import.meta.dirname, "../.."),
+    {
+      THREADS_READER_URL: "http://127.0.0.1:8787",
+      THREADS_READER_KEY: key,
+    },
+    async (url) => {
+      requests.push(String(url));
+      return Response.json({ data: [{ text: "fixture" }] });
+    },
+  )!;
+  const seen: boolean[] = [];
+  const model = createOpenAICompatible({
+    name: "mock",
+    baseURL: "http://localhost/v1",
+    fetch: async (_, init) => {
+      const body = JSON.parse(String(init?.body));
+      const names = body.tools?.map((t: any) => t.function.name) ?? [];
+      seen.push(names.includes("threads"));
+      assert.equal(names.includes("skill"), names.includes("threads"));
+      assert.ok(!JSON.stringify(body).includes(key));
+      const call =
+        names.includes("threads") && !body.stream && !body.messages.some((m: any) => m.role === "tool");
+      const message = call
+        ? {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                type: "function",
+                id: "read1",
+                function: { name: "threads", arguments: JSON.stringify({ action: "search", value: "test" }) },
+              },
+            ],
+          }
+        : { role: "assistant", content: "ok" };
+      const data = {
+        id: "mock",
+        model: "test",
+        created: 1,
+        object: "chat.completion",
+        choices: [{ index: 0, message, finish_reason: call ? "tool_calls" : "stop" }],
+      };
+      if (body.stream)
+        return new Response(
+          "data: " +
+            JSON.stringify({ ...data, choices: [{ index: 0, delta: message, finish_reason: "stop" }] }) +
+            "\n\ndata: [DONE]\n\n",
+          { headers: { "Content-Type": "text/event-stream" } },
+        );
+      return Response.json(data);
+    },
+  });
+  const agent = new FishAgent({
+    id: "fish",
+    name: "fish",
+    instructions: "test",
+    model: model.chatModel("test"),
+    ...integration,
+  });
+  await agent.generate("你好");
+  await agent.generate("幫我查脆上有什麼");
+  await agent.generate([
+    { role: "user", content: "Threads" },
+    { role: "assistant", content: "ok" },
+    { role: "user", content: "晚安" },
+  ]);
+  const streamed = await agent.stream("Threads 上的新消息");
+  await streamed.text;
+  assert.deepEqual(seen, [false, true, true, false, true]);
+  assert.deepEqual(requests, ["http://127.0.0.1:8787/threads/search?q=test"]);
+});

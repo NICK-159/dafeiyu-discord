@@ -1,4 +1,4 @@
-import { readFileSync, mkdirSync } from "node:fs";
+import { readFileSync, mkdirSync, existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PersonalMemory, profileProcessor } from "../profile/memory.js";
@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { parse } from "dotenv";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { Mastra } from "@mastra/core";
-import { Agent } from "@mastra/core/agent";
+import { FishAgent, threadsIntegration } from "../threads.js";
 import { createTool } from "@mastra/core/tools";
 import { LibSQLStore } from "@mastra/libsql";
 import { Memory } from "@mastra/memory";
@@ -55,13 +55,17 @@ const profiles = new PersonalMemory(new LibSQLStore({
   id: "studio-profiles",
   url: pathToFileURL(resolve(profileDirectory, "profiles.db")).href,
 }));
-const fish = new Agent({
+const settingsPath = resolve(checkout, ".env");
+const localEnv = existsSync(settingsPath) ? parse(readFileSync(settingsPath)) : {};
+const threads = threadsIntegration(checkout, { ...env, ...localEnv });
+const fish = new FishAgent({
   id: "dafeiyu",
   name: "大肥魚",
   instructions: readFileSync(resolve(root, env.PERSONA_PATH || "personas/dafeiyu.md"), "utf8") +
     "\n這裡是本機測試室，使用繁體中文。需要知道當前時間時使用時間工具，不宣稱已連線 Discord。",
   model: strata.chatModel("dafeiyu-strata"),
-  tools: { clock },
+  tools: () => ({ clock, ...threads?.tools() }),
+  skills: threads?.skills ?? [],
   inputProcessors: [profileProcessor(profiles)],
   memory: new Memory({ storage, options: { lastMessages: 16, semanticRecall: false } }),
 });
@@ -70,7 +74,7 @@ export const mastra = new Mastra({
   agents: { dafeiyu: fish },
   tools: { clock },
   storage,
-  server: { host: "127.0.0.1", port: 4111 },
+  server: { host: "127.0.0.1", port: Number(process.env.DAFEIYU_STUDIO_PORT || 4111) },
   observability: new Observability({
     configs: { local: { serviceName: "dafeiyu", exporters: [new MastraStorageExporter()], spanOutputProcessors: [new SensitiveDataFilter()] } },
   }),

@@ -6,6 +6,12 @@ Windows 在此目錄執行 `start-studio.cmd`，看到 ready 後開啟 [大肥�
 
 Discord bot、正式記憶庫、語音和 Live2D 沒有接到此測試室。修改本機程式設定後可重新啟動 Studio。
 
+## Threads 唯讀技能
+
+依照[讀取服務說明](../README.md#threads-唯讀服務)啟動服務並設定 `THREADS_READER_URL` 與 `THREADS_READER_KEY`。Studio 會優先讀取當前工作目錄所屬專案的 `.env` 內的讀取服務設定，缺少時沿用主工作目錄設定。未設定網址或停用工具時，不載入 Threads 技能。模型端點仍使用主工作目錄設定。
+
+在聊天中輸入「幫我查脆上最近怎麼討論台北捷運」或 Threads 貼文連結，Agent 會提供 [Threads 原生技能](../skills/threads/SKILL.md) 和唯讀工具。實際是否查詢由模型決定，可在 Traces 確認。切換到一般聊天後不再提供這些工具。Studio 介面的 Threads 是對話串清單，與社群網站不同。
+
 ## 結構化個人檔案
 
 開啟大肥魚聊天，在同一個 Thread 依序傳送以下訊息。

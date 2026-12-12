@@ -16,7 +16,7 @@ const MAX_QUERY_LENGTH = 120;
 const MAX_TITLE_LENGTH = 100;
 const MAX_SNIPPET_LENGTH = 240;
 
-function cleanText(raw: unknown, maxLength: number): string {
+export function cleanText(raw: unknown, maxLength: number): string {
   if (typeof raw !== "string") return "";
   const compact = raw.replace(/\s+/g, " ").trim();
   if (compact.length <= maxLength) return compact;
@@ -191,6 +191,7 @@ export function formatSearchResults(query: string, results: readonly SearchResul
 }
 
 export interface WebSearchToolOptions {
+  tool?: { name: string; description: string };
   maxResults?: number;
   onError?: (message: string) => void;
 }
@@ -201,13 +202,14 @@ export function createWebSearchTool(
   options: WebSearchToolOptions = {},
 ): AgentTool {
   const maxResults = options.maxResults ?? 4;
+  const name = options.tool?.name ?? "web_search";
   return {
-    name: "web_search",
+    name,
     definition: {
       type: "function",
       function: {
-        name: "web_search",
-        description:
+        name,
+        description: options.tool?.description ??
           "聯網搜尋最新時事、新聞、版本更新或不確定的外部事實。一般閒聊、打招呼或已知常識不要呼叫；若問最新時事但不確定年份，先呼叫 get_current_time 或直接查詢不硬填舊年份。",
         parameters: {
           type: "object",

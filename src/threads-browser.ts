@@ -1,0 +1,234 @@
+/// <reference lib="dom" />
+import { chromium, type Page } from "playwright";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { Lookup } from "./threads-http.js";
+
+const origin = "https://www.threads.com";
+
+export function allowedRead(method: string, type: string, url: URL, target: string) {
+  if (method !== "GET" || url.protocol !== "https:" || url.username || url.password) return false;
+  if (type === "document") return url.href === target && url.origin === origin;
+  if (type === "xhr") return url.origin === origin && /^\/ajax\/bootloader-endpoint\/?$/.test(url.pathname);
+  return (type === "stylesheet" || type === "script") && url.origin === "https://static.cdninstagram.com";
+}
+
+export function canonicalPage(lookup: Lookup, raw: string) {
+  const url = new URL(raw);
+  if (url.origin !== origin || url.username || url.password || url.hash) return false;
+  if (raw === origin + lookup.path) return true;
+  if (lookup.kind === "search") {
+    return (
+      url.pathname === "/search/" &&
+      url.searchParams.getAll("q").length === 1 &&
+      url.searchParams.get("q")?.toLowerCase() ===
+        new URL(origin + lookup.path).searchParams.get("q")?.toLowerCase() &&
+      [...url.searchParams.keys()].every((k) => ["q", "serp_type", "tag_id"].includes(k))
+    );
+  }
+  if (lookup.kind === "trending") return url.pathname === "/search/" && !url.search;
+  if (!["post", "replies", "conversation"].includes(lookup.kind) || url.search || !lookup.value) return false;
+  return /^\/(?:t|@[\w.]+\/post)\/([\w-]+)\/?$/.exec(url.pathname)?.[1] === lookup.value;
+}
+
+export async function readPage(page: Page, lookup: Lookup) {
+  const target = origin + lookup.path;
+  const context = page.context();
+  // Playwright route 不會逐次攔截重新導向，只允許同一筆查詢的官方標準網址。
+  const session = await context.newCDPSession(page);
+  session.on("Fetch.requestPaused", (event) => {
+    const requestId = event.requestId;
+    const status = event.responseStatusCode ?? 0;
+    let allowed = false;
+    try {
+      const location = event.responseHeaders?.find((h) => h.name.toLowerCase() === "location");
+      allowed =
+        event.resourceType === "Document" &&
+        !!location &&
+        canonicalPage(lookup, new URL(location.value, event.request.url).href);
+    } catch {
+      /* 無效網址一律拒絕 */
+    }
+    const action =
+      status >= 300 && status < 400 && status !== 304 && !allowed
+        ? session.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" })
+        : session.send("Fetch.continueRequest", { requestId });
+    void action.catch(() => {});
+  });
+  await session.send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Response" }] });
+  await context.routeWebSocket(/.*/, (ws) => ws.close());
+  await context.route("**/*", async (route) => {
+    const req = route.request();
+    try {
+      if (
+        allowedRead(req.method(), req.resourceType(), new URL(req.url()), target) &&
+        (req.resourceType() !== "document" || req.frame() === page.mainFrame())
+      ) {
+        return await route.continue();
+      }
+    } catch {
+      /* 逾時或頁面關閉時拒絕轉送 */
+    }
+    await route.abort().catch(() => {});
+  });
+  const res = await page.goto(target, { waitUntil: "commit", timeout: 15000 });
+  if (!res?.ok() || !canonicalPage(lookup, page.url())) return [];
+  const kind = lookup.kind;
+  if (kind === "status") {
+    await page
+      .locator('a[href="/activity"],input[type=password],a[href="/login"]')
+      .first()
+      .waitFor({ state: "attached", timeout: 7000 })
+      .catch(() => {});
+    const active = await page.locator('a[href="/activity"]').count();
+    const login = await page.locator('input[type=password],a[href="/login"]').count();
+    return [{ session: active ? "active" : login ? "login_required" : "unknown" }];
+  }
+  if (kind === "trending") {
+    await page
+      .locator('a[href*="/search?"]')
+      .first()
+      .waitFor({ state: "attached", timeout: 5000 })
+      .catch(() => {});
+    return page.evaluate(() => {
+      const section = Array.from(document.querySelectorAll("h1,h2,h3,[role=heading]")).find((el) =>
+        /^(熱門話題|熱門主題|Trending topics|Trending now)$/i.test(el.textContent?.trim() ?? ""),
+      )?.parentElement?.parentElement;
+      return Array.from(section?.querySelectorAll<HTMLAnchorElement>('a[href^="/search?"]') ?? [])
+        .slice(0, 10)
+        .map((a) => ({ topic: new URL(a.href).searchParams.get("q")?.slice(0, 100), permalink: a.href }))
+        .filter((item) => item.topic);
+    });
+  }
+  await page
+    .locator("[data-pressable-container] time, [role=region] time")
+    .first()
+    .waitFor({ state: "attached", timeout: 8000 })
+    .catch(() => {});
+  await page
+    .locator("[data-pressable-container] time")
+    .nth(3)
+    .waitFor({ state: "attached", timeout: 3500 })
+    .catch(() => {});
+  if (kind === "profile") {
+    const description = await page
+      .locator('meta[property="og:description"]')
+      .first()
+      .getAttribute("content", { timeout: 1500 });
+    return description
+      ? [{ username: lookup.value, description: description.slice(0, 400), permalink: target }]
+      : [];
+  }
+  const thread = kind === "conversation" || kind === "replies" || kind === "post";
+  if (thread && kind !== "post") {
+    await page
+      .locator("[data-pressable-container] time")
+      .nth(9)
+      .waitFor({ state: "attached", timeout: 2000 })
+      .catch(() => {});
+    const more = page
+      .getByRole("button", { name: /^(顯示回覆|显示回复|Show replies|View replies)$/i })
+      .first();
+    if (
+      (await more.count()) &&
+      (await more.evaluate((el) => !el.closest("a,form,[data-pressable-container]")))
+    ) {
+      // 固定節點並確認純展開按鈕，避免畫面更新後點到其他操作。
+      await more.evaluate((el) => {
+        if (
+          el.isConnected &&
+          !el.closest("a,form,[data-pressable-container]") &&
+          /^(顯示回覆|显示回复|Show replies|View replies)$/i.test(el.textContent?.trim() ?? "")
+        ) {
+          (el as HTMLElement).click();
+        }
+      });
+      await page.waitForTimeout(600);
+    }
+  }
+  const rows = await page.evaluate(() => {
+    const items = Array.from(document.querySelectorAll<HTMLElement>("[data-pressable-container]"));
+    if (!items.length) items.push(...Array.from(document.querySelectorAll<HTMLElement>("[role=region]")));
+    return items.flatMap((el) => {
+      const time = el.querySelector("time");
+      const link = time?.closest<HTMLAnchorElement>('a[href*="/post/"]');
+      const match = link?.pathname.match(/^\/@([\w.]+)\/post\/([\w-]+)\/?$/);
+      if (!link || !match || link.origin !== location.origin || !el.getClientRects().length) return [];
+      const text = Array.from(el.querySelectorAll<HTMLElement>("span[dir=auto]"))
+        .filter(
+          (s) =>
+            !s.closest("a,time,[role=button]") &&
+            !s.parentElement?.closest("span[dir=auto]") &&
+            !s.parentElement?.parentElement?.querySelector("time") &&
+            s.getClientRects().length,
+        )
+        .map((s) => s.innerText.trim())
+        .filter(Boolean)
+        .join(" ")
+        .slice(0, 700);
+      // 公開版常把同一串的回覆放在相鄰容器，未揭露確切父子關係。
+      const group = el.parentElement?.parentElement;
+      const first = group?.querySelector("[data-pressable-container]");
+      const threadHead =
+        first && first !== el && group?.childElementCount !== items.length
+          ? first
+              .querySelector("time")
+              ?.closest<HTMLAnchorElement>("a")
+              ?.pathname.match(/\/post\/([\w-]+)/)?.[1]
+          : undefined;
+      return [
+        {
+          threadHead,
+          id: match[2]!,
+          username: match[1]!,
+          text,
+          timestamp: time?.dateTime,
+          permalink: link.origin + link.pathname,
+          x: el.getBoundingClientRect().x,
+        },
+      ];
+    });
+  });
+  const seen = new Set<string>();
+  const root = rows.find((row) => row.id === lookup.value);
+  if (thread && (!root || rows[0]?.id !== root.id)) return [];
+  return rows
+    .flatMap(({ x, threadHead, ...post }) => {
+      if (seen.has(post.id)) return [];
+      seen.add(post.id);
+      if (kind === "posts" && post.username.toLowerCase() !== lookup.value?.toLowerCase()) return [];
+      if (!thread) return [{ ...post, level: "post" }];
+      const groupId = threadHead && threadHead !== root!.id && seen.has(threadHead) ? threadHead : undefined;
+      const level = post.id === root!.id ? "post" : groupId || x > root!.x + 15 ? "nested" : "reply";
+      if ((kind === "post" && level !== "post") || (kind === "replies" && level !== "reply")) return [];
+      return [{ ...post, level, groupId }];
+    })
+    .slice(0, thread ? 40 : 10);
+}
+
+export async function readThreads(lookup: Lookup) {
+  const personal = lookup.kind === "status" || lookup.kind === "feed";
+  const profile = personal ? join(homedir(), ".dafeiyu", "threads", "profile") : "";
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) =>
+      /^(HOME|PATH|USERPROFILE|LOCALAPPDATA|APPDATA|TMP|TEMP|SYSTEMROOT|WINDIR|LANG|LD_LIBRARY_PATH)$/i.test(
+        k,
+      ),
+    ),
+  );
+  const context = await chromium.launchPersistentContext(profile, {
+    channel: "chromium",
+    headless: true,
+    serviceWorkers: "block",
+    acceptDownloads: false,
+    env,
+  });
+  const timer = setTimeout(() => void context.close().catch(() => {}), 25000);
+  try {
+    const page = context.pages()[0] ?? (await context.newPage());
+    return await readPage(page, lookup);
+  } finally {
+    clearTimeout(timer);
+    await context.close();
+  }
+}

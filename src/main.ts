@@ -235,7 +235,7 @@ async function main(): Promise<void> {
       const retention = config.memory.ttlDays === 0 ? "永久保存，直到更新或刪除" : `保存 ${config.memory.ttlDays} 天`;
       console.log(store ? `個人記憶已啟用，${retention}。/memories 查看；/remember 名稱=內容 儲存。` : "持久記憶已停用。");
       if (tools) {
-        const searchLabel = config.tools.search ? `（聯網搜尋：${config.tools.search.provider}）` : "（未啟用聯網搜尋）";
+        const searchLabel = config.tools.search ? `（聯網搜尋：${config.tools.search.provider}）` : "（未啟用一般網搜）";
         console.log(`工具呼叫已啟用：${tools.names.join("、")}${searchLabel}`);
       }
       await runChatLoop(
@@ -480,7 +480,7 @@ async function main(): Promise<void> {
   }
 
   if (tools) {
-    const searchLabel = config.tools.search ? `（聯網搜尋：${config.tools.search.provider}）` : "（未啟用聯網搜尋）";
+    const searchLabel = config.tools.search ? `（聯網搜尋：${config.tools.search.provider}）` : "（未啟用一般網搜）";
     console.log(`[tool] 已啟用工具：${tools.names.join("、")}${searchLabel}`);
   }
   if (config.vision.enabled) {

@@ -1,6 +1,9 @@
 import type { ToolsConfig } from "../config.js";
 import type { ToolCall, ToolDefinition } from "../core/llm.js";
 import { estimateTokens, truncateToTokens } from "../core/text.js";
+import { threadsInstructions, threadsTool, wantsThreads } from "./threads-skill.js";
+import { readerTools } from "./threads-reader.js";
+import { ThreadsSearchProvider } from "./threads-search.js";
 import {
   SearxngSearchProvider,
   TavilySearchProvider,
@@ -16,6 +19,21 @@ export interface AgentTool {
 /** 管理所有可供模型呼叫的工具；執行失敗時回傳安全提示而非中斷對話。 */
 export class ToolRegistry {
   private readonly tools = new Map<string, AgentTool>();
+
+  constructor(readonly instructions = "") {}
+
+  /** 向模型公開及執行時共用同一份本輪工具清單。 */
+  forTurn(text: string): ToolRegistry {
+    const scoped = [...this.tools.values()].filter(tool => tool.name.startsWith("threads_"));
+    if (!scoped.length) return this;
+    const active = wantsThreads(text);
+    const turn = new ToolRegistry(active ? threadsInstructions() : "");
+    for (const tool of this.tools.values()) {
+      if (!tool.name.startsWith("threads_")) turn.register(tool);
+    }
+    if (active) turn.register(threadsTool(scoped));
+    return turn;
+  }
 
   register(tool: AgentTool): this {
     if (this.tools.has(tool.name)) {
@@ -164,6 +182,21 @@ export function createToolsFromConfig(
   if (!config.enabled) return null;
   const registry = new ToolRegistry();
   registry.register(createCurrentTimeTool(options.now));
+
+  if (config.reader) {
+    for (const tool of readerTools(config.reader)) registry.register(tool);
+  } else if (config.threads) {
+    registry.register(
+      createWebSearchTool(new ThreadsSearchProvider(config.threads), {
+        tool: {
+          name: "threads_search",
+          description: "僅在使用者要求查 Threads（脆）時搜尋最新公開貼文。只傳必要關鍵字，不傳私人資料。回答附原文連結，區分個人意見與事實。",
+        },
+        maxResults: config.threads.maxResults,
+        ...(options.onSearchError ? { onError: options.onSearchError } : {}),
+      }),
+    );
+  }
 
   if (config.search) {
     const provider =

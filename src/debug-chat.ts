@@ -112,7 +112,7 @@ async function main(): Promise<void> {
     if (!config.memory.enabled) console.log("（MEMORY_ENABLED=false：不帶入個人記憶與成員公開記憶）");
     if (!config.archive.enabled) console.log("（ARCHIVE_ENABLED=false：不做頻道歷史檢索）");
     if (tools) {
-      const searchLabel = config.tools.search ? `（聯網搜尋：${config.tools.search.provider}）` : "（未啟用聯網搜尋）";
+      const searchLabel = config.tools.search ? `（聯網搜尋：${config.tools.search.provider}）` : "（未啟用一般網搜）";
       console.log(`工具呼叫已啟用：${tools.names.join("、")}${searchLabel}`);
     } else {
       console.log(args.noTools ? "工具呼叫已由 --no-tools 停用。" : "工具呼叫未啟用（TOOLS_ENABLED=false）。");

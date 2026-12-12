@@ -79,6 +79,7 @@ cp .env.example .env
 | `COMMAND_CHANNELS` | 搭配 `COMMAND_CHANNEL_MODE` 的斜線指令黑／白名單頻道 ID，逗號分隔 | 留空 |
 | `USER_COOLDOWN_MS` | 同一使用者在 Discord 重複觸發的冷卻時間（毫秒，`0` 為不限制） | `3000` |
 | `TOOLS_ENABLED` | 是否啟用模型工具呼叫（含目前日期時間與聯網搜尋） | `true` |
+| `THREADS_ACCESS_TOKEN` | 選填。填入取得 `threads_basic`、`threads_keyword_search` 權限的 Meta Threads 使用者存取權杖，重啟後可問「幫我查脆上最近怎麼討論台北捷運」。需開啟 `TOOLS_ENABLED`，可與一般網搜並用，共用搜尋筆數與逾時設定。查詢關鍵字會送到 Meta，只讀取公開貼文。權杖僅存本機，失效時需更新。 | 留空（停用） |
 | `SEARCH_PROVIDER` | 聯網搜尋服務：`tavily`、`searxng`，或留空停用 | 留空（停用） |
 | `TAVILY_API_KEY` | Tavily API 金鑰（`SEARCH_PROVIDER=tavily` 時必填） | 無 |
 | `SEARXNG_URL` | 自架 SearXNG 網址（`SEARCH_PROVIDER=searxng` 時必填） | 無 |
@@ -285,6 +286,84 @@ GPT-SoVITS 官方程式預設開啟 `cudnn.benchmark`，每遇到新的輸入長
 **RAG 查詢判斷的請求**也採同樣的追加方式：每個文字頻道另有一份很短的「判斷逐字稿」（固定的判斷規則 → 最近 3 句對話與本次提問），之後每輪沿用上一輪送出的內容，只往後追加上一輪的判斷結果、上次之後頻道裡新出現的對話（每行最多 120 字）與本次提問。這份逐字稿只在記憶體中，與主對話的逐字稿各自獨立。下列情況會改回整批重建（內容與單次判斷請求相同）：該頻道還沒有判斷逐字稿、超過 30 分鐘沒有判斷、已累積 12 輪、估計長度超過上限、單輪新增對話超過 8 行、最近 3 句對話有逐字稿裡看不到的訊息（例如中間的訊息被刪除）、使用 `/reset` 等會讓主對話逐字稿失效的指令、讀不到頻道訊息、判斷請求失敗，或模型的判斷結果不是預期的簡短 JSON。`PROMPT_CACHE_LAYOUT=false` 時每輪都是獨立的單次判斷請求。
 
 語音回覆送往 TTS 前會先清除模型偶發加上的方括號發話者名字（例如 `[NICK] 早～` 會改成 `NICK 早～`，複誦台詞的 `[NICK：…]` 與只有大肥魚自己名字的括號會整段移除），語系、Live2D 等標記與一般括號不受影響。
+
+## Threads 技能
+
+大肥魚只在本輪提問提到 Threads、脆上的內容或貼出 Threads 連結時，才會載入 [查詢策略](skills/threads/SKILL.md) 和一個 `threads` 工具。這個判斷使用文字規則，不需額外呼叫模型。提及平台會讓工具可用，模型仍自行決定是否查詢。後續只說「那留言呢」不會沿用上一輪的權限，請說「那篇脆的留言呢」或附上原文連結。人設、歷史、工具回傳的文字都不會單獨啟用技能。
+
+工具以 `action` 選操作，以 `value` 傳查詢內容。僅設定官方 API 時只開放 `search`。讀取服務另支援 `post`、`replies`、`conversation`、`profile`、`posts` 和 `trending`。若上下文不足以同時容納策略和工具，該輪保留原有的一般工具。
+
+[Mastra Studio](studio/README.md) 的大肥魚 Agent 會在每次生成及串流開始前判斷最新使用者訊息，同時選擇原生技能和唯讀工具。Discord 使用既有 ChatEngine，兩者共用同一份策略與操作白名單。
+
+## Threads 唯讀服務
+
+此服務以 Playwright 閱讀網頁，提供專案內部的 JSON API。官方 Threads API 的存取權杖可留空。大肥魚使用獨立的公開瀏覽工作階段，無法取得專屬帳號的個人化動態、登入狀態或帳密。私人動態請勿轉貼至 Discord。
+
+在專案的本機 `.env` 設定 `THREADS_READER_URL=http://127.0.0.1:8787` 和 `THREADS_READER_KEY`。請用密碼管理員產生 64 位隨機英數字作為金鑰，避免提交或分享。設定讀取服務後，搜尋優先使用此服務。停用 `TOOLS_ENABLED` 會停用所有模型工具。
+
+在本機執行 `npm ci`、`npm run threads:setup` 和 `npm run build` 後，用 `node dist/threads-server.js` 啟動服務，預設只監聽本機。在相同設定下啟動大肥魚即可詢問「幫我查脆上最近怎麼討論台北捷運」或「幫我讀這篇脆的留言，附上原文連結」。模型只需取出貼文網址中 `/post/` 後方的短碼。
+
+使用 Docker Compose 時，保留本機 `.env` 的金鑰設定，Compose 會配置內部網址。以下第一行只啟動讀取服務，第二行才會啟動 Discord 機器人。沿用現有模型端點，請確認容器能存取該位址。
+
+```sh
+docker compose -f compose.threads.yaml up -d --build threads-reader
+docker compose -f compose.threads.yaml --profile bot up -d
+```
+
+服務只接受附有 `Authorization: Bearer <金鑰>` 的 GET，不要將 8787 映射到公開網路。任何持有金鑰的人均可查詢帳號動態。互動登入前請確保沒有讀取工作使用同一份瀏覽器設定檔。
+
+| 內部路徑 | 功能 |
+| --- | --- |
+| `/threads/search?q=關鍵字` | 查詢公開貼文 |
+| `/threads/posts/:id` | 取得公開原文 |
+| `/threads/posts/:id/replies` | 讀取推估的第一層回覆 |
+| `/threads/posts/:id/conversation` | 讀取原文及可見回覆，依畫面分組和縮排推估層級 |
+| `/threads/users/:username` | 讀取公開頁面簡介 |
+| `/threads/users/:username/posts` | 查詢公開貼文，帳號不含 @ |
+| `/threads/trending` | 僅在公開搜尋頁列出熱門話題時提供 |
+| `/threads/status` | 專屬瀏覽器的登入狀態，僅限內部 API |
+| `/threads/feed` | 專屬瀏覽器的首頁動態，僅限內部 API |
+
+成功時回傳 `data` 陣列。內容查詢一律標示 `partial: true`，只取目前載入的文字，列表最多 10 筆，討論最多 40 筆。`groupId` 表示畫面上同一組的首則回覆，無法保證直接父子關係。找不到可辨識內容時回傳 503，忙碌時回傳 429。瀏覽器拒絕 POST、WebSocket 和未列入白名單的請求，因此部分頁面、熱門話題及後續分頁可能無法讀取。一般瀏覽仍可能影響曝光及推薦。讀取服務不執行登入，互動登入視窗請限本人使用。
+
+## Docker 部署
+
+在專案根目錄建置。映像包含編譯好的後端、正式依賴、Playwright 指定版本的 Chromium 和 Linux 瀏覽器相依套件。建置需要網路，並會以非 root 帳號測試開啟本機空白頁。主機無需安裝 Node.js 或 Chrome。
+
+```sh
+docker build -t dafeiyu:local .
+docker run --rm --init --network none dafeiyu:local npm run threads:setup
+```
+
+第二行是選用的離線檢查。要啟動 Discord 機器人時，準備容器可讀的本機設定檔，確認服務位址可從容器連線。同一台主機重建容器時請沿用以下兩個具名磁碟區。
+
+```sh
+docker run --init --shm-size=1g --env-file .env -v dafeiyu-data:/app/data -v dafeiyu-threads:/home/node/.dafeiyu/threads dafeiyu:local
+```
+
+映像不含本機資料庫、權杖、瀏覽器登入狀態或選用的語音模型。請保護磁碟區的存取權限。換機建立新磁碟區時需重新授權。建置檢查僅確認瀏覽器可啟動，留言讀取由下方獨立服務提供。
+
+### 容器首次登入 Threads
+
+在首次啟動後端前，或需要重新驗證且沒有其他程序使用該瀏覽器設定檔時，執行以下指令。此容器只用於互動登入，不需傳入後端的環境變數。
+
+```sh
+docker run --rm -it --init --shm-size=1g -p 127.0.0.1:6080:6080 -v dafeiyu-threads:/home/node/.dafeiyu/threads dafeiyu:local sh scripts/threads-login.sh
+```
+
+1. 在終端機輸入本次專用的 8 位隨機英數字密碼。輸入時不會顯示字元。請勿使用 Threads 帳號密碼。
+2. 在本機開啟 [登入視窗](http://127.0.0.1:6080/vnc.html)，點選連線並輸入剛才的臨時密碼。若主機在遠端，請先在本機執行 `ssh -N -L 6080:127.0.0.1:6080 使用者@主機`。此介面使用明文 HTTP，只限受信任的本機或 SSH 通道，請勿公開連接埠。
+3. 確認遠端 Chromium 的網址為 Threads 官方網站，再手動登入。完成後關閉畫面內的 Chromium 視窗，等待容器退出。只關閉本機 noVNC 分頁會讓容器繼續執行。登入容器最長執行 15 分鐘。
+
+### 選用自動登入
+
+登入指令可讀取 `THREADS_AUTO_LOGIN=true`、`THREADS_USERNAME`、`THREADS_PASSWORD`。容器可在映像名稱前加上 `--env-file .env.threads`，該檔只放這三項。非容器預設讀取工作目錄的 `.env`，也可用 `THREADS_ENV_FILE` 指定檔案。確認自動登入前，請只使用自己的專屬帳號。程式僅在辨識到 Threads 官方登入頁的空白表單時嘗試一次，若已登入、需要驗證或頁面無法辨識，請在視窗確認。後端啟動不會自行送出帳密。
+
+## Threads 專用瀏覽器（非 Docker 部署）
+
+部署時保留 `scripts/threads-browser.mjs`、`package.json` 和 `package-lock.json`。在目標機器執行 `npm ci`，再以執行後端的帳號執行 `npm run threads:setup`。首次安裝需要網路，程式會下載對應平台的 Chromium 並在本機空白頁測試啟動。Linux 若缺少系統函式庫，可由管理員執行 `npx playwright install-deps chromium`。
+
+在有圖形桌面的環境執行 `npm run threads:login` 即可開啟 Threads 手動登入，完成後關閉視窗。此指令也會自動補裝瀏覽器。專用資料位於執行帳號家目錄下的 `.dafeiyu/threads/profile`，請勿打包或提交。換機後需重新登入。這兩個指令只管理瀏覽器，實際讀取請啟動獨立服務。
 
 ## 終端機聊天
 

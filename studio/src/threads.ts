@@ -1,0 +1,65 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { resolve } from "node:path";
+import { Agent } from "@mastra/core/agent";
+import { createTool } from "@mastra/core/tools";
+import { z } from "zod";
+import { readerTools, type ReaderConfig } from "../../src/tools/threads-reader.js";
+import { threadsActions, threadsTool, wantsThreads } from "../../src/tools/threads-skill.js";
+
+function latestText(input: unknown): string {
+  const last = Array.isArray(input) ? input.at(-1) : input;
+  if (typeof last === "string") return last;
+  if (last?.role !== "user") return "";
+  const content = last.content;
+  if (typeof content === "string") return content;
+  const parts = Array.isArray(content) ? content : (content?.parts ?? last.parts);
+  return Array.isArray(parts)
+    ? parts
+        .filter((p) => p?.type === "text" && typeof p.text === "string")
+        .map((p) => p.text)
+        .join("\n")
+    : "";
+}
+
+// Mastra 在 input processors 之前解析 skills 和 tools。隔離每次呼叫，避免並行對話共用開關。
+const enabled = new AsyncLocalStorage<boolean>();
+export class FishAgent extends Agent {
+  override generate = ((...args: Parameters<Agent["generate"]>) =>
+    enabled.run(wantsThreads(latestText(args[0])), () => super.generate(...args))) as Agent["generate"];
+  override stream = ((...args: Parameters<Agent["stream"]>) =>
+    enabled.run(wantsThreads(latestText(args[0])), () => super.stream(...args))) as Agent["stream"];
+}
+
+export function threadsIntegration(
+  checkout: string,
+  env: Record<string, string | undefined>,
+  request: typeof fetch = fetch,
+) {
+  const url = env.THREADS_READER_URL?.trim();
+  const key = env.THREADS_READER_KEY?.trim();
+  if (!url || /^(false|0|no|off)$/i.test(env.TOOLS_ENABLED?.trim() ?? "")) return;
+  if (
+    !/^http:\/\/(127\.0\.0\.1|threads-reader):8787$/.test(url) ||
+    !key ||
+    !/^[a-zA-Z0-9_-]{32,128}$/.test(key)
+  )
+    throw new Error("請確認 Threads 唯讀服務的網址與金鑰設定");
+  const config: ReaderConfig = { url, key };
+  const handler = threadsTool(readerTools(config, request));
+  const tool = createTool({
+    id: "threads",
+    description: handler.definition.function.description,
+    inputSchema: z
+      .object({
+        action: z.enum(threadsActions),
+        value: z.string().max(100).optional(),
+      })
+      .strict(),
+    execute: async (args) => (enabled.getStore() ? handler.execute(args) : "本輪未啟用 Threads。"),
+  });
+  const path = resolve(checkout, "skills", "threads").replaceAll("\\", "/");
+  return {
+    skills: () => (enabled.getStore() ? [path] : []),
+    tools: (): Record<string, typeof tool> => (enabled.getStore() ? { threads: tool } : {}),
+  };
+}

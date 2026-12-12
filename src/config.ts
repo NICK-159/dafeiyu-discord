@@ -72,6 +72,8 @@ export interface WebSearchConfig {
 export interface ToolsConfig {
   enabled: boolean;
   search: WebSearchConfig | null;
+  reader?: { url: string; key: string };
+  threads?: { accessToken: string; maxResults: number; timeoutMs: number };
 }
 
 export interface VisionConfig {
@@ -500,10 +502,16 @@ function parseHttpUrl(raw: string, name: string): string {
 function loadToolsConfig(env: Env): ToolsConfig {
   const enabled = readBool(env, "TOOLS_ENABLED", true);
   const rawProvider = env.SEARCH_PROVIDER?.trim().toLowerCase() ?? "";
-  if (!rawProvider) {
+  const accessToken = enabled && env.THREADS_ACCESS_TOKEN?.trim();
+  const url = enabled && env.THREADS_READER_URL?.trim();
+  const key = env.THREADS_READER_KEY?.trim();
+  if (url && (!/^http:\/\/(127\.0\.0\.1|threads-reader):8787$/.test(url) || !key || !/^[a-zA-Z0-9_-]{32,128}$/.test(key))) {
+    throw new ConfigError("請確認 THREADS_READER_URL 為本機或內部服務，並設定 THREADS_READER_KEY");
+  }
+  if (!rawProvider && !accessToken && !url) {
     return { enabled, search: null };
   }
-  if (rawProvider !== "tavily" && rawProvider !== "searxng") {
+  if (rawProvider && rawProvider !== "tavily" && rawProvider !== "searxng") {
     throw new ConfigError("SEARCH_PROVIDER 只支援 tavily 或 searxng（留空可停用聯網搜尋）");
   }
   if (!enabled) {
@@ -513,13 +521,18 @@ function loadToolsConfig(env: Env): ToolsConfig {
   const maxResults = readInt(env, "SEARCH_MAX_RESULTS", 4, 1, 8);
   const timeoutMs = readInt(env, "SEARCH_TIMEOUT_MS", 15000, 1000, 60000);
 
+  const base = url && key ? { enabled, reader: { url, key } } : accessToken
+    ? { enabled, threads: { accessToken, maxResults, timeoutMs } }
+    : { enabled };
+  if (!rawProvider) return { ...base, search: null };
+
   if (rawProvider === "tavily") {
     const tavilyApiKey = env.TAVILY_API_KEY?.trim();
     if (!tavilyApiKey) {
       throw new ConfigError("SEARCH_PROVIDER=tavily 時必須設定 TAVILY_API_KEY");
     }
     return {
-      enabled,
+      ...base,
       search: {
         provider: "tavily",
         tavilyApiKey,
@@ -535,7 +548,7 @@ function loadToolsConfig(env: Env): ToolsConfig {
     throw new ConfigError("SEARCH_PROVIDER=searxng 時必須設定 SEARXNG_URL");
   }
   return {
-    enabled,
+    ...base,
     search: {
       provider: "searxng",
       tavilyApiKey: undefined,
