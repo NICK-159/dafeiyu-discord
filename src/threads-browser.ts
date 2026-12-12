@@ -31,6 +31,27 @@ export function canonicalPage(lookup: Lookup, raw: string) {
   return /^\/(?:t|@[\w.]+\/post)\/([\w-]+)\/?$/.exec(url.pathname)?.[1] === lookup.value;
 }
 
+export function postContent(parts: string[]) {
+  // 只排除連續的播放器提示，保留作者單獨提到錯誤訊息的文字。
+  const body: string[] = [];
+  let unavailable = false;
+  for (let i = 0; i < parts.length; i++) {
+    if (
+      /^(?:很抱歉，播放此影片時發生問題。|Sorry, we're having trouble playing this video\.)$/i.test(parts[i]!) &&
+      /^(?:瞭解詳情|了解詳情|Learn more)$/i.test(parts[i + 1] ?? "")
+    ) {
+      unavailable = true;
+      i++;
+    } else {
+      body.push(parts[i]!.replace(/\n(?:翻譯|See translation)$/i, "").trim());
+    }
+  }
+  return {
+    text: body.join(" ").slice(0, 700),
+    ...(unavailable ? { mediaNote: "Reader 未讀取影片畫面。僅依文字回答，勿推斷作者或其他人播放失敗。" } : {}),
+  };
+}
+
 export async function readPage(page: Page, lookup: Lookup) {
   const target = origin + lookup.path;
   const context = page.context();
@@ -164,7 +185,7 @@ export async function readPage(page: Page, lookup: Lookup) {
       const link = time?.closest<HTMLAnchorElement>('a[href*="/post/"]');
       const match = link?.pathname.match(/^\/@([\w.]+)\/post\/([\w-]+)\/?$/);
       if (!link || !match || link.origin !== location.origin || !el.getClientRects().length) return [];
-      const text = Array.from(el.querySelectorAll<HTMLElement>("span[dir=auto]"))
+      const parts = Array.from(el.querySelectorAll<HTMLElement>("span[dir=auto]"))
         .filter(
           (s) =>
             !s.closest("a,time,[role=button]") &&
@@ -173,9 +194,7 @@ export async function readPage(page: Page, lookup: Lookup) {
             s.getClientRects().length,
         )
         .map((s) => s.innerText.trim())
-        .filter(Boolean)
-        .join(" ")
-        .slice(0, 700);
+        .filter(Boolean);
       // 公開版常把同一串的回覆放在相鄰容器，未揭露確切父子關係。
       const group = el.parentElement?.parentElement;
       const first = group?.querySelector("[data-pressable-container]");
@@ -191,7 +210,7 @@ export async function readPage(page: Page, lookup: Lookup) {
           threadHead,
           id: match[2]!,
           username: match[1]!,
-          text,
+          parts,
           timestamp: time?.dateTime,
           permalink: link.origin + link.pathname,
           x: el.getBoundingClientRect().x,
@@ -203,7 +222,8 @@ export async function readPage(page: Page, lookup: Lookup) {
   const root = rows.find((row) => row.id === lookup.value);
   if (thread && (!root || rows[0]?.id !== root.id)) return [];
   return rows
-    .flatMap(({ x, threadHead, ...post }) => {
+    .flatMap(({ x, threadHead, parts, ...metadata }) => {
+      const post = { ...metadata, ...postContent(parts) };
       if (seen.has(post.id)) return [];
       seen.add(post.id);
       if (kind === "posts" && post.username.toLowerCase() !== lookup.value?.toLowerCase()) return [];

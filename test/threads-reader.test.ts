@@ -3,9 +3,17 @@ import { once } from "node:events";
 import test from "node:test";
 import { loadAppConfig } from "../src/config.js";
 import { readerServer, parseLookup } from "../src/threads-http.js";
-import { allowedRead, canonicalPage } from "../src/threads-browser.js";
+import { allowedRead, canonicalPage, postContent } from "../src/threads-browser.js";
 import { createToolsFromConfig } from "../src/tools/tools.js";
 import { readerTools } from "../src/tools/threads-reader.js";
+
+test("播放器提示與作者內文分開", () => {
+  const error = "很抱歉，播放此影片時發生問題。";
+  const result = postContent(["第一段", "第二段\n翻譯", error, "瞭解詳情"]);
+  assert.equal(result.text, "第一段 第二段");
+  assert.ok(result.mediaNote);
+  assert.deepEqual(postContent([error]), { text: error });
+});
 
 const key = "x".repeat(40);
 test("Threads 拒絕操作端點、任意網址及參數夾帶", () => {
