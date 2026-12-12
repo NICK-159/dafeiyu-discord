@@ -22,16 +22,16 @@ const traceResponse = z.object({ spans: z.array(z.object({
   spanType: z.string(),
   entityId: z.string().nullish(),
   endedAt: z.unknown(),
-  input: z.object({ layout: z.string().optional() }).nullish(),
-  output: z.union([z.object({ cachedTokens: z.number().optional() }), z.boolean()]).nullish(),
+  input: z.object({ layout: z.string().optional() }).passthrough().nullish(),
+  output: z.union([z.object({ cachedTokens: z.number().optional() }).passthrough(), z.boolean()]).nullish(),
 })) });
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, full = false) {
   const chat = new LibSQLStore({ id: "chat", url: ":memory:" });
   const traces = new LibSQLStore({ id: "traces", url: ":memory:" });
   const storage = await studioStorage(chat, traces);
   const mastra = new Mastra({ storage, logger: false });
-  const turns = await createBotRuntime(".", traces);
+  const turns = await createBotRuntime(".", traces, full);
   t.after(async () => {
     await turns.close();
     await mastra.shutdown();
@@ -225,4 +225,57 @@ test("同一個 Agent 同時處理兩個頻道，未註冊的工具與參數錯�
   assert.deepEqual(await Promise.all([exercise("A"), exercise("B")]), ["SKIP_PRIVATE_A", "SKIP_PRIVATE_B"]);
   const spans = await read(2);
   assert.equal(spans.filter(s => s.spanType === "tool_call").length, 4);
+});
+
+test("完整模式從 Studio API 可讀取每一層輸入輸出，真正的工具參數與第二輪脈絡均經遮罩", async t => {
+  const { turns, read } = await setup(t, true);
+  const registry = new ToolRegistry().register({
+    name: "lookup", definition: { type: "function", function: {
+      name: "lookup", description: "查詢天氣", parameters: { type: "object" },
+    } },
+    async execute() { return "晴天，token=SKIP_PRIVATE_RESULT"; },
+  });
+  let step = 0;
+  const completer: ChatCompleter = {
+    async complete() { throw new Error("不該走此路徑"); },
+    async completeWithTools() {
+      if (!step++) return {
+        type: "tool_calls", content: null, toolCalls: [{
+          name: "lookup", id: "example", arguments: '{"city":"台北","apiKey":"SKIP_PRIVATE_KEY"}',
+        }],
+      };
+      return { type: "text", content: "[tone:生氣]今天晴天！", usage: {promptTokens:111,cachedTokens:77} };
+    },
+  };
+  const engine = new ChatEngine({ ...config, persona: "測試人設", turns, completer, tools:registry });
+  assert.equal(await engine.reply("test", "台北天氣？密碼=SKIP_PRIVATE_PASSWORD"), "今天晴天！");
+  const spans = await read(1);
+  for (const type of ["workflow_run","workflow_step","agent_run","model_generation","model_step","model_inference","tool_call"]) {
+    const found = spans.filter(s=>s.spanType === type);
+    assert.ok(found.length && found.every(s=>s.input && s.output), type);
+  }
+  const workflow = spans.find(s=>s.spanType === "workflow_run")!;
+  assert.match(JSON.stringify(workflow.input), /台北天氣/);
+  assert.deepEqual(workflow.output, { answer:"今天晴天！" });
+  const tool = spans.find(s=>s.spanType === "tool_call")!;
+  assert.match(JSON.stringify(tool.input), /台北/);
+  assert.match(JSON.stringify(tool.output), /晴天/);
+  const inference = spans.find(s=>s.spanType === "model_inference" && s.name.endsWith("1"))!;
+  assert.match(JSON.stringify(inference.input), /測試人設/);
+  assert.match(JSON.stringify(inference.input), /晴天/);
+  assert.match(JSON.stringify(inference.output), /tone:生氣/);
+});
+
+test("遮罩本機設定、憑證、圖片位元組，保留自然語言與一般工具內容", async () => {
+  const { createRedactor } = await import("../trace-content.mjs");
+  const clean = createRedactor({ LLM_API_KEY: "SKIP_PRIVATE_CONFIG", RTMP_STREAM_KEY: "SKIP_PRIVATE_STREAM" });
+  const masked = clean({
+    auth: "Bearer SKIP_PRIVATE_AUTH", url: "https://example.com/?token=SKIP_PRIVATE_QUERY",
+    bot: "SKIP_PRIVATE_CONFIG SKIP_PRIVATE_STREAM", text: "一般遊戲內容",
+    image_url: { url: "data:image/png;base64,YWJj" }, secret: "SKIP_PRIVATE_FIELD",
+    path: "D:\\Repo\\SKIP_PRIVATE_PATH",
+  });
+  assert.doesNotMatch(JSON.stringify(masked), /SKIP_PRIVATE|YWJj/);
+  assert.match(JSON.stringify(masked), /一般遊戲內容/);
+  assert.match(JSON.stringify(masked), /image\/png 3 bytes/);
 });

@@ -16,7 +16,7 @@ import {
   normalizeVoiceLanguageTags,
   truncateToTokens,
 } from "./text.js";
-import { directTurns, type TurnInfo, type TurnRunner, type PendingTools } from "./turn-runner.js";
+import { directTurns, type TurnInfo, type TurnRunner, type PendingTools, type ModelTrace } from "./turn-runner.js";
 import type { ToolRegistry } from "../tools/tools.js";
 import type { ImageInput } from "./vision.js";
 
@@ -537,12 +537,26 @@ export class ChatEngine implements Replier {
         }
       }
       const normalizeVoice = (text: string) => channelId.startsWith("voice:") ? normalizeVoiceLanguageTags(text) : text;
-      const { content: rawAnswer, sent, usage, toolsSent } = await this.completeTurn({
+      const finalize = (rawAnswer: string): string => {
+        context?.stream?.signal.throwIfAborted();
+        const afterContext = context?.onRawReply ? context.onRawReply(rawAnswer) : rawAnswer;
+        const hookOpts = context?.skipLive2d ? { skipLive2d: true } : undefined;
+        const transformed = this.transformReply
+          ? this.transformReply(afterContext, channelId, hookOpts)
+          : afterContext;
+        const cleanedEcho = label ? stripLeakedSpeakerEcho(transformed, label) : transformed;
+        const safeText = cleanedEcho.trim() || "……";
+        const formatted = normalizeVoice(this.formatReply ? this.formatReply(safeText) : safeText);
+        context?.onFormattedReply?.(formatted);
+        // 語系標記與語氣標記只給語音合成用（經 onFormattedReply 交出去）；回傳值、歷史與逐字稿一律是剝除後的文字。
+        return stripSpeechEmotionTags(stripSpeechLanguageTags(formatted)).trim() || "……";
+      };
+      const { content: answer, sent, usage, toolsSent } = await this.completeTurn({
         source: channelId.startsWith("voice:") ? "voice" : "text",
         layout: built.layout?.mode ?? "legacy",
         streaming: Boolean(context?.stream),
         tools: tools?.size ?? 0,
-      }, built.messages, tools, context?.stream && {
+      }, built.messages, userContents.join("\n"), finalize, tools, context?.stream && {
         signal: context.stream.signal,
         preview: raw => {
           if (context.stream!.signal.aborted) return;
@@ -553,17 +567,6 @@ export class ChatEngine implements Replier {
         },
       });
       context?.stream?.signal.throwIfAborted();
-      const afterContext = context?.onRawReply ? context.onRawReply(rawAnswer) : rawAnswer;
-      const hookOpts = context?.skipLive2d ? { skipLive2d: true } : undefined;
-      const transformed = this.transformReply
-        ? this.transformReply(afterContext, channelId, hookOpts)
-        : afterContext;
-      const cleanedEcho = label ? stripLeakedSpeakerEcho(transformed, label) : transformed;
-      const safeText = cleanedEcho.trim() || "……";
-      const formatted = normalizeVoice(this.formatReply ? this.formatReply(safeText) : safeText);
-      context?.onFormattedReply?.(formatted);
-      // 語系標記與語氣標記只給語音合成用（經 onFormattedReply 交出去）；回傳值、歷史與逐字稿一律是剝除後的文字。
-      const answer = stripSpeechEmotionTags(stripSpeechLanguageTags(formatted)).trim() || "……";
       // 用了過期脈絡的那一輪不留在短期歷史：提問發生在 reset／失效之前，回覆也可能引用已刪除的記憶。
       if (!staleContext) {
         for (const userMessage of built.historyUserMessages) {
@@ -639,6 +642,8 @@ export class ChatEngine implements Replier {
   private async completeTurn(
     info: TurnInfo,
     initialMessages: LlmMessage[],
+    question: string,
+    finalize: (raw: string) => string,
     tools?: ToolRegistry,
     stream?: ReplyStream,
   ): Promise<TurnResult> {
@@ -648,13 +653,13 @@ export class ChatEngine implements Replier {
     const last = messages.at(-1)?.content;
     const input = Array.isArray(last) ? last.map(part => part.type === "text" ? part.text : "").join("") : last;
     const content = await this.turns.run({
-      info,
+      info, question, finalize,
       instructions: messages[0]?.role === "system" ? messages[0].content : this.persona,
       input: input || "（圖片）",
       toolNames: tools?.names ?? [],
       maxSteps: this.maxToolRounds + 1,
       signal: stream?.signal,
-      infer: async (results) => {
+      infer: async (results, trace) => {
         stream?.signal.throwIfAborted();
         if (result || round > this.maxToolRounds) throw new Error("對話流程已結束");
         const previous = messages.at(-1);
@@ -663,7 +668,7 @@ export class ChatEngine implements Replier {
         calls.forEach((call, i) => {
           messages.push({ role: "tool", tool_call_id: call.id, content: results[i]! });
         });
-        const next = await this.completeRound(messages, tools, stream, round++);
+        const next = await this.completeRound(messages, tools, stream, round++, trace);
         if ("calls" in next) return next;
         result = next;
         return { content: next.content, usage: next.usage };
@@ -679,17 +684,24 @@ export class ChatEngine implements Replier {
     tools: ToolRegistry | undefined,
     stream: ReplyStream | undefined,
     round: number,
+    trace?: ModelTrace,
   ): Promise<TurnResult | PendingTools> {
     if (!tools?.size || !this.completer.completeWithTools) {
+      trace?.request(turnMessages);
       const result = this.completer.completeDetailed
         ? await this.completer.completeDetailed(turnMessages, stream)
         : { content: await this.completer.complete(turnMessages), usage: undefined };
+      trace?.response(result);
       return { content: result.content, sent: turnMessages, usage: result.usage, toolsSent: false };
     }
 
     const definitions = tools.definitions;
-    const infer = (available: typeof definitions | undefined) =>
-      this.completer.completeWithTools!(turnMessages, available, stream);
+    const infer = async (available: typeof definitions | undefined) => {
+      trace?.request(turnMessages, available);
+      const reply = await this.completer.completeWithTools!(turnMessages, available, stream);
+      trace?.response(reply);
+      return reply;
+    };
     if (round < this.maxToolRounds) {
       const turn = await infer(definitions);
       if (turn.type === "text") {

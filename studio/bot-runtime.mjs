@@ -1,3 +1,4 @@
+import { captureTurn, createRedactor } from "./trace-content.mjs";
 import { openTraces } from "./trace-storage.mjs";
 import { Mastra } from "@mastra/core";
 import { createStep, createWorkflow } from "@mastra/core/workflows";
@@ -6,12 +7,12 @@ import { MastraStorageExporter, Observability } from "@mastra/observability";
 import { z } from "zod";
 import { discordAgent, generateReply } from "./bot-agent.mjs";
 
-// 原生 Agent span 包含完整對話與工具輸入。匯出時僅保留結構與數字，不轉存任何提示、工具資料或錯誤詳情。
+// 只轉存白名單欄位。需要顯示對話時，另外附上經過遮罩的實際 Strata 請求和工具資料。
 const visible = new Set([
   SpanType.WORKFLOW_RUN, SpanType.WORKFLOW_STEP, SpanType.AGENT_RUN, SpanType.MODEL_GENERATION,
   SpanType.MODEL_STEP, SpanType.MODEL_INFERENCE, SpanType.TOOL_CALL,
 ]);
-function safeSpan(span) {
+function safeSpan(span, captures) {
   const usage = span.attributes?.usage;
   const saved = {};
   for (const key of [
@@ -32,6 +33,7 @@ function safeSpan(span) {
       cachedTokens: usage.inputDetails?.cacheRead,
     };
   }
+  if (span.endTime) captures.get(span.traceId)?.attach(span, saved);
   return saved;
 }
 
@@ -42,7 +44,7 @@ const input = z.object({
 });
 const output = z.object({ completed: z.boolean() });
 
-function workflow(id, pending) {
+function workflow(id, pending, captures, clean) {
   const round = createStep({
     id: "model-and-tools",
     inputSchema: input,
@@ -52,7 +54,15 @@ function workflow(id, pending) {
       const turn = pending.get(runId);
       if (!turn || turn.done) throw new Error("找不到進行中的對話");
       try {
-        turn.text = await generateReply(mastra.getAgent("discord"), turn.plan, tracingContext);
+        const traceId = tracingContext?.currentSpan?.traceId;
+        const capture = clean && traceId ? captureTurn(turn.plan, clean) : undefined;
+        if (capture) {
+          turn.traceId = traceId;
+          captures.set(traceId, capture);
+        }
+        const raw = await generateReply(mastra.getAgent("discord"), turn.plan, tracingContext, capture);
+        turn.text = turn.plan.finalize(raw);
+        capture?.finish(turn.text);
         turn.done = true;
         return { completed: true };
       } catch (error) {
@@ -71,12 +81,14 @@ function workflow(id, pending) {
 }
 
 /** @returns {Promise<import("../src/core/turn-runner.js").BotRuntime>} */
-export async function createBotRuntime(root, storage = openTraces(root)) {
+export async function createBotRuntime(root, storage = openTraces(root), traceContent = false) {
+  const captures = new Map();
+  const clean = traceContent ? createRedactor() : undefined;
   const pending = new Map();
   const observability = new Observability({
     configs: { local: { serviceName: "dafeiyu-discord",
       spanFilter: span => visible.has(span.type),
-      exporters: [new MastraStorageExporter({ maxBatchWaitMs: 500, customSpanFormatter: safeSpan })] } },
+      exporters: [new MastraStorageExporter({ maxBatchWaitMs: 500, customSpanFormatter: span => safeSpan(span, captures) })] } },
   });
   let mastra;
   try {
@@ -85,8 +97,8 @@ export async function createBotRuntime(root, storage = openTraces(root)) {
       storage, observability, logger: false,
       agents: { discord: discordAgent() },
       workflows: {
-        text: workflow("discord-text", pending),
-        voice: workflow("discord-voice", pending),
+        text: workflow("discord-text", pending, captures, clean),
+        voice: workflow("discord-voice", pending, captures, clean),
       },
     });
   } catch (error) {
@@ -107,6 +119,7 @@ export async function createBotRuntime(root, storage = openTraces(root)) {
         throw turn.error ?? error;
       } finally {
         pending.delete(run.runId);
+        if (turn.traceId) captures.delete(turn.traceId);
       }
     },
     async close() {
