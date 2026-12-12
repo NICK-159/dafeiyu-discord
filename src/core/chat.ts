@@ -161,6 +161,24 @@ export interface HistoryEntry {
   id: string;
   role: "user" | "assistant";
   content: string;
+  /** 由 Discord 層核對作者與回覆邊界，原始 ID 不參與模型文字。 */
+  continuation?: { after: string; bodyStart: number };
+}
+
+export function groupHistory(entries: readonly HistoryEntry[]): ChatMessage[] {
+  const messages: ChatMessage[] = [];
+  let previous: HistoryEntry | undefined;
+  for (const entry of entries) {
+    const last = messages.at(-1);
+    const link = entry.continuation;
+    if (link && previous?.id === link.after && last?.role === entry.role) {
+      last.content += "\n" + entry.content.slice(link.bodyStart);
+    } else {
+      messages.push({ role: entry.role, content: entry.content });
+    }
+    previous = entry;
+  }
+  return messages;
 }
 
 /**
@@ -401,6 +419,8 @@ interface PromptTranscript {
   messages: readonly LlmMessage[];
   /** 上一輪的最終回覆（寫入短期歷史的版本）；下一輪延續時才併入。 */
   pendingReply: string;
+  pendingTriggerId?: string | undefined;
+  pendingLastId?: string;
   /** 已納入的最大頻道訊息 ID；沒有訊息 ID 的路徑（語音、終端機）為 undefined。 */
   watermarkId: string | undefined;
   /** bot 已送出、內容已在逐字稿中的回覆分段訊息 ID。 */
@@ -819,6 +839,7 @@ export class ChatEngine implements Replier {
     for (const id of ids) {
       transcript.ownIds.delete(id);
       transcript.ownIds.add(id);
+      if (triggerId !== undefined && triggerId === transcript.pendingTriggerId) transcript.pendingLastId = id;
     }
     while (transcript.ownIds.size > MAX_OWN_MESSAGE_IDS) {
       const oldest = transcript.ownIds.values().next().value;
@@ -1002,7 +1023,7 @@ export class ChatEngine implements Replier {
     const entries = this.promptCacheLayout ? context?.historyEntries : undefined;
     let historyRemaining = historyBase + rollover;
     const history: readonly ChatMessage[] = entries
-      ? entries.slice(-this.historyMaxMessages).map(({ role, content: text }) => ({ role, content: text }))
+      ? groupHistory(entries.slice(-this.historyMaxMessages))
       : (context?.historyOverride ?? this.histories.get(channelId));
     // 分享連結時，歷史中其他成員的問題只提供背景，不是本輪待辦。
     const asHistory = ({ role, content }: ChatMessage): ChatMessage => ({
@@ -1104,6 +1125,7 @@ export class ChatEngine implements Replier {
           ? {
               system: systemContent,
               watermarkId,
+              pendingTriggerId: triggerId,
               ownIds: new Set(),
               turnIds: new Set(triggerId !== undefined ? [triggerId] : []),
               sections,
@@ -1186,15 +1208,18 @@ export class ChatEngine implements Replier {
         sections.set(section.key, section.text);
       }
     }
+    const pending: HistoryEntry = {
+      id: transcript.pendingLastId ?? "", role: "assistant", content: transcript.pendingReply,
+    };
     const appended: LlmMessage[] = [
-      { role: "assistant", content: transcript.pendingReply },
-      ...newEntries.map(asHistory),
+      ...groupHistory([pending, ...newEntries]).map(asHistory),
       ...toContextMessages(blocks),
       ...earlierUserMessages,
       finalUserMessage,
     ];
     // transcript.tokens 已含上一輪回覆（端點有回報用量時是實際值），這裡只加新追加部分的估計與工具保留。
-    let estimated = transcript.tokens + toolOverheadTokens;
+    const addedText = String(appended[0]!.content).slice(transcript.pendingReply.length);
+    let estimated = transcript.tokens + toolOverheadTokens + estimateTokens(addedText);
     for (let i = 1; i < appended.length; i++) estimated += estimateLlmMessageTokens(appended[i]!);
     if (estimated > Math.floor(this.promptBudget * TRANSCRIPT_BUDGET_RATIO)) {
       return rebuild(BUDGET_REBUILD_REASON, true);
@@ -1216,6 +1241,7 @@ export class ChatEngine implements Replier {
       draft: {
         system: systemContent,
         watermarkId,
+        pendingTriggerId: triggerId,
         ownIds: transcript.ownIds,
         turnIds,
         sections,

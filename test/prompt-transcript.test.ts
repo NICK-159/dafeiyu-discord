@@ -222,6 +222,51 @@ test("逐字稿追加：三人交錯發言，延續輪是上一輪的逐字延�
   assert.ok(replyG.length > 0);
 });
 
+test("頻道歷史同帳號一分鐘內合併，引用、同名不同帳號、其他機器人和逾時都分段", () => {
+  const channel = new FakeChannel();
+  const add = (text: string, time: number, extra: Partial<HistoryMessageInput> = {}) => {
+    channel.post("甲", text);
+    Object.assign(channel.messages.at(-1)!, { createdTimestamp: time }, extra);
+  };
+  add("第一句", 1);
+  add("第二句", 60001);
+  add("第三句", 60002);
+  add("隔了一分多", 120003);
+  add("回覆 A", 120003, { replyToId: "A" });
+  add("回覆 B", 120004, { replyToId: "B" });
+  add("同名", 120005, { authorId: "other" });
+  add("略過", 120006, { authorIsBot: true, authorId: "bot2" });
+  add("分開", 120007, { authorId: "other" });
+  add("大肥魚一", 120008, { authorId: BOT_ID, authorIsBot: true });
+  add("大肥魚二", 120009, { authorId: BOT_ID, authorIsBot: true });
+  add("大肥魚三", 180010, { authorId: BOT_ID, authorIsBot: true });
+  const result = prepareFetchedHistory(channel.messages, {
+    botId: BOT_ID, historyLow: 20, fetchLimit: 20, triggerId: "9999",
+  });
+  assert.deepEqual(result.historyOverride.map(m => m.content), [
+    "甲：第一句\n第二句", "甲：第三句", "甲：隔了一分多", "甲：回覆 A", "甲：回覆 B",
+    "甲：同名", "甲：分開", "大肥魚一\n大肥魚二", "大肥魚三",
+  ]);
+  assert.equal(result.replyFields.historyEntries?.length, 11);
+  assert.equal(result.recentIds.size, 12);
+});
+
+test("逐字稿追加只合併相鄰的補話與同一人的連續發言，保留原有前綴", async () => {
+  const { calls, completer } = recorder(() => "先回答");
+  const { engine } = makeEngine(completer);
+  const channel = new FakeChannel();
+  await ask(engine, channel, "小明", "問題");
+  channel.post(BOT_ID, "補一句");
+  channel.post("小美", "一");
+  channel.post("小美", "二");
+  channel.post("小美", "另外回覆");
+  channel.messages.at(-1)!.replyToId = "1000";
+  await ask(engine, channel, "甲", "繼續");
+  assert.deepEqual(calls[1]!.slice(0, calls[0]!.length), calls[0]);
+  assert.deepEqual(calls[1]!.slice(calls[0]!.length).map(textOf),
+    ["先回答\n補一句", "小美：一\n二", "小美：另外回覆", "甲：繼續"]);
+});
+
 test("逐字稿追加：分段送出的回覆不會再以頻道訊息重複出現，沒登記的補話仍會接上", async () => {
   const { calls, completer } = recorder((_m, n) => (n === 1 ? "第一段\n第二段" : "好"));
   const { engine, layouts } = makeEngine(completer);
@@ -666,7 +711,7 @@ test("逐字稿追加：每個重建原因各自成立（閒置逾時、system �
   assert.equal(saturated.fetchSaturated, true);
   await engine.reply(CH, "九", "小明", { ...saturated, ...withMemory });
   assert.deepEqual(last(), ["rebuild", "新訊息超出抓取範圍，無法銜接"]);
-  assert.deepEqual(calls.at(-1)!.slice(1, 4).map(textOf), ["阿華：閒聊2", "阿華：閒聊3", "阿華：閒聊4"]);
+  assert.equal(textOf(calls.at(-1)![1]!), "阿華：閒聊2\n閒聊3\n閒聊4");
 
   // /reset：清掉逐字稿；Discord 層之後只給重設時間點以後的訊息
   engine.resetChannel(CH);

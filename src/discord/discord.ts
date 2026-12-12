@@ -15,7 +15,7 @@ import {
 } from "discord.js";
 import type { ArchivedMessage, ChannelArchiveStore } from "../memory/archive.js";
 import type { AutoMemoryExtractor } from "../memory/auto-memory.js";
-import { describeError, type HistoryEntry, type Replier, type ReplyContext } from "../core/chat.js";
+import { describeError, groupHistory, type HistoryEntry, type Replier, type ReplyContext } from "../core/chat.js";
 import type { CommandChannelPolicy, LivenessConfig, VisionConfig } from "../config.js";
 import { GuildPersonaError, type GuildPersonaStore } from "./guild-persona.js";
 import type { ChatMessage } from "../core/llm.js";
@@ -293,6 +293,7 @@ export function stripBotMention(content: string, botId: string, botRoleId?: stri
 }
 
 export interface HistoryMessageInput {
+  replyToId?: string | undefined;
   id: string;
   createdTimestamp: number;
   authorId: string;
@@ -321,7 +322,7 @@ export function buildChannelHistory(
   botId: string,
   resetAfterTimestamp: number = 0,
 ): ChatMessage[] {
-  return selectChannelHistory(messages, botId, resetAfterTimestamp).map(({ role, content }) => ({ role, content }));
+  return groupHistory(selectChannelHistory(messages, botId, resetAfterTimestamp));
 }
 
 /** 同 buildChannelHistory，但每則保留訊息 ID（供引擎判斷哪些訊息已在 prompt 逐字稿中）。 */
@@ -330,23 +331,32 @@ export function selectChannelHistory(
   botId: string,
   resetAfterTimestamp: number = 0,
 ): HistoryEntry[] {
-  const sorted = [...messages]
-    .filter((msg) => {
-      if (msg.createdTimestamp <= resetAfterTimestamp) return false;
-      if (msg.isSystem || msg.isWebhook) return false;
-      if (msg.authorIsBot && msg.authorId !== botId) return false;
-      return msg.content.trim().length > 0;
-    })
-    .sort((a, b) => a.createdTimestamp - b.createdTimestamp || compareSnowflake(a.id, b.id));
-
-  return sorted.map((msg): HistoryEntry => {
-    const content = msg.content.trim();
-    if (msg.authorId === botId) {
-      return { id: msg.id, role: "assistant", content };
+  const sorted = [...messages].sort(
+    (a, b) => a.createdTimestamp - b.createdTimestamp || compareSnowflake(a.id, b.id),
+  );
+  const entries: HistoryEntry[] = [];
+  let groupStart: HistoryMessageInput | undefined;
+  for (const msg of sorted) {
+    const body = msg.content.trim();
+    if (msg.createdTimestamp <= resetAfterTimestamp || msg.isSystem || msg.isWebhook ||
+        (msg.authorIsBot && msg.authorId !== botId) || !body) {
+      groupStart = undefined;
+      continue;
     }
-    const label = cleanSpeakerName(msg.speaker);
-    return { id: msg.id, role: "user", content: label ? `${label}：${content}` : content };
-  });
+    const own = msg.authorId === botId;
+    const label = own ? "" : cleanSpeakerName(msg.speaker);
+    const prefix = label ? label + "：" : "";
+    const entry: HistoryEntry = { id: msg.id, role: own ? "assistant" : "user", content: prefix + body };
+    // 每次引用都是新段落，後續一般訊息可以接在該段落之下。
+    if (groupStart && groupStart.authorId === msg.authorId && !msg.replyToId &&
+        msg.createdTimestamp - groupStart.createdTimestamp <= 60_000) {
+      entry.continuation = { after: entries.at(-1)!.id, bodyStart: prefix.length };
+    } else {
+      groupStart = msg;
+    }
+    entries.push(entry);
+  }
+  return entries;
 }
 
 /** 一次抓回的頻道訊息整理結果：舊語意的近期對話與 ID 清單，加上交給引擎判斷差集的欄位。 */
@@ -376,9 +386,7 @@ export function prepareFetchedHistory(
   const recentIds = new Set(fetchedIds.slice(-opts.historyLow));
   const entries = selectChannelHistory(messages, opts.botId, opts.resetAfterTimestamp ?? 0);
   return {
-    historyOverride: entries
-      .filter((entry) => recentIds.has(entry.id))
-      .map(({ role, content }) => ({ role, content })),
+    historyOverride: groupHistory(entries.filter(entry => recentIds.has(entry.id))),
     recentIds,
     replyFields: {
       historyEntries: entries,
@@ -1328,6 +1336,7 @@ async function handleMessage(
         return {
           id: item.id,
           createdTimestamp: item.createdTimestamp,
+          replyToId: item.reference?.messageId,
           authorId: item.author.id,
           authorIsBot: item.author.bot,
           isWebhook: item.webhookId !== null,
