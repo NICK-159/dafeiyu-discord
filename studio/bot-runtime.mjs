@@ -1,3 +1,4 @@
+import { timingSpan, formatTiming } from "./threads-trace.mjs";
 import { captureTurn, createRedactor } from "./trace-content.mjs";
 import { openTraces } from "./trace-storage.mjs";
 import { Mastra } from "@mastra/core";
@@ -13,6 +14,7 @@ const visible = new Set([
   SpanType.MODEL_STEP, SpanType.MODEL_INFERENCE, SpanType.TOOL_CALL, SpanType.PROCESSOR_RUN,
 ]);
 function safeSpan(span, captures) {
+  if (timingSpan(span)) span = formatTiming(span);
   const usage = span.attributes?.usage;
   const saved = {};
   for (const key of [
@@ -21,6 +23,7 @@ function safeSpan(span, captures) {
     "rootEntityName", "parentEntityType", "parentEntityId", "parentEntityName", "errorCount", "outcome",
     "provider", "model", "timeToFirstTokenMs", "nestedUnderParent",
   ]) saved[key] = span[key];
+  if (timingSpan(span) && Number.isSafeInteger(span.output?.ms)) saved.output = { ms: span.output.ms };
   if (span.type === SpanType.WORKFLOW_RUN) saved.input = input.safeParse(span.input).data;
   if (span.errorInfo) saved.errorInfo = { message: "對話中斷" };
   if (usage) {
@@ -87,7 +90,7 @@ export async function createBotRuntime(root, storage = openTraces(root), traceCo
   const pending = new Map();
   const observability = new Observability({
     configs: { local: { serviceName: "dafeiyu-discord",
-      spanFilter: span => visible.has(span.type),
+      spanFilter: span => visible.has(span.type) || timingSpan(span),
       exporters: [new MastraStorageExporter({ maxBatchWaitMs: 500, customSpanFormatter: span => safeSpan(span, captures) })] } },
   });
   let mastra;

@@ -1,3 +1,4 @@
+import { tracePrefetch } from "./threads-trace.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Agent } from "@mastra/core/agent";
 import { createTool } from "@mastra/core/tools";
@@ -13,8 +14,8 @@ export function discordAgent() {
     maxRetries: 0,
     inputProcessors: () => active.getStore()?.prepareInput ? [{
       id: "threads-prefetch",
-      async processInput({ messageList }) {
-        await active.getStore().prepareInput();
+      async processInput({ messageList, tracing }) {
+        await tracePrefetch(tracing?.currentSpan, active.getStore().prepareInput);
         return messageList;
       },
     }] : [],

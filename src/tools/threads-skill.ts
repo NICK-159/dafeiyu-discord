@@ -1,3 +1,4 @@
+import { timed } from "../threads-timing.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { AgentTool } from "./tools.js";
@@ -104,7 +105,7 @@ export function threadsTool(available: readonly AgentTool[], currentText = "", r
         const shares = currentText.matchAll(/(?:^|[^\w./-])https?:\/\/(?:www\.)?threads\.(?:com|net)\/share\/([\w-]{1,48})(?=[/?#\s>)，。]|$)/giu);
         for (const [raw, code] of shares) {
           if (!code || (args.value !== code && args.value.replace(/[?#].*$/, "").replace(/\/$/, "") !== raw.slice(raw.indexOf("http")))) continue;
-          const id = await resolveShare(code, request);
+          const id = await timed("share-redirect", () => resolveShare(code, request));
           if (!id) return "目前無法解析分享連結，請提供原貼文網址。";
           args = { ...args, action: args.action === "search" ? "post" : args.action, value: id };
           break;

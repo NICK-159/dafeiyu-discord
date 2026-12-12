@@ -1,3 +1,4 @@
+import { collectTimings, type Timing } from "./threads-timing.js";
 import { createServer } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { idPattern, userPattern, validQuery } from "./tools/threads-reader.js";
@@ -37,7 +38,9 @@ export function readerServer(key: string, read: (lookup: Lookup) => Promise<unkn
   const expected = Buffer.from("Bearer " + key);
   let busy = false;
   return createServer(async (req, res) => {
+    const timings: Timing[] = [];
     function reply(status: number, result: object) {
+      if (timings.length) res.setHeader("X-Threads-Timing", JSON.stringify(timings));
       res.writeHead(status, {
         "Content-Type": "application/json; charset=utf-8",
         "Cache-Control": "no-store",
@@ -55,7 +58,7 @@ export function readerServer(key: string, read: (lookup: Lookup) => Promise<unkn
     if (busy) return reply(429, { error: "busy" });
     busy = true;
     try {
-      const data = await read(lookup);
+      const data = await (lookup.fast ? collectTimings(timings, () => read(lookup)) : read(lookup));
       if (!data.length) return reply(503, { error: "unavailable" });
       reply(200, { data, partial: lookup.kind !== "status" });
     } catch {

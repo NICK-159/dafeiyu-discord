@@ -1,4 +1,5 @@
 /// <reference lib="dom" />
+import { timed, markStage } from "./threads-timing.js";
 import { parsePublicThread } from "./threads-html.js";
 import { storyboard } from "./threads-video.js";
 import { chromium, type Page } from "playwright";
@@ -56,6 +57,7 @@ export function postContent(parts: string[]) {
 
 async function navigate(page: Page, lookup: Lookup, htmlOnly = false) {
   const target = origin + lookup.path;
+  const setup = performance.now();
   const context = page.context();
   // Playwright route 不會逐次攔截重新導向，只允許同一筆查詢的官方標準網址。
   const session = await context.newCDPSession(page);
@@ -95,7 +97,24 @@ async function navigate(page: Page, lookup: Lookup, htmlOnly = false) {
     }
     await route.abort().catch(() => {});
   });
-  return page.goto(target, { waitUntil: "commit", timeout: htmlOnly ? 4000 : 15000 });
+  markStage("page-setup", setup);
+  let last = performance.now();
+  const redirects: number[] = [];
+  // 在導覽完成後統一記錄，避免事件回呼脫離本次查詢的非同步脈絡。
+  const onRequest = (req: import("playwright").Request) => {
+    if (req.isNavigationRequest() && req.redirectedFrom() && req.frame() === page.mainFrame()) redirects.push(performance.now());
+  };
+  page.on("request", onRequest);
+  try {
+    return await page.goto(target, { waitUntil: "commit", timeout: htmlOnly ? 4000 : 15000 });
+  } finally {
+    page.off("request", onRequest);
+    for (const next of redirects) {
+      markStage("redirect", last, next);
+      last = next;
+    }
+    markStage("response-wait", last);
+  }
 }
 
 export async function readPage(page: Page, lookup: Lookup) {
@@ -247,14 +266,17 @@ export async function readPage(page: Page, lookup: Lookup) {
 // 公開查詢共用程序，每次使用全新隔離的無登入工作階段。
 let browser: import("playwright").Browser | undefined;
 async function fastRead(lookup: Lookup, env: NodeJS.ProcessEnv) {
-  if (!browser?.isConnected()) browser = await chromium.launch({ channel: "chromium", headless: true, env });
+  if (!browser?.isConnected()) browser = await timed("browser-launch", () => chromium.launch({ channel: "chromium", headless: true, env }));
+  const start = performance.now();
   const context = await browser.newContext({ javaScriptEnabled: false, serviceWorkers: "block", acceptDownloads: false });
   const timeout = setTimeout(() => void context.close().catch(() => {}), 19000);
   try {
     const page = await context.newPage();
+    markStage("browser-context", start);
     const res = await navigate(page, lookup, true);
     if (!res?.ok() || !canonicalPage(lookup, page.url())) return [];
-    const rows = parsePublicThread(await res.text(), lookup.value!);
+    const html = await timed("html-body", () => res.text());
+    const rows = await timed("parse", async () => parsePublicThread(html, lookup.value!));
     if (rows.length && lookup.preview) {
       await page.waitForLoadState("domcontentloaded", {timeout: 2000});
       const jpeg = await storyboard(page, lookup.value!).catch(() => undefined);
@@ -263,7 +285,7 @@ async function fastRead(lookup: Lookup, env: NodeJS.ProcessEnv) {
     return rows;
   } finally {
     clearTimeout(timeout);
-    await context.close();
+    await timed("cleanup", () => context.close());
   }
 }
 
@@ -281,6 +303,10 @@ export async function readThreads(lookup: Lookup): Promise<unknown[]> {
     const rows = await fastRead(lookup, env).catch(() => []);
     if (rows.length) return rows;
   }
+  return timed("fallback", () => fullRead(lookup, profile, env));
+}
+
+async function fullRead(lookup: Lookup, profile: string, env: NodeJS.ProcessEnv) {
   const context = await chromium.launchPersistentContext(profile, {
     channel: "chromium",
     headless: true,

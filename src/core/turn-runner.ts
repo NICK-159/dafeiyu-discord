@@ -20,7 +20,7 @@ export interface ModelTrace {
 }
 
 export interface TurnPlan {
-  prepareInput?: () => Promise<void>;
+  prepareInput?: (entries?: import("../threads-timing.js").Timing[]) => Promise<void>;
   question: string;
   finalize(raw: string): string;
   info: TurnInfo;
