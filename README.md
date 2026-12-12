@@ -581,17 +581,24 @@ npm run download:asr:qwen3
 - Qwen3-ASR 可用 `ASR_QWEN3_HOTWORDS` 設定熱詞（逗號分隔，例：`ASR_QWEN3_HOTWORDS=大肥魚`），熱詞會放進模型的提示，在聲音不夠清楚時讓模型較容易選到這些詞。這只是提示而非強制替換：發音清楚的其他詞不會被改成熱詞，也不保證每次都能改對。請只放少數幾個專有名詞；詞越多每句辨識越慢，也會佔用模型能處理的音訊長度。目前僅以合成語音加雜訊做過本機測試，尚未在真實 Discord 語音驗收。
 - 切換方式：執行 `npm run download:asr:qwen3` 後，在 `.env` 設 `ASR_PROVIDER=sherpa-qwen3`、`ASR_LANGUAGE=auto`，重新啟動即可；改回 `ASR_PROVIDER=sherpa`、`ASR_LANGUAGE=zh` 即恢復 SenseVoice。
 
-```sh
-npm run reset:extract
-```
+## 重設與重新整理個人記憶
 
-清除由頻道歷史自動整理的記憶與抽取進度（保留已同步的頻道歷史與手動 `/remember` 記憶），下次啟動會重新整理。
+先停止 Bot 和其他會修改記憶的程序，再執行會寫入的指令。兩個預覽指令只顯示統計。
 
-```sh
-npm run reset:db
-```
+| 指令 | 作用 |
+|---|---|
+| `npm run reset:extract -- --dry-run` | 預覽所有伺服器將被清除的自動記憶和進度 |
+| `npm run reset:extract` | 清除 SQLite 自動記憶與擷取進度，以及 Discord Working Memory 的自動值、待確認項目、含自動值的還原紀錄與重播進度 |
+| `npm run memory:replay` | 離線統計記憶頻道內符合自述條件的歷史訊息，包含已處理的候選。需設定 `DISCORD_CLIENT_ID` 以排除 Bot |
+| `npm run memory:replay -- --apply` | 使用現有輔助模型依發言順序重新整理歷史自述，寫入 Discord Working Memory |
 
-刪除整個 SQLite 資料庫檔，下次啟動重新建立並同步（執行前須先關閉程式）。
+若要從新對話開始累積，執行重設即可。重設保留手動記憶、忘記時間、頻道歷史、日記、Studio 聊天與追蹤。啟用 Working Memory 後，重啟不會自動重播。若改回舊版 SQLite 自動擷取，進度清空後仍會重新整理歷史。
+
+歷史重播需開啟 Mastra、Working Memory、記憶及自動擷取。套用時使用正式 Bot 的唯讀 Discord API 核對自身及記憶頻道所屬伺服器。只讀取本機封存的 `MEMORY_CHANNELS` 訊息，不啟動 Bot 或傳送 Discord 訊息。與即時模式不同，歷史可能包含未曾呼叫 Bot 的發言。只選擇可獨立理解的中文自述句型，略過短答、敏感內容與管理指令。模型會收到候選原文及比對所需的舊值。
+
+每位成員各頻道的進度與記憶一起保存。中斷後可再次套用，已處理的訊息與更早的補抓內容會略過。以原發言時間計算有效期限，尊重現有手動值及忘記紀錄。舊系統沒有記下刪除時間的資料仍可能從原始訊息重新擷取。
+
+`npm run reset:db` 會刪除主 SQLite 檔案及其頻道歷史，重啟後重新同步。獨立的 Discord Working Memory 和 Studio 資料庫會保留。
 
 ## 疑難排解
 
