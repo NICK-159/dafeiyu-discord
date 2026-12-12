@@ -65,7 +65,7 @@ export function readerTools(config: ReaderConfig, request: typeof fetch = fetch,
           const started = performance.now();
           const res = await timed("reader-http", () => request(config.url + "/threads/" + route, {
             headers: { Authorization: "Bearer " + config.key, ...(action === "post" ? { "X-Threads-Preview": "post" } : {}),
-              ...(action === "post" && author && userPattern.test(author) ? { "X-Threads-Author": author } : {}) },
+              ...((action === "post" || action === "original") && author && userPattern.test(author) ? { "X-Threads-Author": author } : {}) },
             redirect: "error",
             signal: AbortSignal.timeout(action === "post" ? 46000 : 30000),
           }));
