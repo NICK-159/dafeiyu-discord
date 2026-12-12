@@ -113,8 +113,8 @@ async function main(): Promise<void> {
   if (!cliMode && config.mastraBot) {
     const { loadBotRuntime } = await import("./core/turn-runner.js");
     try {
-      botRuntime = await loadBotRuntime(PROJECT_ROOT);
-      console.log("[mastra] Discord 文字與語音主對話已接入 Workflow 與 Agent，Studio 可查看匿名步驟與用量");
+      botRuntime = await loadBotRuntime(PROJECT_ROOT, config.mastraTraceContent);
+      console.log("[mastra] Discord 已接入 Workflow 與 Agent，Studio 追蹤" + (config.mastraTraceContent ? "會在本機保存遮罩後的問答、模型上下文與工具內容" : "只保留步驟與用量"));
     } catch {
       console.warn("[mastra] 初始化失敗，沿用原對話流程。請檢查 studio 相依套件和本機資料目錄");
     }

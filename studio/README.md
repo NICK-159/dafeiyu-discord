@@ -1,6 +1,6 @@
 # 大肥魚 Mastra Studio
 
-Windows 在此目錄執行 `start-studio.cmd`，看到 ready 後開啟 [大肥魚聊天](http://127.0.0.1:4111/agents/dafeiyu/threads/new)。在啟動視窗按 Ctrl+C 結束。已有服務時直接開啟網頁即可。
+Windows 在此目錄執行 `start-studio.cmd`，看到 ready 後開啟 [大肥魚聊天](http://127.0.0.1:4111/agents/dafeiyu/threads/new)。在啟動視窗按 Ctrl+C 結束。若連接埠已被另一個工作目錄占用，請以主專案 Studio 啟動畫面顯示的網址為準。
 
 ## 查看 Discord 主對話
 
@@ -10,7 +10,9 @@ Windows 在此目錄執行 `start-studio.cmd`，看到 ready 後開啟 [大肥�
 
 文字與語音 Workflow 都由 Bot 專用的 Mastra Agent 執行主對話。Agent 依照每輪工具清單調用工具，將結果交回模型，再產生回覆。ChatEngine 負責人設、逐字稿、圖片、工具額度與原有的 Strata 請求格式。工具參數在 Bot 內部保留，Agent 以當輪的呼叫編號派發。語音沿用原有的串流預覽與打斷處理。Studio 聊天用的是另一個 Agent，在測試室修改指令沒有改動 Bot 的效果。
 
-Bot 追蹤不含聊天內容、成員與頻道 ID、圖片、工具參數或結果。Trace 存在本機 `data/studio/traces.db`，其中也會包含 Studio 自己的測試追蹤，請勿分享資料庫。既有 Studio 追蹤留在原庫，不自動搬移。需要回看原庫或關閉整合，可在專案 `.env` 設定 `MASTRA_BOT_ENABLED=false` 再重新啟動兩個程序。若 Bot 缺少套件或追蹤庫無法初始化，會回到原流程，已開始的推論或工具不會因切換流程重送。
+預設 `MASTRA_TRACE_CONTENT=true`。Workflow 顯示提問與整理後的回覆，Agent 顯示本輪輸入與模型回覆。每一步 inference 顯示實際送到 Strata 的訊息、工具定義及模型輸出。工具步驟可查看參數與回傳結果。輸入可能包含私人記憶、RAG 片段與近期聊天。程式會遮蔽已知金鑰、常見憑證與識別碼，將內嵌圖片換成格式和大小。遮罩無法辨識所有私人內容，請妥善保管本機資料。設定 `MASTRA_TRACE_CONTENT=false` 並重新啟動 Bot 之後，新追蹤只記錄步驟和統計。既有追蹤不變。
+
+Trace 存在本機 `data/studio/traces.db`，其中也會包含 Studio 自己的測試追蹤，請勿分享資料庫。既有 Studio 追蹤留在原庫，不自動搬移。需要回看原庫或關閉整合，可在專案 `.env` 設定 `MASTRA_BOT_ENABLED=false` 再重新啟動兩個程序。若 Bot 缺少套件或追蹤庫無法初始化，會回到原流程，已開始的推論或工具不會因切換流程重送。
 
 ## 本機測試室
 

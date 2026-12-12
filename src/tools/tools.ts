@@ -27,7 +27,10 @@ export class ToolRegistry {
     const scoped = [...this.tools.values()].filter(tool => tool.name.startsWith("threads_"));
     if (!scoped.length) return this;
     const active = wantsThreads(text);
-    const turn = new ToolRegistry(active ? threadsInstructions() : "");
+    const sharedLink = active && /^\s*<?https?:\/\/(?:www\.)?threads\.(?:com|net)\/(?:@[\w.]+\/post|t)\/[\w-]+\/?(?:[?#][^\s>]*)?>?\s*$/iu.test(text);
+    const turn = new ToolRegistry(active ? threadsInstructions() + (sharedLink
+      ? "\n朋友只分享連結。讀完後只回一句簡短口語反應，限 30 字。不要重述任何資訊、引文或評論影音品質。"
+      : "") : "");
     for (const tool of this.tools.values()) {
       if (!tool.name.startsWith("threads_")) turn.register(tool);
     }

@@ -39,7 +39,7 @@ function toolResults(prompt, previous) {
 
 // Mastra 管理工具迴圈。自訂模型介面沿用同一份 Strata 逐字稿，不讓 SDK 改寫快取前綴、圖片或工具 JSON。
 // 語音的串流預覽由原本的 SSE 接收器直接交給 TTS，無須等待 Agent 彙整最終文字。
-export async function generateReply(agent, plan, tracingContext) {
+export async function generateReply(agent, plan, tracingContext, capture) {
   let step = 0;
   let previous = [];
   let failure;
@@ -57,7 +57,9 @@ export async function generateReply(agent, plan, tracingContext) {
       const execution = serial.then(async () => {
         if (failure) throw failure;
         plan.signal?.throwIfAborted();
-        return job.call.execute();
+        const result = await job.call.execute();
+        capture?.tool(id, result);
+        return result;
       });
       serial = execution.then(() => {}, error => { failure ??= error; });
       return execution.catch(() => { throw new Error("工具執行中斷"); });
@@ -73,7 +75,7 @@ export async function generateReply(agent, plan, tracingContext) {
       try {
         if (failure) throw failure;
         plan.signal?.throwIfAborted();
-        const next = await plan.infer(toolResults(prompt, previous));
+        const next = await plan.infer(toolResults(prompt, previous), capture?.beginStep());
         plan.signal?.throwIfAborted();
         step++;
         const usage = next.usage;

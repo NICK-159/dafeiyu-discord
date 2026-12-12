@@ -115,6 +115,8 @@ test("貼文預設一次讀取原文與十則留言，明確只看原文時不�
     return Response.json({ data: String(url).endsWith("/conversation") ? data : data.slice(0, 1) });
   })) registry.register(tool);
   const turn = registry.forTurn("https://www.threads.com/@user/post/abc");
+  assert.match(turn.instructions, /朋友只分享連結/);
+  assert.doesNotMatch(registry.forTurn("請摘要 https://www.threads.com/@user/post/abc").instructions, /朋友只分享連結/);
   const run = (action: string) => turn.execute({
     id: "1", name: "threads", arguments: JSON.stringify({ action, value: "abc" }),
   }, 4096);

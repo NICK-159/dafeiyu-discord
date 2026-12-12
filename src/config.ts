@@ -407,6 +407,7 @@ export interface AppConfig {
   promptCacheLayout: boolean;
   mastraBot: boolean;
   mastraWorkingMemory: boolean;
+  mastraTraceContent: boolean;
   queueMaxPending: number;
   convertToTraditional: boolean;
   budgetPercentages: BudgetPercentages;
@@ -1003,6 +1004,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     personaPath: resolvePersonaPath(env.PERSONA_PATH?.trim() || DEFAULT_PERSONA_PATH),
     historyMaxMessages: readInt(env, "HISTORY_MAX_MESSAGES", 16, 1, 100),
     mastraWorkingMemory: readBool(env, "MASTRA_WORKING_MEMORY_ENABLED", true),
+    mastraTraceContent: readBool(env, "MASTRA_TRACE_CONTENT", true),
     mastraBot: readBool(env, "MASTRA_BOT_ENABLED", true),
     promptCacheLayout: readBool(env, "PROMPT_CACHE_LAYOUT", true),
     queueMaxPending: readInt(env, "QUEUE_MAX_PENDING", 8, 1, 100),
