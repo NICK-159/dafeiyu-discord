@@ -27,7 +27,8 @@ test("Mastra 依當輪訊息載入原生技能和工具，串流和一般對話�
       const body = JSON.parse(String(init?.body));
       const names = body.tools?.map((t: any) => t.function.name) ?? [];
       seen.push(names.includes("threads"));
-      assert.equal(names.includes("skill"), names.includes("threads"));
+      assert.ok(!names.some((name: string) => name.startsWith("skill")));
+      assert.equal(JSON.stringify(body.tools ?? []).includes("Threads 唯讀查詢"), names.includes("threads"));
       assert.ok(!JSON.stringify(body).includes(key));
       const call =
         names.includes("threads") && !body.stream && !body.messages.some((m: any) => m.role === "tool");

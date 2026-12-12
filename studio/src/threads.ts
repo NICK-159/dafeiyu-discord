@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Agent } from "@mastra/core/agent";
 import { createTool } from "@mastra/core/tools";
@@ -48,9 +49,11 @@ export function threadsIntegration(
     throw new Error("請確認 Threads 唯讀服務的網址與金鑰設定");
   const config: ReaderConfig = { url, key };
   const handler = threadsTool(readerTools(config, request));
+  const strategy = readFileSync(resolve(checkout, "skills/threads/SKILL.md"), "utf8")
+    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim();
   const tool = createTool({
     id: "threads",
-    description: handler.definition.function.description,
+    description: handler.definition.function.description + "\n" + strategy,
     inputSchema: z
       .object({
         action: z.enum(threadsActions),
@@ -62,6 +65,7 @@ export function threadsIntegration(
   const path = resolve(checkout, "skills", "threads").replaceAll("\\", "/");
   return {
     config,
+    defaultOptions: () => enabled.getStore() ? { activeTools: ["clock", "threads"] } : {},
     skills: () => (enabled.getStore() ? [path] : []),
     tools: (): Record<string, typeof tool> => (enabled.getStore() ? { threads: tool } : {}),
   };

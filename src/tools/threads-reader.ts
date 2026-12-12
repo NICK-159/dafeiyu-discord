@@ -12,7 +12,7 @@ const actions = {
   conversation: ["id", "依貼文短碼讀取 Threads 可見討論及縮排回覆，層級為推估。"],
   profile: ["username", "查看 Threads 公開帳號簡介，輸入不含 @ 的帳號。"],
   posts: ["username", "查看 Threads 帳號的公開貼文，輸入不含 @ 的帳號。"],
-  trending: ["", "查看 Threads 公開搜尋頁列出的熱門主題。"],
+  trending: ["", "查看 Threads 搜尋頁目前可見的趨勢話題。"],
 } as const;
 
 export function readerTools(config: ReaderConfig, request: typeof fetch = fetch): AgentTool[] {

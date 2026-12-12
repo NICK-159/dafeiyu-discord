@@ -67,6 +67,7 @@ const fish = new FishAgent({
     "\n這裡是本機測試室，使用繁體中文。需要知道當前時間時使用時間工具，不宣稱已連線 Discord。",
   model: strata.chatModel("dafeiyu-strata"),
   tools: () => ({ clock, ...threads?.tools() }),
+  defaultOptions: threads?.defaultOptions,
   skills: threads?.skills ?? [],
   inputProcessors: [profileProcessor(profiles)],
   memory: new Memory({ storage, options: { lastMessages: 16, semanticRecall: false } }),

@@ -85,19 +85,29 @@ export async function readPage(page: Page, lookup: Lookup) {
     return [{ session: active ? "active" : login ? "login_required" : "unknown" }];
   }
   if (kind === "trending") {
-    await page
-      .locator('a[href*="/search?"]')
-      .first()
-      .waitFor({ state: "attached", timeout: 5000 })
-      .catch(() => {});
+    await page.locator('a[href*="trend_fbid="]').first()
+      .waitFor({ state: "attached", timeout: 4000 }).catch(() => {});
     return page.evaluate(() => {
-      const section = Array.from(document.querySelectorAll("h1,h2,h3,[role=heading]")).find((el) =>
-        /^(熱門話題|熱門主題|Trending topics|Trending now)$/i.test(el.textContent?.trim() ?? ""),
-      )?.parentElement?.parentElement;
-      return Array.from(section?.querySelectorAll<HTMLAnchorElement>('a[href^="/search?"]') ?? [])
-        .slice(0, 10)
-        .map((a) => ({ topic: new URL(a.href).searchParams.get("q")?.slice(0, 100), permalink: a.href }))
-        .filter((item) => item.topic);
+      const selector = 'a[href*="trend_fbid="]';
+      let section = Array.from(document.querySelectorAll("span,h1,h2,h3,[role=heading]")).find((el) =>
+        /^(最新趨勢話題|熱門話題|熱門主題|Trending topics|Trending now|Trending on Threads)$/i.test(el.textContent?.trim() ?? ""),
+      )?.parentElement;
+      // 只讀標題附近的趨勢連結，排除同頁的近期搜尋與追蹤參數。
+      for (let depth = 0; section && depth < 6; depth++, section = section.parentElement) {
+        const links = section.querySelectorAll<HTMLAnchorElement>(selector);
+        if (!links.length) continue;
+        const topics = new Set<string>();
+        for (const link of Array.from(links)) {
+          const url = new URL(link.href);
+          const topic = url.searchParams.get("q")?.trim();
+          if (link.getClientRects().length && url.origin === location.origin && /^\/search\/?$/.test(url.pathname)
+            && url.searchParams.get("trend_fbid") && topic && topic.length <= 100) topics.add(topic);
+        }
+        return Array.from(topics).slice(0,6).map(topic => ({
+          topic, permalink: "https://www.threads.com/search?q=" + encodeURIComponent(topic),
+        }));
+      }
+      return [];
     });
   }
   await page
@@ -207,7 +217,7 @@ export async function readPage(page: Page, lookup: Lookup) {
 }
 
 export async function readThreads(lookup: Lookup) {
-  const personal = lookup.kind === "status" || lookup.kind === "feed";
+  const personal = lookup.kind === "status" || lookup.kind === "feed" || lookup.kind === "trending";
   const profile = personal ? join(homedir(), ".dafeiyu", "threads", "profile") : "";
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([k]) =>

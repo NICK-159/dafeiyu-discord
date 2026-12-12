@@ -297,7 +297,7 @@ GPT-SoVITS 官方程式預設開啟 `cudnn.benchmark`，每遇到新的輸入長
 
 ## Threads 唯讀服務
 
-此服務以 Playwright 閱讀網頁，提供專案內部的 JSON API。官方 Threads API 的存取權杖可留空。大肥魚使用獨立的公開瀏覽工作階段，無法取得專屬帳號的個人化動態、登入狀態或帳密。私人動態請勿轉貼至 Discord。
+此服務以 Playwright 閱讀網頁，提供專案內部的 JSON API。官方 Threads API 的存取權杖可留空。熱門查詢使用專屬帳號，只回傳趨勢區的話題與搜尋連結。其他模型查詢使用獨立的公開瀏覽工作階段，無法取得專屬帳號的個人化動態、登入狀態或帳密。私人動態請勿轉貼至 Discord。
 
 在專案的本機 `.env` 設定 `THREADS_READER_URL=http://127.0.0.1:8787` 和 `THREADS_READER_KEY`。請用密碼管理員產生 64 位隨機英數字作為金鑰，避免提交或分享。設定讀取服務後，搜尋優先使用此服務。停用 `TOOLS_ENABLED` 會停用所有模型工具。
 
@@ -320,7 +320,7 @@ docker compose -f compose.threads.yaml --profile bot up -d
 | `/threads/posts/:id/conversation` | 讀取原文及可見回覆，依畫面分組和縮排推估層級 |
 | `/threads/users/:username` | 讀取公開頁面簡介 |
 | `/threads/users/:username/posts` | 查詢公開貼文，帳號不含 @ |
-| `/threads/trending` | 僅在公開搜尋頁列出熱門話題時提供 |
+| `/threads/trending` | 專屬帳號搜尋頁目前可見的趨勢話題，非全站排名 |
 | `/threads/status` | 專屬瀏覽器的登入狀態，僅限內部 API |
 | `/threads/feed` | 專屬瀏覽器的首頁動態，僅限內部 API |
 
