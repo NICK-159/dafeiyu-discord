@@ -7,9 +7,9 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { LibSQLStore } from "@mastra/libsql";
 import { apply,type Profile } from "../src/profile/schema.js";
-import { ProfileLab } from "../eval/lab.js";
-import { extractC } from "../eval/extract.js";
-import { contextFor, directUpdate } from "../eval/update.js";
+import { ProfileLab } from "../src/profile/working.js";
+import { extractC } from "../src/profile/extract.js";
+import { contextFor, directUpdate } from "../src/profile/update.js";
 
 test("送往模型的舊資料只含相關未過期自述，不能當作本輪依據",async()=>{
   const p:Profile={};
@@ -66,7 +66,7 @@ test("檔案刪除與時間一起存檔，重開程序後拒絕舊發言和重�
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const options={id:"persist",url:pathToFileURL(join(dir,"test.db")).href};
   const run=(code:string)=>execFileSync(process.execPath,["--import","tsx","--input-type=module","-e",`
-    import {ProfileLab} from "./eval/lab.ts";
+    import {ProfileLab} from "./src/profile/working.ts";
     import {LibSQLStore} from "@mastra/libsql";
     import assert from "node:assert/strict";
     const store=new LibSQLStore(${JSON.stringify(options)});

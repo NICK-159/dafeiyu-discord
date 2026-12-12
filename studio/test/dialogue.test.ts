@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { LibSQLStore } from "@mastra/libsql";
-import { ProfileLab } from "../eval/lab.js";
+import { ProfileLab } from "../src/profile/working.js";
 import type { ChatCompleter } from "../../src/core/llm.js";
 
 const row=(op:string,field:string,value:string,evidence:string)=>JSON.stringify([{op,field,value,evidence}]);

@@ -1,7 +1,7 @@
 import { z } from "zod";
-import { contextFor, directUpdate, needsReview, type Candidate, type Review } from "./update.js";
-import type { ChatCompleter } from "../../src/core/llm.js";
-import { apply, fields, parseAction, valueSchema, type Profile, type Field } from "../src/profile/schema.js";
+import { contextFor, directUpdate, needsReview, type Candidate, type Review } from "./update.ts";
+import type { ChatCompleter } from "../../../src/core/llm.js";
+import { apply, fields, parseAction, valueSchema, type Profile, type Field } from "./schema.ts";
 
 export const supported = [
   "稱呼", "偏好語言", "興趣", "目前遊玩", "曾經遊玩", "喜愛遊戲", "不喜歡的遊戲",

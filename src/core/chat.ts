@@ -192,6 +192,8 @@ export interface PromptLayoutInfo {
 }
 
 export interface ReplyContext {
+  /** 個人檔案不可沿用上一位發言者或變更前的快取內容。 */
+  isolateMemory?: boolean;
   /** 依百分比分配到的內容 token 上限動態組裝個人記憶區塊。 */
   formatMemory?: (maxContentTokens: number) => string | undefined;
   /** 依百分比分配到的內容 token 上限動態組裝 RAG 檢索區塊。 */
@@ -407,6 +409,7 @@ interface PromptTranscript {
   /** 各脈絡段落上次送出的文字（不含 always 段落）。 */
   sections: Map<string, string>;
   /** 各成員上次送出的個人記憶文字；空字串表示已提示「不適用」，但舊文字仍留在逐字稿裡。 */
+  isolated?: boolean;
   memorySent: Map<string, string>;
   /**
    * messages＋pendingReply 的 token 數（不含工具定義）：端點有回報 usage 時為實際值，否則為本地估計。
@@ -932,7 +935,7 @@ export class ChatEngine implements Replier {
       : "";
     const memoryMessages: ChatMessage[] = [];
     let memoryUsed = 0;
-    if (context?.formatMemory && memoryBase > MESSAGE_OVERHEAD_TOKENS) {
+    if (!(staleContext && context?.isolateMemory) && context?.formatMemory && memoryBase > MESSAGE_OVERHEAD_TOKENS) {
       const formatted = context.formatMemory(
         memoryBase - MESSAGE_OVERHEAD_TOKENS - estimateTokens(memoryPrefix),
       );
@@ -1059,6 +1062,7 @@ export class ChatEngine implements Replier {
               ownIds: new Set(),
               turnIds: new Set(triggerId !== undefined ? [triggerId] : []),
               sections,
+              isolated: context?.isolateMemory,
               memorySent: new Map(memoryBlock ? [[memoryKey, memoryBlock]] : []),
               createdAt: now,
             }
@@ -1077,6 +1081,10 @@ export class ChatEngine implements Replier {
     if (!entries && context?.historyOverride) return rebuild("呼叫端未提供訊息 ID", false);
 
     if (!transcript) return rebuild(hint ?? "沒有逐字稿", true);
+    if ((context?.isolateMemory || transcript.isolated) && transcript.memorySent.size &&
+        (transcript.memorySent.size !== 1 || !memoryBlock || transcript.memorySent.get(memoryKey) !== memoryBlock)) {
+      return rebuild("本輪個人記憶或成員改變", true);
+    }
     if (transcript.system !== systemContent) return rebuild("system 內容改變", true);
     if (now - transcript.lastUsedAt > TRANSCRIPT_IDLE_TTL_MS) return rebuild("閒置逾時", true);
     const watermark = transcript.watermarkId;
@@ -1167,6 +1175,7 @@ export class ChatEngine implements Replier {
         turnIds,
         sections,
         memorySent,
+        isolated: context?.isolateMemory,
         createdAt: transcript.createdAt,
       },
     };

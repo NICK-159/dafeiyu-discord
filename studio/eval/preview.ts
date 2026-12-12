@@ -5,7 +5,7 @@ import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { LibSQLStore } from "@mastra/libsql";
 import { directory, cancellable } from "./env.js";
-import { ProfileLab } from "./lab.js";
+import { ProfileLab } from "../src/profile/working.js";
 import { InferenceQueue } from "./priority.js";
 
 const messages: Record<string,string> = {

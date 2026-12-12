@@ -1,7 +1,7 @@
 import { z } from "zod";
-import { fieldNames, profileSchema, type Profile, type Field } from "../src/profile/schema.js";
-import type { Changes } from "./extract.js";
-import type { Decision } from "./decide.js";
+import { fieldNames, profileSchema, type Profile, type Field } from "./schema.ts";
+import type { Changes } from "./extract.ts";
+import type { Decision } from "./decide.ts";
 
 export const journalEntry=z.strictObject({
   at:z.number().int().nonnegative(),

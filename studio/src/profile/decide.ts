@@ -1,9 +1,9 @@
 import { z } from "zod";
-import type { ChatCompleter } from "../../src/core/llm.js";
-import { apply, fields, parseAction, valueSchema, type Field, type Profile } from "../src/profile/schema.js";
-import { instructions, skip, supported, isStale, validate, type Changes } from "./extract.js";
-import { contextFor, directUpdate, needsReview, type Review } from "./update.js";
-import { followup, incomplete, shortAnswer, type Message } from "./dialogue.js";
+import type { ChatCompleter } from "../../../src/core/llm.js";
+import { apply, fields, parseAction, valueSchema, type Field, type Profile } from "./schema.ts";
+import { instructions, skip, supported, isStale, validate, type Changes } from "./extract.ts";
+import { contextFor, directUpdate, needsReview, type Review } from "./update.ts";
+import { followup, incomplete, shortAnswer, type Message } from "./dialogue.ts";
 
 const operation=z.enum(["ADD","UPDATE","MOVE","REMOVE","KEEP","PENDING","IGNORE"]);
 export type Decision={op:z.infer<typeof operation>;field?:Field};

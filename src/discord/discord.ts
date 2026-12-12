@@ -1,3 +1,4 @@
+import { workingFacts, type WorkingMemory } from "../memory/working.js";
 import {
   ActivityType,
   Client,
@@ -94,6 +95,12 @@ const MEMORY_COMMANDS = [
     .setName("forget-all")
     .setDescription("刪除你在這個伺服器的全部個人記憶（僅本人可見）")
     .toJSON(),
+];
+
+const PROFILE_COMMANDS = [
+  new SlashCommandBuilder().setName("memory-dismiss").setDescription("略過這個欄位的待確認記憶")
+    .addStringOption(opt => opt.setName("名稱").setDescription("欄位名稱").setRequired(true)).toJSON(),
+  new SlashCommandBuilder().setName("memory-undo").setDescription("還原最近一次自動更新的個人記憶").toJSON(),
 ];
 
 const VOICE_COMMANDS = [
@@ -406,6 +413,7 @@ export async function handleSlashCommand(
   commandChannels: CommandChannelPolicy,
   replier: Replier,
   options: {
+    workingMemory?: WorkingMemory;
     memoryStore?: MemoryStore | null;
     guildPersonaStore?: GuildPersonaStore | null;
     recentTextBridge?: RecentGuildTextBridge | null;
@@ -429,6 +437,8 @@ export async function handleSlashCommand(
     "memories",
     "forget",
     "forget-all",
+    "memory-dismiss",
+    "memory-undo",
     "join",
     "leave",
     "stop",
@@ -737,58 +747,84 @@ export async function handleSlashCommand(
     return;
   }
 
+  const profiles = options.workingMemory;
+  const member = { guildId: interaction.guildId, userId: interaction.userId };
   const scope = guildMemoryScope(interaction.guildId);
   // 記憶被手動修改或刪除後，曾送出這位成員記憶的 prompt 逐字稿都要重建，舊內容才不會留在 prompt 裡。
   const invalidateMemoryTranscripts = (): void => {
     replier.invalidateTranscripts?.({ memoryKey: memoryTranscriptKey(scope, interaction.userId) });
   };
+  // 背景推論可能正持有該成員的寫入鎖，先以私人延遲回覆保留互動。
+  const deferred = Boolean(profiles && interaction.deferReply && interaction.editReply);
+  if (deferred) await interaction.deferReply!({ flags: MessageFlags.Ephemeral });
+  const respond = async (text: string) => {
+    const content = text.length <= 1950 ? text : text.slice(0, 1940) + "\n（清單過長，略去部分內容）";
+    if (deferred) await interaction.editReply!({ content });
+    else await interaction.reply({ content, flags: MessageFlags.Ephemeral });
+  };
   try {
     if (commandName === "remember") {
       const key = (interaction.getStringOption("名稱") ?? "").trim();
       const value = (interaction.getStringOption("內容") ?? "").trim();
-      store.set(scope, interaction.userId, key, value, {
-        source: "manual",
-        ...(interaction.speaker ? { ownerName: interaction.speaker } : {}),
-      });
-      invalidateMemoryTranscripts();
-      await interaction.reply({
-        content: `已儲存你的個人記憶「${key}」（同名項目會更新，僅你自己能查看列表）。`,
-        flags: MessageFlags.Ephemeral,
-      });
+      if (profiles?.hasField(key)) {
+        const result = await profiles.manage(member, "remember", key, value);
+        if (result !== "saved") {
+          await respond(result === "full" ? "欄位已滿，請先移除舊記憶。" : "無法儲存，請確認內容在 60 字內且不含敏感資訊。");
+          return;
+        }
+      } else {
+        store.set(scope, interaction.userId, key, value, {
+          source: "manual",
+          ...(interaction.speaker ? { ownerName: interaction.speaker } : {}),
+        });
+        invalidateMemoryTranscripts();
+      }
+      await respond(`已儲存你的個人記憶「${key}」（僅你自己能查看列表）。`);
       return;
     }
     if (commandName === "memories") {
-      const facts = store.list(scope, interaction.userId);
-      const content = facts.length
-        ? facts.map((fact) => `${fact.key}=${fact.value}`).join("\n")
-        : "你在這個伺服器目前沒有儲存個人記憶。";
-      await interaction.reply({ content, flags: MessageFlags.Ephemeral });
+      const legacy = store.list(scope, interaction.userId);
+      const profile = await profiles?.view(member);
+      const facts = profile ? workingFacts(legacy, profile) : legacy;
+      const lines = facts.map(f => `${f.key}=${f.value}`);
+      if (profile?.pending.length) {
+        lines.unshift("待確認（使用 /remember 確認，/memory-dismiss 略過）",
+          ...profile.pending.map(p => `${p.key}=${p.value}`), "已儲存");
+      }
+      await respond(lines.join("\n") || "你在這個伺服器目前沒有儲存個人記憶。");
       return;
     }
     if (commandName === "forget") {
       const key = (interaction.getStringOption("名稱") ?? "").trim();
-      const removed = store.forget(scope, interaction.userId, key);
+      const result = profiles?.hasField(key) ? await profiles.manage(member, "forget", key) : "missing";
+      if (result !== "forgotten" && result !== "missing") {
+        await respond("記憶已有較新的變更，請重新確認。");
+        return;
+      }
+      const removed = store.forget(scope, interaction.userId, key) || result === "forgotten";
       invalidateMemoryTranscripts();
-      await interaction.reply({
-        content: removed ? `已刪除你的個人記憶「${key}」。` : `找不到名為「${key}」的個人記憶。`,
-        flags: MessageFlags.Ephemeral,
-      });
+      await respond(removed ? `已刪除你的個人記憶「${key}」。` : `找不到名為「${key}」的個人記憶。`);
       return;
     }
     if (commandName === "forget-all") {
+      await profiles?.manage(member, "clear");
       store.clear(scope, interaction.userId);
       invalidateMemoryTranscripts();
-      await interaction.reply({
-        content: "已刪除你在這個伺服器的全部個人記憶。",
-        flags: MessageFlags.Ephemeral,
-      });
-    }
-  } catch (error) {
-    if (error instanceof MemoryError) {
-      await interaction.reply({ content: error.message, flags: MessageFlags.Ephemeral });
+      await respond("已刪除你在這個伺服器的全部個人記憶。");
       return;
     }
-    throw error;
+    if (commandName === "memory-undo") {
+      await respond(await profiles?.manage(member, "undo") === "restored"
+        ? "已還原最近一次自動更新。" : "沒有可以還原的自動更新。");
+    } else if (commandName === "memory-dismiss") {
+      const key = (interaction.getStringOption("名稱") ?? "").trim();
+      await respond(await profiles?.manage(member, "dismiss", key) === "dismissed"
+        ? "已略過這個欄位的待確認記憶。" : "找不到該欄位的待確認記憶。");
+    }
+  } catch (error) {
+    if (error instanceof MemoryError) await respond(error.message);
+    else if (profiles) await respond("個人記憶操作未完成，請稍後再試。");
+    else throw error;
   }
 }
 
@@ -822,6 +858,7 @@ export interface DiscordBotOptions {
   historyMaxMessages?: number;
   /** 是否採用利於端點對話快取的「逐字稿追加」版面（預設 true）；見 ChatEngine 與 buildTextReplyContext。 */
   promptCacheLayout?: boolean;
+  workingMemory?: WorkingMemory;
   memoryStore?: MemoryStore | null;
   autoMemory?: AutoMemoryExtractor | null;
   archiveStore?: ChannelArchiveStore | null;
@@ -1057,6 +1094,9 @@ async function handleMessage(
 ): Promise<void> {
   const botRoleId = message.guild?.members.me?.roles.botRole?.id;
   const isMemoryChannel = options.memoryChannels.has(message.channelId);
+  if (isMemoryChannel && message.guildId && !message.author.bot && !message.system && message.webhookId === null) {
+    options.workingMemory?.observe({ guildId: message.guildId, userId: message.author.id }, message.channelId);
+  }
 
   // 記憶頻道內的新訊息即時寫入歷史資料庫（包含未標記大肥魚的聊天與大肥魚自己的回覆）。
   if (options.archiveStore && message.guildId && isMemoryChannel) {
@@ -1383,7 +1423,13 @@ async function handleMessage(
   }
 
   // 回覆已送出後，僅於記憶頻道內在背景嘗試自動抽取記憶與更新今日頻道小日記，不拖慢對話回應。
-  if (repliedOk && isMemoryChannel && options.autoMemory && message.guildId) {
+  if (repliedOk && isMemoryChannel && options.workingMemory && message.guildId && rawBaseText &&
+      !message.author.bot && !message.system && message.webhookId === null) {
+    void options.workingMemory.learn({
+      guildId: message.guildId, userId: message.author.id, channelId: message.channelId,
+      id: message.id, at: message.createdTimestamp, text: rawBaseText, answer,
+    }).catch(() => console.warn("[memory] 略過無效的成員事件"));
+  } else if (repliedOk && isMemoryChannel && options.autoMemory && message.guildId) {
     void options.autoMemory.schedule(
       guildMemoryScope(message.guildId),
       message.author.id,
@@ -1414,6 +1460,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
   const slashCommands = [
     RESET_COMMAND,
     ...(options.memoryStore ? MEMORY_COMMANDS : []),
+    ...(options.workingMemory ? PROFILE_COMMANDS : []),
     ...(options.guildPersonaStore ? [PERSONA_COMMAND] : []),
     ...(options.voice ? VOICE_COMMANDS : []),
     ...(options.vts ? [LIVE2D_COMMAND] : []),
@@ -1647,6 +1694,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
       commandChannels,
       options.replier,
       {
+        workingMemory: options.workingMemory,
         memoryStore: options.memoryStore ?? null,
         guildPersonaStore: options.guildPersonaStore ?? null,
         recentTextBridge: options.recentTextBridge ?? null,

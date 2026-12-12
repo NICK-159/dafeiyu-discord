@@ -9,8 +9,8 @@ import { toTraditionalTaiwan } from "../../src/core/traditional.js";
 import { profileSchema, apply, parseAction, type Profile } from "../src/profile/schema.js";
 import { cases, holdout, transfer, type Example } from "./cases.js";
 import { client, config, directory } from "./env.js";
-import { decide } from "./decide.js";
-import { extractC } from "./extract.js";
+import { decide } from "../src/profile/decide.js";
+import { extractC } from "../src/profile/extract.js";
 import { summarize, type Row } from "./score.js";
 
 const v3=process.argv.includes("--v3");

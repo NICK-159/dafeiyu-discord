@@ -1,5 +1,5 @@
-import type { Field } from "../src/profile/schema.js";
-import { risky, skip } from "./extract.js";
+import type { Field } from "./schema.ts";
+import { risky, skip } from "./extract.ts";
 
 type Role = "self" | "assistant" | "other";
 export type Message = { role:Role; text:string; at:number };
@@ -19,7 +19,10 @@ export const shortAnswer = (s:string)=>s.length<=42 && !/[我你他她]|叫|改|
 // 只在記憶體內保留五輪。其他人插話會切斷接續，不保存或轉送他人的原文。
 export class Dialogue {
   private readonly windows=new Map<string,Message[]>();
-  clear(owner:string) { this.windows.delete(owner); }
+  clear(owner:string) {
+    this.windows.delete(owner);
+    for (const key of this.windows.keys()) if (key.startsWith(owner+":")) this.windows.delete(key);
+  }
   read(owner:string,at:number) {
     return (this.windows.get(owner)??[]).filter(m=>m.at<=at && at-m.at<=120_000);
   }

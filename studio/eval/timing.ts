@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { InferenceQueue } from "./priority.js";
 import { cancellable, client, mainClient, directory } from "./env.js";
-import { extractC } from "./extract.js";
+import { extractC } from "../src/profile/extract.js";
 import { percentile } from "./score.js";
 import { cases } from "./cases.js";
 

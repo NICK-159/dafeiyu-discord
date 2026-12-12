@@ -1,5 +1,5 @@
 import { LibSQLStore } from "@mastra/libsql";
-import { ProfileLab } from "./lab.js";
+import { ProfileLab } from "../src/profile/working.js";
 import { client } from "./env.js";
 import type { Field } from "../src/profile/schema.js";
 

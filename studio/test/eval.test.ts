@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { extractC, validate, explicitForget, type Changes } from "../eval/extract.js";
+import { extractC, validate, explicitForget, type Changes } from "../src/profile/extract.js";
 import { apply, type Profile } from "../src/profile/schema.js";
 import { summarize, type Row } from "../eval/score.js";
 import { cases } from "../eval/cases.js";

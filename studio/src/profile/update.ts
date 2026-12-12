@@ -1,4 +1,4 @@
-import { fields, isField, parseAction, valueSchema, type Field, type Profile } from "../src/profile/schema.js";
+import { fields, isField, parseAction, valueSchema, type Field, type Profile } from "./schema.ts";
 
 export type Candidate = { field: Field; op: "set" | "stop"; value: string; evidence: string };
 export type Review = { field: Field; value: string; reason: "conflict" | "unclear" };
