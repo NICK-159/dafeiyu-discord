@@ -25,9 +25,15 @@ export function createLiveSpeech(
   let timer: NodeJS.Timeout | undefined;
   let resolve!: (value: string) => void;
   const result = new Promise<string>(accept => { resolve = accept; });
-  function settle(text = "") {
+  let reason = "沒有定稿";
+  let interim = false;
+  let completed = false;
+  let grace: NodeJS.Timeout | undefined;
+  function settle(text = "", cause = "沒有定稿") {
     if (done) return;
     done = true;
+    reason = cause;
+    clearTimeout(grace);
     clearTimeout(timer);
     pending = [];
     ff?.kill();
@@ -52,7 +58,7 @@ export function createLiveSpeech(
     send({ realtimeInput: { activityEnd: {} } });
   }
   function start() {
-    const fail = () => settle();
+    const fail = () => settle("", "FFmpeg 管線錯誤");
     ff = resample();
     ff.on("error", fail);
     ff.stdin.on("error", fail);
@@ -63,13 +69,16 @@ export function createLiveSpeech(
       else pending.push(chunk);
     });
     ff.on("close", code => {
-      if (code !== 0) return fail();
+      if (code !== 0) return settle("", "FFmpeg 轉換失敗");
       ended = true;
       if (ready) endAudio();
     });
     socket = new WebSocket(url, { headers: { "x-goog-api-key": key }, handshakeTimeout: timeout });
-    socket.on("error", fail);
-    socket.on("close", fail);
+    socket.on("error", error => {
+      const status = /Unexpected server response: (\d{3})/.exec(error.message)?.[1];
+      settle("", status ? "HTTP " + status : "WebSocket 連線錯誤");
+    });
+    socket.on("close", code => settle(ended ? transcript : "", "WebSocket 關閉 " + code));
     socket.on("open", () => send({ setup: {
       model: "models/gemini-transcribe-live-1",
       generationConfig: { responseModalities: ["TEXT"] },
@@ -79,7 +88,10 @@ export function createLiveSpeech(
     socket.on("message", data => {
       try {
         const message = JSON.parse(data.toString());
-        if (message.error) return fail();
+        if (message.error) {
+          const code = message.error.code;
+          return settle("", Number.isInteger(code) ? "API 錯誤 " + code : "API 錯誤");
+        }
         if (message.setupComplete && !ready) {
           ready = true;
           send({ realtimeInput: { activityStart: {} } });
@@ -89,8 +101,14 @@ export function createLiveSpeech(
         }
         const content = message.serverContent;
         if (content?.inputTranscription?.text) transcript += content.inputTranscription.text;
-        if (ended && content?.generationComplete) settle(transcript);
-      } catch { fail(); }
+        if (content?.interimInputTranscription?.text) interim = true;
+        if (ended && (content?.generationComplete || content?.turnComplete)) completed = true;
+        if (completed && transcript.trim()) settle(transcript);
+        else if (completed && !grace) {
+          // 完成事件和逐字稿可能分開送達，保留短暫等待時間。
+          grace = setTimeout(() => settle("", "完成事件未附定稿"), 350);
+        }
+      } catch { settle("", "回應解析失敗"); }
     });
   }
   // 先保留短片段，避免單一雜音就建立連線。
@@ -116,12 +134,13 @@ export function createLiveSpeech(
         try { start(); ff!.stdin.write(pcm); } catch { settle(); }
       }
       if (!done) {
-        timer = setTimeout(() => settle(), timeout);
+        timer = setTimeout(() => settle(ended ? transcript : "", "等待逾時"), timeout);
         ff?.stdin.end();
       }
       const text = await result;
       if (text) return format ? format(text) : text;
-      console.warn("[voice] Gemini 未取得定稿，改用本機 Qwen3-ASR");
+      const stage = !ready ? "連線設定" : !ended ? "音訊轉換" : interim ? "已有暫稿" : "等待文字";
+      console.warn("[voice] Gemini 未取得定稿（" + reason + "｜" + stage + "），改用本機 Qwen3-ASR");
       return fallback.transcribe(pcm);
     },
   };

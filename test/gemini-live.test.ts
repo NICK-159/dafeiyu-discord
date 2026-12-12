@@ -16,12 +16,18 @@ test("Gemini 串流只合併定稿，斷線後用原始音訊備援", async t =>
   let bytes = 0;
   let connections = 0;
   server.on("connection", ws => {
-    if (++connections === 2) return ws.close();
+    const index = ++connections;
+    if (index === 2) return ws.close();
     ws.on("message", data => {
       const {setup, realtimeInput} = JSON.parse(data.toString());
       if (setup) ws.send(JSON.stringify({setupComplete: {}}));
       if (realtimeInput?.audio) bytes += Buffer.from(realtimeInput.audio.data, "base64").length;
       if (realtimeInput?.activityEnd) {
+        if (index === 3) {
+          ws.send(JSON.stringify({serverContent: {generationComplete: true}}));
+          setTimeout(() => ws.send(JSON.stringify({serverContent: {inputTranscription: {text: "你好啊，大肥魚"}}})), 30);
+          return;
+        }
         for (const serverContent of [
           {interimInputTranscription: {text: "打飛魚"}},
           {inputTranscription: {text: "大肥魚"}},
@@ -39,4 +45,5 @@ test("Gemini 串流只合併定稿，斷線後用原始音訊備援", async t =>
   assert.equal(await speech.finish(pcm), "大肥魚、Jett はどこ？");
   assert.equal(bytes, 32000);
   assert.equal(await open().finish(pcm), "備援");
+  assert.equal(await open().finish(pcm), "你好啊，大肥魚");
 });
