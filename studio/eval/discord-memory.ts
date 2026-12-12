@@ -76,18 +76,27 @@ async function run() {
     check((await profiles.view(a)).facts.length===0,"清除");
     const context = { mastra:studio, requestContext:new RequestContext(), abortSignal:AbortSignal.timeout(15000) };
     const rows = z.object({spans:z.array(z.object({
-      traceId:z.string(), spanType:z.string(), input:z.unknown(), output:z.unknown(),
+      traceId:z.string(), spanType:z.string(), endedAt:z.unknown(), input:z.unknown(), output:z.unknown(),
     }))});
     const getList = async () => rows.parse(await observability.LIST_TRACES_ROUTE.handler(context)).spans;
-    let roots = await getList();
-    for(let i=0; i<50 && roots.length!==views.size; i++) {
-      await new Promise(r=>setTimeout(r,100));
-      roots=await getList();
-    }
-    check(roots.length===views.size,"追蹤筆數");
-    for (const { traceId } of roots) {
-      const {spans}=rows.parse(await observability.GET_TRACE_ROUTE.handler({...context,traceId}));
-      check(spans.length > 0 && spans.every(s => s.input != null && s.output != null), "追蹤輸入與輸出");
+    // Studio 會先寫入執行中的追蹤，輸出在背景分批匯出。等所有步驟結束後才檢查內容。
+    const completed = async () => {
+      for (let i = 0; i < 60; i++) {
+        const roots = await getList();
+        if (roots.length === views.size && roots.every(s => s.endedAt)) {
+          const details = await Promise.all(roots.map(async ({ traceId }) =>
+            rows.parse(await observability.GET_TRACE_ROUTE.handler({ ...context, traceId })).spans
+          ));
+          if (details.every(spans => spans.length && spans.every(s => s.endedAt))) return details;
+        }
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      assert.fail("Studio 追蹤未在時限內完成");
+    };
+    const tracesByTurn = await completed();
+    check(tracesByTurn.length === views.size, "追蹤筆數");
+    for (const spans of tracesByTurn) {
+      check(spans.every(s => s.input != null && s.output != null), "追蹤輸入與輸出");
       const workflow=spans.find(s=>s.spanType==="workflow_run")!;
       const question=z.object({question:z.string()}).parse(workflow.input).question;
       const task=[...views.entries()].find(([q])=>question.includes(q));
@@ -98,7 +107,7 @@ async function run() {
         task[1].excluded.every(x=>!prompt.includes(x)), "模型脈絡 "+task[0]);
     }
     check(views.size===0,"每題均有對應的追蹤");
-    console.log({checks:checked,traces:roots.length});
+    console.log({checks:checked,traces:tracesByTurn.length});
   } finally {
     await profiles.close();
     await runtime.close();
