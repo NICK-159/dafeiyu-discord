@@ -6,7 +6,7 @@ const cues: Partial<Record<Field,RegExp>> = {
   GPU:/顯卡|顯示卡|GPU|RTX|GeForce|Radeon/i, CPU:/處理器|CPU|Ryzen/i,
   RAM:/記憶體|RAM/i, 作業系統:/作業系統|系統|Windows|Linux|macOS|Ubuntu|\bOS\b/i,
   稱呼:/叫我|稱呼|我叫|喊我/, 偏好語言:/語言|文回覆|說中文|講日文/,
-  常用軟體:/常用|瀏覽器|軟體|編輯器/, 最近關注:/關注|研究/, 目前目標:/目標/,
+  飼養寵物:/養|寵物/, 常用軟體:/常用|瀏覽器|軟體|編輯器/, 最近關注:/關注|研究/, 目前目標:/目標/,
   回答長度:/回答|回覆/, 聊天風格:/語氣|風格/, 語音偏好:/語音|聲音/,
 };
 const gameFields = ["目前遊玩","曾經遊玩","喜愛遊戲","不喜歡的遊戲"] as const;
