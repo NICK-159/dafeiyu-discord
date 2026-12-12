@@ -110,6 +110,14 @@ export interface SpeechLanguageSpan {
   text: string;
 }
 
+/** 容忍語音模型偶發的 /lang=ja\\[文字]\，保留原文及語系。 */
+export function normalizeVoiceLanguageTags(text: string): string {
+  return text.replace(
+    /(?<![\w./:])\/lang=(ja|zh|en)[ \t]*\\*[\[［]([^\]］\r\n]*)(?:[\]］]\\*|$)/giu,
+    (_, lang: string, content: string) => "[" + lang.toLowerCase() + "]" + content.replace(/\\+$/u, "") + "[/" + lang.toLowerCase() + "]",
+  );
+}
+
 const SPEECH_LANG_TAG_TOKEN_RE = /[\[［](\/?)(zh|en|ja)[\]］]/gi;
 
 /** 判斷文字中是否包含 [ja] / [en] / [zh] 語系標記。 */

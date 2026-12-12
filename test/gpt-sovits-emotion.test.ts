@@ -980,6 +980,24 @@ class FakeCompleter {
   }
 }
 
+test("語音修正跳脫的 /lang 標記，字幕與歷史保留原文，合成保留語系和情緒", async () => {
+  const raw = "[tone:害羞]好啦～/lang=ja\\\\[らぶって 言えず]\\……啊不是這首。";
+  const completer = new FakeCompleter(() => raw);
+  const engine = new ChatEngine({
+    persona: "大肥魚", completer, contextTokens: 4000, maxOutputTokens: 200,
+    historyMaxMessages: 20, queueMaxPending: 5, promptCacheLayout: true,
+  });
+  let tagged = "";
+  const clean = await engine.reply("voice:1", "唱歌", "NICK", {onFormattedReply: text => { tagged = text; }});
+  assert.equal(clean, "好啦～らぶって 言えず……啊不是這首。");
+  const [speech] = splitTaggedSpeechSentences(tagged, 45, ["害羞"]);
+  assert.equal(speech?.emotion, "害羞");
+  assert.equal(speech?.displayText, clean);
+  assert.equal(speech?.ttsInput, "好啦～[ja]らぶって 言えず[/ja]……啊不是這首。");
+  await engine.reply("voice:1", "再一次");
+  assert.ok(completer.calls[1]?.some(m => m.role === "assistant" && m.content === clean));
+});
+
 test("ChatEngine：語氣標記只經 onFormattedReply 交給語音，回傳值、歷史與下一輪 prompt 都沒有", async () => {
   for (const promptCacheLayout of [true, false]) {
     const completer = new FakeCompleter((n) =>

@@ -13,6 +13,7 @@ import {
   estimateTokens,
   stripSpeechEmotionTags,
   stripSpeechLanguageTags,
+  normalizeVoiceLanguageTags,
   truncateToTokens,
 } from "./text.js";
 import type { ToolRegistry } from "../tools/tools.js";
@@ -516,13 +517,15 @@ export class ChatEngine implements Replier {
           // 僅供觀測，失敗不影響回覆。
         }
       }
+      const normalizeVoice = (text: string) => channelId.startsWith("voice:") ? normalizeVoiceLanguageTags(text) : text;
       const { content: rawAnswer, sent, usage, toolsSent } = await this.completeTurn(built.messages, context?.stream && {
         signal: context.stream.signal,
         preview: raw => {
           if (context.stream!.signal.aborted) return;
+          if (/\/lang=(?:zh|ja|en)[ \t]*\\*[\[［][^\]］]*$/iu.test(raw)) return;
           const text = context.onRawReply?.(raw) ?? raw;
           const clean = label ? stripLeakedSpeakerEcho(text, label) : text;
-          context.stream!.preview(this.formatReply?.(clean) ?? clean);
+          context.stream!.preview(normalizeVoice(this.formatReply?.(clean) ?? clean));
         },
       });
       context?.stream?.signal.throwIfAborted();
@@ -533,7 +536,7 @@ export class ChatEngine implements Replier {
         : afterContext;
       const cleanedEcho = label ? stripLeakedSpeakerEcho(transformed, label) : transformed;
       const safeText = cleanedEcho.trim() || "……";
-      const formatted = this.formatReply ? this.formatReply(safeText) : safeText;
+      const formatted = normalizeVoice(this.formatReply ? this.formatReply(safeText) : safeText);
       context?.onFormattedReply?.(formatted);
       // 語系標記與語氣標記只給語音合成用（經 onFormattedReply 交出去）；回傳值、歷史與逐字稿一律是剝除後的文字。
       const answer = stripSpeechEmotionTags(stripSpeechLanguageTags(formatted)).trim() || "……";

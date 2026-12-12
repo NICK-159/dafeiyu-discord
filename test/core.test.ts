@@ -404,6 +404,13 @@ test("語音串流組回跨批工具參數，不把工具文字傳給 TTS", asyn
   if (result.type === "tool_calls") assert.equal(result.toolCalls[0]?.arguments, '{"q":"abc"}');
 });
 
+test("錯誤語系標記容錯保留網址及一般括號", async () => {
+  const {normalizeVoiceLanguageTags} = await import("../src/core/text.js");
+  const url = "https://example.com/lang=ja[abc] [一般文字]";
+  assert.equal(normalizeVoiceLanguageTags(url), url);
+  assert.equal(normalizeVoiceLanguageTags("/lang=EN[Hello]，/lang=zh［你好］"), "[en]Hello[/en]，[zh]你好[/zh]");
+});
+
 test("串流在長子句逗號抵達時就交出首段", async () => {
   const head = "我正在深海裡泡著看大家打遊戲聊天啊，";
   const parts = [head, "放鬆中～", "你想聊什麼？"];
