@@ -133,6 +133,7 @@ C 對於明確更換設備、停止遊玩等句型，會先和既有項目核對
 
 | 指令 | 用途 |
 |---|---|
+| `npm.cmd --prefix studio run eval:discord-memory` | 使用虛構成員、記憶體資料庫和現有 Strata，從 Studio 追蹤核對文字與語音模型輸入、輸出及成員隔離。無須登入 Discord |
 | `npm.cmd --prefix studio run eval:turns` | 對暫存 Mastra 個人檔案執行多輪測試，讀回最後狀態 |
 | `npm.cmd --prefix studio run eval:profile -- --v3` | 對原有單輪案例測第三版，亦可附加 `--transfer` 或 `--holdout` |
 

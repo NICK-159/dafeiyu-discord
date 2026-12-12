@@ -1094,9 +1094,9 @@ async function handleMessage(
 ): Promise<void> {
   const botRoleId = message.guild?.members.me?.roles.botRole?.id;
   const isMemoryChannel = options.memoryChannels.has(message.channelId);
-  if (isMemoryChannel && message.guildId && !message.author.bot && !message.system && message.webhookId === null) {
-    options.workingMemory?.observe({ guildId: message.guildId, userId: message.author.id }, message.channelId);
-  }
+  const memorySession = isMemoryChannel && message.guildId && !message.author.bot && !message.system && message.webhookId === null
+    ? options.workingMemory?.observe({ guildId: message.guildId, userId: message.author.id }, message.channelId)
+    : undefined;
 
   // 記憶頻道內的新訊息即時寫入歷史資料庫（包含未標記大肥魚的聊天與大肥魚自己的回覆）。
   if (options.archiveStore && message.guildId && isMemoryChannel) {
@@ -1427,7 +1427,7 @@ async function handleMessage(
       !message.author.bot && !message.system && message.webhookId === null) {
     void options.workingMemory.learn({
       guildId: message.guildId, userId: message.author.id, channelId: message.channelId,
-      id: message.id, at: message.createdTimestamp, text: rawBaseText, answer,
+      id: message.id, at: message.createdTimestamp, text: rawBaseText, answer, session: memorySession,
     }).catch(() => console.warn("[memory] 略過無效的成員事件"));
   } else if (repliedOk && isMemoryChannel && options.autoMemory && message.guildId) {
     void options.autoMemory.schedule(

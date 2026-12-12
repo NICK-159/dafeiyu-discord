@@ -34,8 +34,8 @@ async function setup(t: TestContext, ttlDays = 0) {
   }, db, () => ++now);
   t.after(() => profiles.close());
   const learn = async (who: Member, text: string, answer = "", channel = channelId, at = ++now) => {
-    profiles.observe(who, channel);
-    await profiles.learn({ ...who, text, answer, channelId:channel, at, id:"1000000000000" + now });
+    const session = profiles.observe(who, channel);
+    await profiles.learn({ ...who, text, answer, session, channelId:channel, at, id:"1000000000000" + now });
   };
   return { profiles, learn, requests, changed, advance(ms: number) { now += ms; } };
 }
@@ -89,6 +89,18 @@ test("背景只處理允許頻道的本人自述，插話切斷短答，忘記�
   await profiles.manage(a,"clear");
   await learn(a,"我的興趣是游泳","",channelId, 1);
   assert.deepEqual(await profiles.view(a), {facts:[],pending:[]});
+});
+
+test("本人再開口後才完成前一則回覆，不能把插話前的追問接到短答", async t => {
+  const { profiles } = await setup(t);
+  const first = profiles.observe(a, channelId);
+  profiles.observe(b, channelId);
+  const next = profiles.observe(a, channelId);
+  await profiles.learn({ ...a, channelId, session: first, id: "100000000000000001", at: 9998,
+    text: "我最近換顯卡了", answer: "換哪張？" });
+  await profiles.learn({ ...a, channelId, session: next, id: "100000000000000002", at: 9999,
+    text: "5090 啊", answer: "" });
+  assert.deepEqual(await profiles.view(a), { facts: [], pending: [] });
 });
 
 test("斜線指令使用私人回覆，固定欄位與舊資料一起列出且兩邊都能忘記", async t => {

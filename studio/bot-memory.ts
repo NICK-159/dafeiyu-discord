@@ -53,15 +53,18 @@ export async function openProfiles(
     observe(member, channelId) {
       if (!options.auto || !options.channels.has(channelId) || !valid(channelId)) return;
       const key = owner(member);
-      if (speakers.get(channelId)?.key !== key) speakers.set(channelId, { key, session: randomUUID() });
+      const current = speakers.get(channelId);
+      if (current?.key === key) return current.session;
+      const session = randomUUID();
+      speakers.set(channelId, { key, session });
+      return session;
     },
     async learn(event) {
       if (closing || !options.auto || !options.channels.has(event.channelId) || !valid(event.channelId) ||
           !valid(event.id) || !Number.isSafeInteger(event.at) || !event.text || event.text.length > 400 || queued >= 32) return;
       const key = owner(event);
-      const speaker = speakers.get(event.channelId);
-      // 另一位成員已插話時仍可比對獨立陳述，但不能借用舊對話補齊短答。
-      const channel = speaker?.key === key ? speaker.session : randomUUID();
+      // 回覆送出前可能已有人插話又換回原作者。只沿用收訊當下的對話段落。
+      const channel = event.session ?? randomUUID();
       queued++;
       const job = tail.then(async () => {
         for (let attempt = 0; !closing && !options.isIdle() && attempt < 50; attempt++) await wait(100);

@@ -8,6 +8,7 @@ import type { MemoryFact } from "./memory.js";
 export interface Member { guildId: string; userId: string }
 export interface Observation extends Member {
   channelId: string;
+  session: string | undefined;
   id: string;
   at: number;
   text: string;
@@ -21,7 +22,7 @@ export interface WorkingMemory {
   hasField(key: string): boolean;
   view(member: Member): Promise<ProfileView>;
   manage(member: Member, op: "remember" | "forget" | "clear" | "dismiss" | "undo", key?: string, value?: string): Promise<string>;
-  observe(member: Member, channelId: string): void;
+  observe(member: Member, channelId: string): string | undefined;
   learn(event: Observation): Promise<void>;
   close(): Promise<void>;
 }
