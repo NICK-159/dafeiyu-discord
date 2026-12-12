@@ -9,8 +9,10 @@ import { threadsActions, threadsTool, wantsThreads } from "../../src/tools/threa
 function latestText(input: unknown): string {
   const last = Array.isArray(input) ? input.at(-1) : input;
   if (typeof last === "string") return last;
-  if (last?.role !== "user") return "";
-  const content = last.content;
+  // Studio 聊天使用 Mastra user signal，直接呼叫 API 則通常傳 role/content。
+  const signal = last?.type === "user" && last.role === undefined;
+  if (!signal && last?.role !== "user") return "";
+  const content = signal ? last.contents : last.content;
   if (typeof content === "string") return content;
   const parts = Array.isArray(content) ? content : (content?.parts ?? last.parts);
   return Array.isArray(parts)

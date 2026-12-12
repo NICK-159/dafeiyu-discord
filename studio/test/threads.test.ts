@@ -1,3 +1,4 @@
+import { createSignal } from "@mastra/core/agent";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { resolve } from "node:path";
@@ -76,6 +77,10 @@ test("Mastra 依當輪訊息載入原生技能和工具，串流和一般對話�
   ]);
   const streamed = await agent.stream("今天晚上有什麼脆熱門的");
   await streamed.text;
-  assert.deepEqual(seen, [false, true, true, false, true]);
+  for (const contents of ["今天脆上有甚麼熱門的", [{ type: "text" as const, text: "今天脆上有甚麼熱門的" }], "你好"]) {
+    const signal = createSignal({type: "user", contents, attributes: { timeZone: "Asia/Taipei" }});
+    await (await agent.stream(signal)).text;
+  }
+  assert.deepEqual(seen, [false, true, true, false, true, true, true, false]);
   assert.deepEqual(requests, ["http://127.0.0.1:8787/threads/search?q=test"]);
 });
