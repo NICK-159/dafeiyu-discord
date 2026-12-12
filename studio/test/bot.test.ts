@@ -7,6 +7,7 @@ import { LibSQLStore } from "@mastra/libsql";
 import { observability } from "@mastra/server/handlers";
 import { ChatEngine } from "../../src/core/chat.js";
 import { ChatCompletionsClient, LlmError, type ChatCompleter } from "../../src/core/llm.js";
+import { readerTools } from "../../src/tools/threads-reader.js";
 import { ToolRegistry } from "../../src/tools/tools.js";
 import { createBotRuntime } from "../bot-runtime.mjs";
 import { studioStorage } from "../trace-storage.mjs";
@@ -55,6 +56,30 @@ async function setup(t: TestContext, full = false) {
   }
   return { turns, read };
 }
+
+test("單一 Threads 分享先預讀一次，只發一次 Strata 請求並保留處理器追蹤", async t => {
+  const { turns, read } = await setup(t);
+  const registry = new ToolRegistry();
+  const events: string[] = [];
+  for (const tool of readerTools({ url: "http://localhost", key: "test" }, async url => {
+    events.push(String(url));
+    return Response.json({ data: [{ username: "author", text: "分享測試" }] });
+  })) registry.register(tool);
+  const engine = new ChatEngine({ ...config, turns, tools: registry, completer: {
+    async complete() { throw Error("unexpected"); },
+    async completeWithTools(messages, defs) {
+      events.push("model");
+      assert.equal(defs, undefined);
+      assert.equal(messages.at(-1)?.role, "tool");
+      assert.match(String(messages.at(-1)?.content), /分享測試/);
+      return { type: "text", content: "好" };
+    },
+  } });
+  await engine.reply("test", "https://www.threads.com/@abc/post/code", "Nick");
+  assert.deepEqual(events, ["http://localhost/threads/posts/code/conversation", "model"]);
+  const spans = await read(1);
+  assert.ok(spans.some(s => s.spanType === "processor_run"));
+});
 
 function tools(onExecute = () => {}) {
   return new ToolRegistry().register({

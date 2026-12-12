@@ -11,6 +11,13 @@ export function discordAgent() {
     name: "大肥魚 Discord",
     instructions: "依照本輪的伺服器人設與對話脈絡回覆。",
     maxRetries: 0,
+    inputProcessors: () => active.getStore()?.prepareInput ? [{
+      id: "threads-prefetch",
+      async processInput({ messageList }) {
+        await active.getStore().prepareInput();
+        return messageList;
+      },
+    }] : [],
     model: () => {
       const model = active.getStore();
       if (!model) throw new Error("缺少 Bot 對話脈絡");
@@ -67,6 +74,7 @@ export async function generateReply(agent, plan, tracingContext, capture) {
   })]));
 
   const model = {
+    prepareInput: plan.prepareInput,
     specificationVersion: "v2",
     provider: "strata",
     modelId: "dafeiyu-strata",

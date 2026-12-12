@@ -20,6 +20,7 @@ export interface ModelTrace {
 }
 
 export interface TurnPlan {
+  prepareInput?: () => Promise<void>;
   question: string;
   finalize(raw: string): string;
   info: TurnInfo;
@@ -42,6 +43,7 @@ export interface BotRuntime extends TurnRunner {
 
 export const directTurns: TurnRunner = {
   async run(plan) {
+    await plan.prepareInput?.();
     let results: string[] = [];
     for (let i = 0; i < plan.maxSteps; i++) {
       const next = await plan.infer(results);

@@ -30,6 +30,12 @@ export function wantsThreads(text: string): boolean {
   );
 }
 
+// 只有單一貼文或單純請人看貼文才預讀。搜尋、僅查留言、多連結仍交由模型判斷。
+export function directThreadsPost(text: string) {
+  const match = /^(?:(?:你看|幫我看一下|幫我看|看看|請摘要)\s*)?<?https?:\/\/(?:www\.)?threads\.(?:com|net)\/(?:@[\w.]+\/post|t|share)\/([\w-]{1,48})\/?(?:[?#][^\s<>]*)?>?$/iu.exec(text.trim());
+  return match?.[1];
+}
+
 let body: string | undefined;
 export function threadsInstructions(): string {
   if (!body) {

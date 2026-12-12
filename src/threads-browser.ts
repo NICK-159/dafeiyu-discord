@@ -1,4 +1,5 @@
 /// <reference lib="dom" />
+import { parsePublicThread } from "./threads-html.js";
 import { storyboard } from "./threads-video.js";
 import { chromium, type Page } from "playwright";
 import { homedir } from "node:os";
@@ -53,7 +54,7 @@ export function postContent(parts: string[]) {
   };
 }
 
-export async function readPage(page: Page, lookup: Lookup) {
+async function navigate(page: Page, lookup: Lookup, htmlOnly = false) {
   const target = origin + lookup.path;
   const context = page.context();
   // Playwright route 不會逐次攔截重新導向，只允許同一筆查詢的官方標準網址。
@@ -83,6 +84,7 @@ export async function readPage(page: Page, lookup: Lookup) {
     const req = route.request();
     try {
       if (
+        (!htmlOnly || req.resourceType() === "document") &&
         allowedRead(req.method(), req.resourceType(), new URL(req.url()), target) &&
         (req.resourceType() !== "document" || req.frame() === page.mainFrame())
       ) {
@@ -93,7 +95,12 @@ export async function readPage(page: Page, lookup: Lookup) {
     }
     await route.abort().catch(() => {});
   });
-  const res = await page.goto(target, { waitUntil: "commit", timeout: 15000 });
+  return page.goto(target, { waitUntil: "commit", timeout: htmlOnly ? 4000 : 15000 });
+}
+
+export async function readPage(page: Page, lookup: Lookup) {
+  const target = origin + lookup.path;
+  const res = await navigate(page, lookup);
   if (!res?.ok() || !canonicalPage(lookup, page.url())) return [];
   const kind = lookup.kind;
   if (kind === "status") {
@@ -237,7 +244,30 @@ export async function readPage(page: Page, lookup: Lookup) {
     .slice(0, thread ? 40 : 10);
 }
 
-export async function readThreads(lookup: Lookup) {
+// 公開查詢共用程序，每次使用全新隔離的無登入工作階段。
+let browser: import("playwright").Browser | undefined;
+async function fastRead(lookup: Lookup, env: NodeJS.ProcessEnv) {
+  if (!browser?.isConnected()) browser = await chromium.launch({ channel: "chromium", headless: true, env });
+  const context = await browser.newContext({ javaScriptEnabled: false, serviceWorkers: "block", acceptDownloads: false });
+  const timeout = setTimeout(() => void context.close().catch(() => {}), 19000);
+  try {
+    const page = await context.newPage();
+    const res = await navigate(page, lookup, true);
+    if (!res?.ok() || !canonicalPage(lookup, page.url())) return [];
+    const rows = parsePublicThread(await res.text(), lookup.value!);
+    if (rows.length && lookup.preview) {
+      await page.waitForLoadState("domcontentloaded", {timeout: 2000});
+      const jpeg = await storyboard(page, lookup.value!).catch(() => undefined);
+      if (jpeg) Object.assign(rows[0]!, { storyboard: jpeg });
+    }
+    return rows;
+  } finally {
+    clearTimeout(timeout);
+    await context.close();
+  }
+}
+
+export async function readThreads(lookup: Lookup): Promise<unknown[]> {
   const personal = lookup.kind === "status" || lookup.kind === "feed" || lookup.kind === "trending";
   const profile = personal ? join(homedir(), ".dafeiyu", "threads", "profile") : "";
   const env = Object.fromEntries(
@@ -247,6 +277,10 @@ export async function readThreads(lookup: Lookup) {
       ),
     ),
   );
+  if (lookup.fast && lookup.kind === "conversation" && lookup.value) {
+    const rows = await fastRead(lookup, env).catch(() => []);
+    if (rows.length) return rows;
+  }
   const context = await chromium.launchPersistentContext(profile, {
     channel: "chromium",
     headless: true,

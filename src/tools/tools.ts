@@ -1,7 +1,7 @@
 import type { ToolsConfig } from "../config.js";
 import type { ToolCall, ToolDefinition } from "../core/llm.js";
 import { estimateTokens, truncateToTokens } from "../core/text.js";
-import { threadsInstructions, threadsTool, wantsThreads } from "./threads-skill.js";
+import { directThreadsPost, threadsInstructions, threadsTool, wantsThreads } from "./threads-skill.js";
 import { readerTools } from "./threads-reader.js";
 import { ThreadsSearchProvider } from "./threads-search.js";
 import {
@@ -20,7 +20,7 @@ export interface AgentTool {
 export class ToolRegistry {
   private readonly tools = new Map<string, AgentTool>();
 
-  constructor(readonly instructions = "", readonly sharedLink = false) {}
+  constructor(readonly instructions = "", readonly sharedLink = false, readonly postCode?: string) {}
 
   /** 向模型公開及執行時共用同一份本輪工具清單。 */
   forTurn(text: string): ToolRegistry {
@@ -30,7 +30,7 @@ export class ToolRegistry {
     const sharedLink = active && /^\s*<?https?:\/\/(?:www\.)?threads\.(?:com|net)\/(?:@[\w.]+\/post|t|share)\/[\w-]+\/?(?:[?#][^\s>]*)?>?\s*$/iu.test(text);
     const turn = new ToolRegistry(active ? threadsInstructions() + (sharedLink
       ? "\n朋友只分享連結。讀貼文後只對分享者回一句，限30字，不加人名。近期群聊只作背景，相關時優先聊這篇對剛才話題的意義，禁止逐人答題。無關時只回應貼文本身。勿複述、猜動機或假裝聽過看過。"
-      : "") : "", sharedLink);
+      : "") : "", sharedLink, active && this.tools.has("threads_post") ? directThreadsPost(text) : undefined);
     for (const tool of this.tools.values()) {
       if (!tool.name.startsWith("threads_")) turn.register(tool);
     }

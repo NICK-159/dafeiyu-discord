@@ -72,7 +72,7 @@ const fish = new FishAgent({
   tools: () => ({ clock, ...threads?.tools() }),
   defaultOptions: threads?.defaultOptions,
   skills: threads?.skills ?? [],
-  inputProcessors: [profileProcessor(profiles)],
+  inputProcessors: [profileProcessor(profiles), ...(threads?.inputProcessors ?? [])],
   memory: new Memory({ storage, options: { lastMessages: 16, semanticRecall: false } }),
 });
 

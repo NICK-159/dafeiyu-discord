@@ -655,7 +655,25 @@ export class ChatEngine implements Replier {
     let round = 0;
     const last = messages.at(-1)?.content;
     const input = Array.isArray(last) ? last.map(part => part.type === "text" ? part.text : "").join("") : last;
+    const code = info.source === "text" ? tools?.postCode : undefined;
+    let prepared = false;
+    const prepareInput = code && tools ? async () => {
+      if (prepared) return;
+      stream?.signal.throwIfAborted();
+      const args = JSON.stringify({ action: "post", value: code });
+      const id = "prefetch_" + crypto.randomUUID();
+      this.onToolCall?.("threads", args);
+      const data = await tools.execute({ id, name: "threads", arguments: args }, MAX_TOOL_RESULT_TOKENS_PER_ROUND);
+      stream?.signal.throwIfAborted();
+      // 將外部文字保留在工具角色，避免提升為系統指令。
+      messages.push(
+        { role: "assistant", content: null, tool_calls: [{ id, type: "function", function: { name: "threads", arguments: args } }] },
+        { role: "tool", tool_call_id: id, content: data },
+      );
+      prepared = true;
+    } : undefined;
     const content = await this.turns.run({
+      prepareInput,
       info, question, finalize,
       instructions: messages[0]?.role === "system" ? messages[0].content : this.persona,
       input: input || "（圖片）",
@@ -671,6 +689,14 @@ export class ChatEngine implements Replier {
         calls.forEach((call, i) => {
           messages.push({ role: "tool", tool_call_id: call.id, content: results[i]! });
         });
+        if (prepared && tools && this.completer.completeWithTools) {
+          trace?.request(messages);
+          const reply = await this.completer.completeWithTools(messages, undefined, stream);
+          trace?.response(reply);
+          if (reply.type !== "text") throw new Error("貼文預讀後應直接回答");
+          result = { content: reply.content, usage: reply.usage, sent: messages, toolsSent: false };
+          return { content: reply.content, usage: reply.usage };
+        }
         const next = await this.completeRound(messages, tools, stream, round++, trace);
         if ("calls" in next) return next;
         result = next;

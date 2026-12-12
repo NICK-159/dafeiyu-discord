@@ -20,12 +20,18 @@ test("Mastra 依當輪訊息載入原生技能和工具，串流和一般對話�
     },
   )!;
   const seen: boolean[] = [];
+  let previews = 0;
   const model = createOpenAICompatible({
     name: "mock",
     baseURL: "http://localhost/v1",
     fetch: async (_, init) => {
       const body = JSON.parse(String(init?.body));
       const names = body.tools?.map((t: any) => t.function.name) ?? [];
+      if (JSON.stringify(body.messages).includes("/post/abc")) {
+        assert.ok(JSON.stringify(body.messages).includes("fixture"));
+        assert.ok(!names.includes("threads"));
+        previews++;
+      }
       seen.push(names.includes("threads"));
       assert.ok(!names.some((name: string) => name.startsWith("skill")));
       assert.equal(JSON.stringify(body.tools ?? []).includes("Threads 唯讀查詢"), names.includes("threads"));
@@ -84,4 +90,8 @@ test("Mastra 依當輪訊息載入原生技能和工具，串流和一般對話�
   }
   assert.deepEqual(seen, [false, true, true, false, true, true, true, false]);
   assert.deepEqual(requests, ["http://127.0.0.1:8787/threads/search?q=test"]);
+  await (await agent.stream("https://www.threads.com/@user/post/abc")).text;
+  assert.equal(previews, 1);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1], "http://127.0.0.1:8787/threads/posts/abc/conversation");
 });

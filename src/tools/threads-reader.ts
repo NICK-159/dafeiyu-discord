@@ -55,9 +55,9 @@ export function readerTools(config: ReaderConfig, request: typeof fetch = fetch,
                 : "trending";
         try {
           const res = await request(config.url + "/threads/" + route, {
-            headers: { Authorization: "Bearer " + config.key },
+            headers: { Authorization: "Bearer " + config.key, ...(action === "post" ? { "X-Threads-Preview": "post" } : {}) },
             redirect: "error",
-            signal: AbortSignal.timeout(30000),
+            signal: AbortSignal.timeout(action === "post" ? 46000 : 30000),
           });
           if (res.ok) {
             const payload = (await res.json()) as { data?: unknown };
