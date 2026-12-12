@@ -104,6 +104,7 @@ export function isExplicitInterrupt(
 }
 
 export interface VoiceUtterance {
+  speechId?: number;
   guildId: string;
   channelId: string;
   userId: string;
@@ -585,6 +586,7 @@ export class VoiceChatPipeline {
     }
 
     const utterance: VoiceUtterance = {
+      speechId: segment.speechId,
       guildId: segment.guildId,
       channelId: segment.channelId,
       userId: segment.userId,
@@ -634,6 +636,9 @@ export class VoiceChatPipeline {
 
     const batchItems = state.pendingUtterances.splice(0, state.pendingUtterances.length);
     const batch = formatVoiceBatchPrompt(batchItems);
+    const ids = batchItems.flatMap(item => item.speechId ? ["#" + item.speechId] : []);
+    const trace = ids.length ? ids.join(",") + " " : "";
+    const lastEnd = Math.max(...batchItems.map(item => item.endedAt));
     const { gen, signal } = this.startNewGeneration(guildId, batch.userIds);
 
     this.options.onOverlayEvent?.({
@@ -756,7 +761,7 @@ export class VoiceChatPipeline {
         channelId: batch.channelId,
       });
       this.log(
-        `${batch.speakerLabel}：「${batch.logUserText}」→「${answer}」（ASR ${batch.maxAsrMs}ms｜LLM ${llmMs}ms｜未啟用 TTS）`,
+        `${trace}${batch.speakerLabel}：「${batch.logUserText}」→「${answer}」（ASR ${batch.maxAsrMs}ms｜LLM ${llmMs}ms｜未啟用 TTS）`,
       );
       this.finishTurnAndContinue(guildId, state, gen);
       return;
@@ -778,9 +783,9 @@ export class VoiceChatPipeline {
 
         if (i === 0) {
           firstTtsMs = Date.now() - ttsStart;
-          const totalFirstAudioMs = batch.maxAsrMs + llmMs + firstTtsMs;
+          const totalFirstAudioMs = Date.now() - lastEnd;
           this.log(
-            `${batch.speakerLabel}：「${batch.logUserText}」→「${answer}」（ASR ${batch.maxAsrMs}ms｜LLM ${llmMs}ms｜TTS首句 ${firstTtsMs}ms｜首音合計 ${totalFirstAudioMs}ms）`,
+            `${trace}${batch.speakerLabel}：「${batch.logUserText}」→「${answer}」（ASR ${batch.maxAsrMs}ms｜LLM ${llmMs}ms｜TTS首句 ${firstTtsMs}ms｜最後收音結束至首句就緒 ${totalFirstAudioMs}ms）`,
           );
         }
 

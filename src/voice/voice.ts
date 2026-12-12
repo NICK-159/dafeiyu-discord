@@ -36,6 +36,7 @@ export interface VoiceSegment {
   userId: string;
   speaker: string;
   /** 48kHz / 16-bit signed LE / stereo PCM（只存在記憶體，預設不保存原始錄音檔）。 */
+  speechId?: number;
   liveTranscript?: Promise<string>;
   pcm48kStereo: Buffer;
   durationMs: number;
@@ -460,13 +461,14 @@ export class DiscordVoiceManager implements VoiceController {
     decoder.on("end", () => {
       const pcm = collector.finalize();
       const durationMs = collector.durationMs;
+      const speechId = live?.id;
       const liveTranscript = pcm && this.hooks.onSpeechSegment ? live?.finish(pcm) : undefined;
       if (liveTranscript) live = undefined;
       cleanup();
       if (!pcm) return;
       const speaker = session.resolveSpeaker(userId);
       const endedAt = Date.now();
-      this.log(`收到 ${speaker} 的語音片段（${(durationMs / 1000).toFixed(1)} 秒，僅記憶體處理、未存檔）`);
+      this.log(`${speechId ? "#" + speechId + " " : ""}收到 ${speaker} 的語音片段（${(durationMs / 1000).toFixed(1)} 秒，僅記憶體處理、未存檔）`);
       if (this.hooks.onSpeechSegment) {
         Promise.resolve(
           this.hooks.onSpeechSegment({
@@ -474,6 +476,7 @@ export class DiscordVoiceManager implements VoiceController {
             channelId: session.channelId,
             userId,
             speaker,
+            speechId,
             liveTranscript,
             pcm48kStereo: pcm,
             durationMs,

@@ -2,7 +2,10 @@ import { spawn } from "node:child_process";
 import WebSocket from "ws";
 import type { AsrProvider } from "./asr.js";
 
+let nextSpeechId = 0;
+
 export interface LiveSpeech {
+  readonly id: number;
   write(chunk: Buffer): void;
   cancel(): void;
   finish(pcm: Buffer): Promise<string>;
@@ -15,6 +18,10 @@ export function createLiveSpeech(
   silent: (pcm: Buffer) => boolean, format?: (text: string) => string,
   url = endpoint,
 ): LiveSpeech {
+  const id = ++nextSpeechId;
+  let started = 0;
+  let connected = 0;
+  let sentEnd = 0;
   let socket: WebSocket | undefined;
   let ff: ReturnType<typeof resample> | undefined;
   let pending: Buffer[] = [];
@@ -55,9 +62,11 @@ export function createLiveSpeech(
     send({ realtimeInput: { audio: { mimeType: "audio/pcm;rate=16000", data: chunk.toString("base64") } } });
   }
   function endAudio() {
+    sentEnd = Date.now();
     send({ realtimeInput: { activityEnd: {} } });
   }
   function start() {
+    started = Date.now();
     const fail = () => settle("", "FFmpeg 管線錯誤");
     ff = resample();
     ff.on("error", fail);
@@ -93,6 +102,7 @@ export function createLiveSpeech(
           return settle("", Number.isInteger(code) ? "API 錯誤 " + code : "API 錯誤");
         }
         if (message.setupComplete && !ready) {
+          connected = Date.now();
           ready = true;
           send({ realtimeInput: { activityStart: {} } });
           pending.forEach(audio);
@@ -115,6 +125,7 @@ export function createLiveSpeech(
   let head: Buffer[] = [];
   let bytes = 0;
   return {
+    id,
     write(chunk) {
       if (done) return;
       if (ff) { ff.stdin.write(chunk); return; }
@@ -129,7 +140,7 @@ export function createLiveSpeech(
     },
     cancel: () => settle(),
     async finish(pcm) {
-      if (silent(pcm)) { settle(); return ""; }
+      if (silent(pcm)) { settle(); console.log("[voice] #" + id + " 低音量，略過"); return ""; }
       if (!ff && !done) {
         try { start(); ff!.stdin.write(pcm); } catch { settle(); }
       }
@@ -138,10 +149,16 @@ export function createLiveSpeech(
         ff?.stdin.end();
       }
       const text = await result;
-      if (text) return format ? format(text) : text;
+      if (text) {
+        console.log(`[voice] #${id} Gemini 定稿（連線設定 ${connected - started}ms｜送完至定稿 ${Date.now() - sentEnd}ms）`);
+        return format ? format(text) : text;
+      }
       const stage = !ready ? "連線設定" : !ended ? "音訊轉換" : interim ? "已有暫稿" : "等待文字";
-      console.warn("[voice] Gemini 未取得定稿（" + reason + "｜" + stage + "），改用本機 Qwen3-ASR");
-      return fallback.transcribe(pcm);
+      console.warn("[voice] #" + id + " Gemini 未取得定稿（" + reason + "｜" + stage + "），改用本機 Qwen3-ASR");
+      const fallbackStart = Date.now();
+      const local = await fallback.transcribe(pcm);
+      console.log(`[voice] #${id} Qwen3-ASR 備援耗時 ${Date.now() - fallbackStart}ms`);
+      return local;
     },
   };
 }
