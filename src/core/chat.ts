@@ -16,6 +16,7 @@ import {
   normalizeVoiceLanguageTags,
   truncateToTokens,
 } from "./text.js";
+import { directTurns, type TurnInfo, type TurnRunner, type TurnTrace } from "./turn-runner.js";
 import type { ToolRegistry } from "../tools/tools.js";
 import type { ImageInput } from "./vision.js";
 
@@ -267,9 +268,17 @@ export interface Replier {
   getTranscriptEpoch?(): number;
 }
 
+interface TurnResult {
+  content: string;
+  sent: readonly LlmMessage[];
+  usage: LlmTokenUsage | undefined;
+  toolsSent: boolean;
+}
+
 export interface ChatEngineOptions {
   persona: string;
   completer: ChatCompleter;
+  turns?: TurnRunner;
   contextTokens: number;
   maxOutputTokens: number;
   historyMaxMessages: number;
@@ -421,6 +430,7 @@ interface BuiltPrompt {
 export class ChatEngine implements Replier {
   private readonly persona: string;
   private readonly completer: ChatCompleter;
+  private readonly turns: TurnRunner;
   private readonly queue: SerialQueue;
   private readonly histories: ChannelHistories;
   private readonly historyMaxMessages: number;
@@ -455,6 +465,7 @@ export class ChatEngine implements Replier {
   constructor(options: ChatEngineOptions) {
     this.persona = options.persona;
     this.completer = options.completer;
+    this.turns = options.turns ?? directTurns;
     this.queue = new SerialQueue(options.queueMaxPending);
     this.histories = new ChannelHistories(options.historyMaxMessages, options.maxChannels);
     this.historyMaxMessages = options.historyMaxMessages;
@@ -526,7 +537,12 @@ export class ChatEngine implements Replier {
         }
       }
       const normalizeVoice = (text: string) => channelId.startsWith("voice:") ? normalizeVoiceLanguageTags(text) : text;
-      const { content: rawAnswer, sent, usage, toolsSent } = await this.completeTurn(built.messages, tools, context?.stream && {
+      const { content: rawAnswer, sent, usage, toolsSent } = await this.completeTurn({
+        source: channelId.startsWith("voice:") ? "voice" : "text",
+        layout: built.layout?.mode ?? "legacy",
+        streaming: Boolean(context?.stream),
+        tools: tools?.size ?? 0,
+      }, built.messages, tools, context?.stream && {
         signal: context.stream.signal,
         preview: raw => {
           if (context.stream!.signal.aborted) return;
@@ -620,30 +636,44 @@ export class ChatEngine implements Replier {
    * usage 為最後一次請求的端點用量（未回報時 undefined）；toolsSent 表示那次請求是否附帶工具定義。
    * 工具輪數用完時，messages 末尾會多一則 TOOL_BUDGET_EXHAUSTED_NOTICE（與版面設定無關）。
    */
-  private async completeTurn(initialMessages: LlmMessage[], tools: ToolRegistry | undefined, stream?: ReplyStream): Promise<{
-    content: string;
-    sent: readonly LlmMessage[];
-    usage: LlmTokenUsage | undefined;
-    toolsSent: boolean;
-  }> {
+  private async completeTurn(
+    info: TurnInfo,
+    initialMessages: LlmMessage[],
+    tools?: ToolRegistry,
+    stream?: ReplyStream,
+  ): Promise<TurnResult> {
+    const messages = [...initialMessages];
+    let result: TurnResult | undefined;
+    let round = 0;
+    await this.turns.run(info, async (trace) => {
+      stream?.signal.throwIfAborted();
+      result = await this.completeRound(messages, tools, stream, round++, trace);
+      return result === undefined;
+    });
+    if (!result) throw new Error("對話流程提前結束");
+    return result;
+  }
+
+  /** 需要下一輪推論時回傳 undefined。逐字稿、工具參數與串流回呼只存在這次呼叫的記憶體。 */
+  private async completeRound(
+    turnMessages: LlmMessage[],
+    tools: ToolRegistry | undefined,
+    stream: ReplyStream | undefined,
+    round: number,
+    trace: TurnTrace,
+  ): Promise<TurnResult | undefined> {
     if (!tools?.size || !this.completer.completeWithTools) {
-      if (this.completer.completeDetailed) {
-        const result = await this.completer.completeDetailed(initialMessages, stream);
-        return { content: result.content, sent: initialMessages, usage: result.usage, toolsSent: false };
-      }
-      return {
-        content: await this.completer.complete(initialMessages),
-        sent: initialMessages,
-        usage: undefined,
-        toolsSent: false,
-      };
+      const result = await trace.model(async () => this.completer.completeDetailed
+        ? this.completer.completeDetailed(turnMessages, stream)
+        : { content: await this.completer.complete(turnMessages), usage: undefined });
+      return { content: result.content, sent: turnMessages, usage: result.usage, toolsSent: false };
     }
 
     const definitions = tools.definitions;
-    const turnMessages: LlmMessage[] = [...initialMessages];
-
-    for (let round = 0; round < this.maxToolRounds; round++) {
-      const turn = await this.completer.completeWithTools(turnMessages, definitions, stream);
+    const infer = (available: typeof definitions | undefined) =>
+      trace.model(() => this.completer.completeWithTools!(turnMessages, available, stream));
+    if (round < this.maxToolRounds) {
+      const turn = await infer(definitions);
       if (turn.type === "text") {
         return { content: turn.content, sent: turnMessages, usage: turn.usage, toolsSent: definitions.length > 0 };
       }
@@ -664,14 +694,18 @@ export class ChatEngine implements Replier {
         Math.floor(MAX_TOOL_RESULT_TOKENS_PER_ROUND / Math.max(1, calls.length)),
       );
       for (const call of calls) {
-        this.onToolCall?.(call.name, call.arguments);
-        const result = await tools.execute(call, perCallMaxTokens);
+        stream?.signal.throwIfAborted();
+        // 只記錄本輪有提供的工具名稱。模型自創的名稱可能含有使用者文字。
+        const name = definitions.some(d => d.function.name === call.name) ? call.name : "unknown";
+        this.onToolCall?.(name, call.arguments);
+        const result = await trace.tool(name, () => tools.execute(call, perCallMaxTokens));
         turnMessages.push({
           role: "tool",
           tool_call_id: call.id,
           content: result,
         });
       }
+      return undefined;
     }
 
     // 工具輪數用完：最後一次仍附帶 tools（維持 prompt 前綴，端點的對話快取才接得上），
@@ -679,7 +713,7 @@ export class ChatEngine implements Replier {
     turnMessages.push({ role: "user", content: TOOL_BUDGET_EXHAUSTED_NOTICE });
     let retryReason = "仍要求工具";
     try {
-      const finalTurn = await this.completer.completeWithTools(turnMessages, definitions, stream);
+      const finalTurn = await infer(definitions);
       if (finalTurn.type === "text") {
         return {
           content: finalTurn.content,
@@ -698,7 +732,7 @@ export class ChatEngine implements Replier {
     // 保險：以同一份 messages（含提示）不帶 tools 再問一次。這次 prompt 開頭不同，端點快取不會命中。
     console.warn(`[llm] 工具額度用完後模型${retryReason}，改為不帶工具重問`);
     try {
-      const retryTurn = await this.completer.completeWithTools(turnMessages, undefined, stream);
+      const retryTurn = await infer(undefined);
       if (retryTurn.type === "text") {
         return { content: retryTurn.content, sent: turnMessages, usage: retryTurn.usage, toolsSent: false };
       }

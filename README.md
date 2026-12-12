@@ -56,6 +56,7 @@ cp .env.example .env
 | `LLM_AUX_REASONING_EFFORT` | 選填，背景輔助任務（記憶整理、RAG 判斷、頻道小日記）思考強度（`none`、`low`、`medium`、`high`） | 留空（主對話有開思考時自動用 `none`） |
 | `PERSONA_PATH` | 人設檔，相對路徑以專案根目錄為基準 | `personas/dafeiyu.md` |
 | `HISTORY_MAX_MESSAGES` | 每頻道帶入的近期訊息數（整批重建 prompt 時的則數；延續期間只會更多） | `16` |
+| `MASTRA_BOT_ENABLED` | Discord 主對話使用 Mastra Workflow。另執行 `npm --prefix studio ci` 安裝套件，在同一份專案啟動 [Studio](studio/README.md) 可查看文字與語音推論的步驟及快取用量。初始化失敗會警告並沿用原流程 | `true` |
 | `PROMPT_CACHE_LAYOUT` | 是否採用利於模型服務對話快取的「逐字稿追加」版面：同一頻道每輪沿用上一輪實際送出的內容，只往後追加新的部分（詳見下方「模型輸入組成」）。`false` 完全回到舊順序（每輪重組整份 prompt，變動內容在最前面，模型服務每輪都要重讀整段） | `true` |
 | `QUEUE_MAX_PENDING` | 等待回覆的請求上限（含處理中） | `8` |
 | `CONVERT_TO_TRADITIONAL` | 自動將模型回覆的簡體字與慣用語轉為台灣繁體（跳過程式碼區塊） | `true` |

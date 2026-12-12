@@ -2,9 +2,19 @@
 
 Windows 在此目錄執行 `start-studio.cmd`，看到 ready 後開啟 [大肥魚聊天](http://127.0.0.1:4111/agents/dafeiyu/threads/new)。在啟動視窗按 Ctrl+C 結束。已有服務時直接開啟網頁即可。
 
-這是獨立的本機文字測試環境，需先啟動既有 Strata。從 Git 主工作目錄讀取 .env 的 LLM 設定和人設。測試室提供串流回覆、台北時間工具與最近 16 則訊息的對話記憶。可用 Threads 切換對話，Traces 查看工具步驟與耗時。對話與追蹤保存在 Studio 服務工作目錄的相對路徑 `.local/studio.db`。請勿輸入密鑰或私人資訊。
+## 查看 Discord 主對話
 
-Discord bot、正式記憶庫、語音和 Live2D 沒有接到此測試室。修改本機程式設定後可重新啟動 Studio。
+在專案根目錄執行 `npm --prefix studio ci` 安裝套件。Bot 與 Studio 要使用同一份專案目錄。預設啟用 `MASTRA_BOT_ENABLED=true`，更新後要重新啟動兩個程序。Bot 啟動時會印出 Workflow 是否成功接入。Studio 可以稍後再開，Bot 不需要透過 HTTP 呼叫 Studio。
+
+在 Studio 的 **Traces** 選擇工作流程，找 `discord-text`（文字）或 `discord-voice`（語音）。展開 `model-and-tools` 可查看 Strata 耗時、端點回報的輸入及快取 token、工具名稱及往返次數。`append` 表示沿用逐字稿，實際快取量以 `cachedTokens` 為準。沒回報用量時不估算。追蹤從主對話推論開始，未涵蓋前置 RAG、ASR 或後續 TTS 及播放。語音首段仍可在整輪完成前交給 TTS。
+
+Bot 只交給 Workflow 執行推論及工具迴圈，沿用 ChatEngine 組裝的請求、工具額度、逐字稿與中斷處理。Bot 追蹤不含聊天內容、成員與頻道 ID、圖片、工具參數或結果。Trace 存在本機 `data/studio/traces.db`，其中也會包含 Studio 自己的測試追蹤，請勿分享資料庫。既有 Studio 追蹤留在原庫，不自動搬移。需要回看原庫或關閉整合，可在專案 `.env` 設定 `MASTRA_BOT_ENABLED=false` 再重新啟動兩個程序。若 Bot 缺少套件或追蹤庫無法初始化，會回到原流程，已開始的推論或工具不會因切換流程重送。
+
+## 本機測試室
+
+Studio 聊天仍由獨立的 Mastra Agent 處理，使用 Git 主工作目錄的 Strata 設定和人設。測試室提供串流回覆、台北時間工具與最近 16 則訊息的對話記憶。可用 Threads 切換對話。測試室的聊天內容留在原有的 `.local/studio.db`，不會送到 Discord。測試室的 Working Memory 與 Discord 的正式記憶仍然分開。請勿輸入密鑰或私人資訊。
+
+在專案根目錄執行 `npm --prefix studio run eval:bot`，可使用現有區網 Strata 比較兩條主對話流程。腳本交替使用相同問題與人設，將每組首輪排除於延續輪統計。語音計時以第一段可合成文字為準，沒有可提前合成的片段時使用完整回覆時間。此測試不登入 Discord，也不合成或播放音訊。
 
 ## Threads 唯讀技能
 

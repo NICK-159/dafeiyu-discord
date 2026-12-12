@@ -566,6 +566,20 @@ export function firstSpeechBreak(text: string): number {
   return 0;
 }
 
+/** 串流預覽和本機測速共用同一個首段判斷，避免把尚未完整的標記送入合成。 */
+export function firstPlayableSpeech(text: string, speechEmotions: readonly string[]) {
+  const boundary = firstSpeechBreak(text);
+  if (!boundary) return;
+  const prefix = text.slice(0, boundary);
+  // 只提前播放能確定標記已完整的第一句，其他控制指令交由完整回覆處理。
+  const plain = prefix.replace(/\[(?:tone:[^\]]*|\/tone|\/?(?:zh|ja|en))\]/gi, "");
+  if (/[\[\]［］<>]|https?:|\x60/u.test(plain)) return;
+  if (["ja", "en", "zh"].some(lang => prefix.includes("[" + lang + "]") && !prefix.includes("[/" + lang + "]"))) return;
+  const sentence = splitTaggedSpeechSentences(prefix, 45, speechEmotions)[0];
+  if (!sentence) return;
+  return { prefix, sentence };
+}
+
 /** 分句期間暫時代替語氣標記的私用區字元（不會出現在任何輸出）。 */
 const EMOTION_MARK_OPEN = "\u{E000}";
 const EMOTION_MARK_CLOSE = "\u{E001}";

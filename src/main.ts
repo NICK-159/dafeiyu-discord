@@ -28,6 +28,7 @@ import { toTraditionalTaiwan } from "./core/traditional.js";
 import { installConsoleTimestamps } from "./core/log-timestamp.js";
 
 /** LLM 專用連線池；放在模組層，讓啟動失敗的收尾也能關閉。 */
+let botRuntime: import("./core/turn-runner.js").BotRuntime | undefined;
 let llmPool: KeepAliveFetch | undefined;
 
 async function main(): Promise<void> {
@@ -107,7 +108,17 @@ async function main(): Promise<void> {
     }
   }
 
+  if (!cliMode && config.mastraBot) {
+    const { loadBotRuntime } = await import("./core/turn-runner.js");
+    try {
+      botRuntime = await loadBotRuntime(PROJECT_ROOT);
+      console.log("[mastra] Discord 文字與語音主對話已接入 Workflow，Studio 可查看匿名步驟與用量");
+    } catch {
+      console.warn("[mastra] 初始化失敗，沿用原對話流程。請檢查 studio 相依套件和本機資料目錄");
+    }
+  }
   const engine = new ChatEngine({
+    turns: botRuntime,
     persona,
     completer,
     contextTokens: config.llm.contextTokens,
@@ -604,7 +615,7 @@ async function main(): Promise<void> {
     autoMemory?.stop();
     const ttsCleanup = ttsProvider?.close ? ttsProvider.close().catch(() => undefined) : Promise.resolve();
     const vtsCleanup = vts ? vts.shutdown().catch(() => vts.close()) : Promise.resolve();
-    Promise.allSettled([activityCleanup, ttsCleanup, vtsCleanup, client.destroy(), pool.close()])
+    Promise.allSettled([activityCleanup, ttsCleanup, vtsCleanup, client.destroy(), pool.close(), botRuntime?.close()])
       .finally(() => {
         db?.close();
         process.exit(0);
@@ -622,5 +633,6 @@ main().catch((error: unknown) => {
   }
   process.exitCode = 1;
   // 啟動失敗時關閉 LLM 連線池，避免殘留連線讓程序無法結束。
+  void botRuntime?.close().catch(() => undefined);
   void llmPool?.close().catch(() => undefined);
 });
