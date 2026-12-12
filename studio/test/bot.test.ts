@@ -113,8 +113,10 @@ test("文字工具往返、語音串流、快取與標記沿用相同請求，St
   }
   assert.deepEqual(await exercise(true), await exercise(false));
   const spans = await read(3);
-  assert.equal(spans.filter(s => s.spanType === "model_generation").length, 4);
-  assert.ok(spans.some(s => s.name === "clock" && s.spanType === "tool_call"));
+  assert.equal(spans.filter(s => s.spanType === "agent_run").length, 3);
+  assert.equal(spans.filter(s => s.spanType === "model_generation").length, 3);
+  assert.equal(spans.filter(s => s.spanType === "model_inference").length, 4);
+  assert.ok(spans.some(s => s.entityId === "clock" && s.spanType === "tool_call"));
   assert.ok(spans.some(s => s.entityId === "discord-voice"));
   assert.ok(spans.some(s => s.entityId === "discord-text" && s.input?.layout === "append"));
   assert.ok(spans.some(s => typeof s.output === "object" && s.output?.cachedTokens === 101));
@@ -148,4 +150,79 @@ test("端點失敗不重送、保留原錯誤，語音中斷不重跑工具或�
   assert.equal(count, 3);
   assert.equal(executions, 1);
   await read(3);
+});
+
+test("Agent 多輪工具保序、每輪最多三次，額度耗盡時不重放", async t => {
+  const { turns, read } = await setup(t);
+  async function exercise(enabled: boolean) {
+    const sent: unknown[] = [];
+    const executed: number[] = [];
+    let busy = false;
+    const registry = tools();
+    registry.register({
+      name: "lookup",
+      definition: { type: "function", function: {
+        name: "lookup", description: "查資料", parameters: { type: "object" },
+      } },
+      async execute({ n }) {
+        assert.equal(busy, false);
+        busy = true;
+        await new Promise(resolve => setTimeout(resolve, 5));
+        executed.push(Number(n));
+        busy = false;
+        return "SKIP_PRIVATE_OUTPUT_" + n;
+      },
+    });
+    const completer: ChatCompleter = {
+      async complete() { throw new Error("非預期的呼叫"); },
+      async completeWithTools(messages, definitions) {
+        sent.push(structuredClone({ messages, definitions }));
+        const round = sent.length;
+        if (round > 3) return { type: "text", content: "完成" };
+        return { type: "tool_calls", content: null,
+          toolCalls: [0, 1, 2, 3].map(i => ({
+            name: "lookup", id: "SKIP_PRIVATE_ID_" + i, arguments: JSON.stringify({ n: round * 10 + i }),
+          })) };
+      },
+    };
+    const engine = new ChatEngine({ ...config, completer, tools: registry,
+      turns: enabled ? turns : undefined });
+    assert.equal(await engine.reply("local", "查一下"), "完成");
+    assert.deepEqual(executed, [10, 11, 12, 20, 21, 22]);
+    assert.equal(sent.length, 4);
+    return sent;
+  }
+  assert.deepEqual(await exercise(true), await exercise(false));
+  const spans = await read(1);
+  assert.equal(spans.filter(s => s.spanType === "tool_call").length, 6);
+});
+
+test("同一個 Agent 同時處理兩個頻道，未註冊的工具與參數錯誤不會觸發工具或洩漏", async t => {
+  const { turns, read } = await setup(t);
+  async function exercise(id: string) {
+    let calls = 0, actions = 0;
+    const completer: ChatCompleter = {
+      async complete() { throw new Error("非預期的呼叫"); },
+      async completeWithTools(messages) {
+        if (++calls === 1) {
+          await new Promise(resolve => setTimeout(resolve, id === "A" ? 30 : 1));
+          return { type: "tool_calls", content: null, toolCalls: [
+            { ...call, name: "SKIP_PRIVATE_UNKNOWN_" + id },
+            { ...call, id: "bad", arguments: "{bad" },
+          ] };
+        }
+        assert.match(JSON.stringify(messages), new RegExp("SKIP_PRIVATE_UNKNOWN_" + id));
+        assert.match(String(messages.at(-1)?.content), /參數格式無效/);
+        return { type: "text", content: "SKIP_PRIVATE_" + id };
+      },
+    };
+    const engine = new ChatEngine({ ...config, completer, turns, tools: tools(() => { actions++; }) });
+    const text = await engine.reply(id === "A" ? "voice:A" : "B", "測試" + id);
+    assert.equal(actions, 0);
+    assert.equal(calls, 2);
+    return text;
+  }
+  assert.deepEqual(await Promise.all([exercise("A"), exercise("B")]), ["SKIP_PRIVATE_A", "SKIP_PRIVATE_B"]);
+  const spans = await read(2);
+  assert.equal(spans.filter(s => s.spanType === "tool_call").length, 4);
 });

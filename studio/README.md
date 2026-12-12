@@ -6,9 +6,11 @@ Windows 在此目錄執行 `start-studio.cmd`，看到 ready 後開啟 [大肥�
 
 在專案根目錄執行 `npm --prefix studio ci` 安裝套件。Bot 與 Studio 要使用同一份專案目錄。預設啟用 `MASTRA_BOT_ENABLED=true`，更新後要重新啟動兩個程序。Bot 啟動時會印出 Workflow 是否成功接入。Studio 可以稍後再開，Bot 不需要透過 HTTP 呼叫 Studio。
 
-在 Studio 的 **Traces** 選擇工作流程，找 `discord-text`（文字）或 `discord-voice`（語音）。展開 `model-and-tools` 可查看 Strata 耗時、端點回報的輸入及快取 token、工具名稱及往返次數。`append` 表示沿用逐字稿，實際快取量以 `cachedTokens` 為準。沒回報用量時不估算。追蹤從主對話推論開始，未涵蓋前置 RAG、ASR 或後續 TTS 及播放。語音首段仍可在整輪完成前交給 TTS。
+在 Studio 的 **Traces** 選擇工作流程，找 `discord-text`（文字）或 `discord-voice`（語音）。展開 `model-and-tools` → `discord-dafeiyu` → `dafeiyu-strata`，可查看各步推論耗時、端點回報的輸入及快取 token 和工具呼叫。查詢工具後，下一步推論會收到該工具的結果。一次推論若包含底層 HTTP 重試，Trace 仍會顯示為同一步。 `append` 表示沿用逐字稿，實際快取量以 `cachedTokens` 為準。沒回報用量時不估算。追蹤從主對話推論開始，未涵蓋前置 RAG、ASR 或後續 TTS 及播放。語音首段仍可在整輪完成前交給 TTS。
 
-Bot 只交給 Workflow 執行推論及工具迴圈，沿用 ChatEngine 組裝的請求、工具額度、逐字稿與中斷處理。Bot 追蹤不含聊天內容、成員與頻道 ID、圖片、工具參數或結果。Trace 存在本機 `data/studio/traces.db`，其中也會包含 Studio 自己的測試追蹤，請勿分享資料庫。既有 Studio 追蹤留在原庫，不自動搬移。需要回看原庫或關閉整合，可在專案 `.env` 設定 `MASTRA_BOT_ENABLED=false` 再重新啟動兩個程序。若 Bot 缺少套件或追蹤庫無法初始化，會回到原流程，已開始的推論或工具不會因切換流程重送。
+文字與語音 Workflow 都由 Bot 專用的 Mastra Agent 執行主對話。Agent 依照每輪工具清單調用工具，將結果交回模型，再產生回覆。ChatEngine 負責人設、逐字稿、圖片、工具額度與原有的 Strata 請求格式。工具參數在 Bot 內部保留，Agent 以當輪的呼叫編號派發。語音沿用原有的串流預覽與打斷處理。Studio 聊天用的是另一個 Agent，在測試室修改指令沒有改動 Bot 的效果。
+
+Bot 追蹤不含聊天內容、成員與頻道 ID、圖片、工具參數或結果。Trace 存在本機 `data/studio/traces.db`，其中也會包含 Studio 自己的測試追蹤，請勿分享資料庫。既有 Studio 追蹤留在原庫，不自動搬移。需要回看原庫或關閉整合，可在專案 `.env` 設定 `MASTRA_BOT_ENABLED=false` 再重新啟動兩個程序。若 Bot 缺少套件或追蹤庫無法初始化，會回到原流程，已開始的推論或工具不會因切換流程重送。
 
 ## 本機測試室
 

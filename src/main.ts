@@ -112,7 +112,7 @@ async function main(): Promise<void> {
     const { loadBotRuntime } = await import("./core/turn-runner.js");
     try {
       botRuntime = await loadBotRuntime(PROJECT_ROOT);
-      console.log("[mastra] Discord 文字與語音主對話已接入 Workflow，Studio 可查看匿名步驟與用量");
+      console.log("[mastra] Discord 文字與語音主對話已接入 Workflow 與 Agent，Studio 可查看匿名步驟與用量");
     } catch {
       console.warn("[mastra] 初始化失敗，沿用原對話流程。請檢查 studio 相依套件和本機資料目錄");
     }

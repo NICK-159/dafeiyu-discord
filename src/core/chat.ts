@@ -16,7 +16,7 @@ import {
   normalizeVoiceLanguageTags,
   truncateToTokens,
 } from "./text.js";
-import { directTurns, type TurnInfo, type TurnRunner, type TurnTrace } from "./turn-runner.js";
+import { directTurns, type TurnInfo, type TurnRunner, type PendingTools } from "./turn-runner.js";
 import type { ToolRegistry } from "../tools/tools.js";
 import type { ImageInput } from "./vision.js";
 
@@ -645,33 +645,51 @@ export class ChatEngine implements Replier {
     const messages = [...initialMessages];
     let result: TurnResult | undefined;
     let round = 0;
-    await this.turns.run(info, async (trace) => {
-      stream?.signal.throwIfAborted();
-      result = await this.completeRound(messages, tools, stream, round++, trace);
-      return result === undefined;
+    const last = messages.at(-1)?.content;
+    const input = Array.isArray(last) ? last.map(part => part.type === "text" ? part.text : "").join("") : last;
+    const content = await this.turns.run({
+      info,
+      instructions: messages[0]?.role === "system" ? messages[0].content : this.persona,
+      input: input || "（圖片）",
+      toolNames: tools?.names ?? [],
+      maxSteps: this.maxToolRounds + 1,
+      signal: stream?.signal,
+      infer: async (results) => {
+        stream?.signal.throwIfAborted();
+        if (result || round > this.maxToolRounds) throw new Error("對話流程已結束");
+        const previous = messages.at(-1);
+        const calls = previous?.role === "assistant" && "tool_calls" in previous ? previous.tool_calls : [];
+        if (results.length !== calls.length) throw new Error("工具結果數量不符");
+        calls.forEach((call, i) => {
+          messages.push({ role: "tool", tool_call_id: call.id, content: results[i]! });
+        });
+        const next = await this.completeRound(messages, tools, stream, round++);
+        if ("calls" in next) return next;
+        result = next;
+        return { content: next.content, usage: next.usage };
+      },
     });
     if (!result) throw new Error("對話流程提前結束");
-    return result;
+    return { ...result, content };
   }
 
-  /** 需要下一輪推論時回傳 undefined。逐字稿、工具參數與串流回呼只存在這次呼叫的記憶體。 */
+  /** ChatEngine 保留端點原始格式，流程負責工具調度和下一次推論。 */
   private async completeRound(
     turnMessages: LlmMessage[],
     tools: ToolRegistry | undefined,
     stream: ReplyStream | undefined,
     round: number,
-    trace: TurnTrace,
-  ): Promise<TurnResult | undefined> {
+  ): Promise<TurnResult | PendingTools> {
     if (!tools?.size || !this.completer.completeWithTools) {
-      const result = await trace.model(async () => this.completer.completeDetailed
-        ? this.completer.completeDetailed(turnMessages, stream)
-        : { content: await this.completer.complete(turnMessages), usage: undefined });
+      const result = this.completer.completeDetailed
+        ? await this.completer.completeDetailed(turnMessages, stream)
+        : { content: await this.completer.complete(turnMessages), usage: undefined };
       return { content: result.content, sent: turnMessages, usage: result.usage, toolsSent: false };
     }
 
     const definitions = tools.definitions;
     const infer = (available: typeof definitions | undefined) =>
-      trace.model(() => this.completer.completeWithTools!(turnMessages, available, stream));
+      this.completer.completeWithTools!(turnMessages, available, stream);
     if (round < this.maxToolRounds) {
       const turn = await infer(definitions);
       if (turn.type === "text") {
@@ -693,19 +711,21 @@ export class ChatEngine implements Replier {
         160,
         Math.floor(MAX_TOOL_RESULT_TOKENS_PER_ROUND / Math.max(1, calls.length)),
       );
-      for (const call of calls) {
-        stream?.signal.throwIfAborted();
-        // 只記錄本輪有提供的工具名稱。模型自創的名稱可能含有使用者文字。
-        const name = definitions.some(d => d.function.name === call.name) ? call.name : "unknown";
-        this.onToolCall?.(name, call.arguments);
-        const result = await trace.tool(name, () => tools.execute(call, perCallMaxTokens));
-        turnMessages.push({
-          role: "tool",
-          tool_call_id: call.id,
-          content: result,
-        });
-      }
-      return undefined;
+      return {
+        usage: turn.usage,
+        calls: calls.map(call => {
+          // 模型自創的名字可能含有使用者文字，不交給追蹤或日誌。
+          const name = definitions.some(d => d.function.name === call.name) ? call.name : "unknown";
+          return {
+            name,
+            execute: async () => {
+              stream?.signal.throwIfAborted();
+              this.onToolCall?.(name, call.arguments);
+              return tools.execute(call, perCallMaxTokens);
+            },
+          };
+        }),
+      };
     }
 
     // 工具輪數用完：最後一次仍附帶 tools（維持 prompt 前綴，端點的對話快取才接得上），

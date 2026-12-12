@@ -9,25 +9,40 @@ export interface TurnInfo {
   tools: number;
 }
 
-export interface TurnTrace {
-  model<T extends { usage?: LlmTokenUsage }>(call: () => Promise<T>): Promise<T>;
-  tool(name: string, call: () => Promise<string>): Promise<string>;
+export interface PendingTools {
+  calls: { name: string; execute(): Promise<string> }[];
+  usage?: LlmTokenUsage;
+}
+
+export interface TurnPlan {
+  info: TurnInfo;
+  input: string;
+  instructions: string;
+  toolNames: readonly string[];
+  maxSteps: number;
+  signal?: AbortSignal;
+  /** 只有前一次推論要求的工具可以執行。結果必須按照呼叫順序交回。 */
+  infer(results: readonly string[]): Promise<PendingTools | { content: string; usage?: LlmTokenUsage }>;
 }
 
 export interface TurnRunner {
-  /** 每次執行一輪模型與它要求的工具，回傳 true 時由流程安排下一輪。 */
-  run(info: TurnInfo, round: (trace: TurnTrace) => Promise<boolean>): Promise<void>;
+  run(plan: TurnPlan): Promise<string>;
 }
 
 export interface BotRuntime extends TurnRunner {
   close(): Promise<void>;
 }
 
-const noTrace: TurnTrace = { model: call => call(), tool: (_, call) => call() };
-
 export const directTurns: TurnRunner = {
-  async run(_, round) {
-    while (await round(noTrace)) { /* 工具額度由 ChatEngine 管理 */ }
+  async run(plan) {
+    let results: string[] = [];
+    for (let i = 0; i < plan.maxSteps; i++) {
+      const next = await plan.infer(results);
+      if ("content" in next) return next.content;
+      results = [];
+      for (const call of next.calls) results.push(await call.execute());
+    }
+    throw new Error("對話超過工具額度");
   },
 };
 
