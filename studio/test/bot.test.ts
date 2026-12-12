@@ -311,6 +311,8 @@ test("完整模式從 Studio API 可讀取每一層輸入輸出，真正的工�
 test("遮罩本機設定、憑證、圖片位元組，保留自然語言與一般工具內容", async () => {
   const { createRedactor } = await import("../trace-content.mjs");
   const clean = createRedactor({ LLM_API_KEY: "SKIP_PRIVATE_CONFIG", RTMP_STREAM_KEY: "SKIP_PRIVATE_STREAM" });
+  const link = "https://www.threads.com/@user/post/Abc";
+  assert.equal(clean(link), link);
   const masked = clean({
     auth: "Bearer SKIP_PRIVATE_AUTH", url: "https://example.com/?token=SKIP_PRIVATE_QUERY",
     bot: "SKIP_PRIVATE_CONFIG SKIP_PRIVATE_STREAM", text: "一般遊戲內容",

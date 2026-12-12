@@ -25,7 +25,7 @@ export function createRedactor(env = process.env) {
       .replace(/(?:https?:\/\/(?:\w+\.)?discord(?:app)?\.com\/api\/webhooks\/|rtmps?:\/\/)[^\s"'<>]+/gi, hidden)
       .replace(/(?:\b(?:sk-|gh[pousr]_|github_pat_|AIza|mfa\.)[\w.-]{10,}|[\w-]{20,}\.[\w-]{5,}\.[\w-]{18,})/g, hidden)
       .replace(/(?:[a-z0-9_-]{0,48}(?:key|token|password|secret|passwd|credential)|金鑰|密碼|權杖)["']?\s*[:=：]\s*["']?[^"'\s&,}]+/gi, hidden)
-      .replace(/(?:[A-Z]:[\\/]|\/(?:home|Users)\/)[^\r\n"<>]+/gi, "[本機路徑]")
+      .replace(/(?:\b[A-Z]:[\\/]|\/(?:home|Users)\/)[^\r\n"<>]+/gi, "[本機路徑]")
       .replace(/\b\d{17,20}\b/g, "[ID]");
   }
   function clean(value, depth = 0) {

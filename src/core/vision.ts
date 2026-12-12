@@ -125,7 +125,7 @@ function isAllowedImageUrl(rawUrl: string, allowedHosts: ReadonlySet<string>): b
   return allowedHosts.has(parsed.hostname.toLowerCase());
 }
 
-async function readBoundedBytes(response: Response, maxBytes: number): Promise<Uint8Array | null> {
+export async function readBoundedBytes(response: Response, maxBytes: number): Promise<Uint8Array | null> {
   const lengthHeader = response.headers.get("content-length");
   if (lengthHeader) {
     const declared = Number(lengthHeader);

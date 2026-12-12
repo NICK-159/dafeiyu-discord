@@ -2,24 +2,33 @@ import { timed } from "./threads-timing.js";
 import { renderVideoUrls } from "./threads-video.js";
 import { idPattern, userPattern } from "./tools/threads-reader.js";
 
+import { downloadAlbum, type PhotoMedia } from "./threads-images.js";
+
 // 只讀取公開頁面內的 JSON，不執行內嵌程式，不把推薦貼文當成留言。
-type Media = {
+type Media = PhotoMedia & {
+  id?: string;
   code?: string;
   video_versions?: { url?: string; width?: number }[];
   pk?: string;
   user?: { username?: string };
   caption?: { text?: string };
   taken_at?: number;
-  text_post_app_info?: { reply_to_post_id?: string; direct_reply_count?: number };
+  text_post_app_info?: { reply_to_post_id?: string; direct_reply_count?: number; self_thread?: { posts?: { edges?: { node?: Media }[] } } };
 };
 
-export function parsePublicThread(html: string, code: string) {
-  const posts = new Map<string, Media>();
+class Posts extends Map<string, Media> {
+  readonly continuations = new Map<string, Set<string>>();
+}
+
+export function parsePublicThread(html: string, code: string, onRoot?: (media: Media) => void) {
+  const posts = new Posts();
   collectPosts(html, posts);
+  const root = Array.from(posts.values()).find(m => m.code === code);
+  if (root) onRoot?.(root);
   return linkedPosts(posts, code);
 }
 
-function collectPosts(html: string, posts: Map<string, Media>, onPost?: (m: Media) => void) {
+function collectPosts(html: string, posts: Posts, onPost?: (m: Media) => void) {
   for (const match of html.matchAll(/<script\b[^>]*\btype="application\/json"[^>]*>([\s\S]*?)<\/script>/gi)) {
     const json = match[1]!;
     if (!json.includes('"code"')) continue;
@@ -29,10 +38,17 @@ function collectPosts(html: string, posts: Map<string, Media>, onPost?: (m: Medi
       const node = stack.pop();
       if (!node || typeof node !== "object") continue;
       const m = node as Media;
+      const edges = m.text_post_app_info?.self_thread?.posts?.edges;
+      if (typeof m.id === "string" && Array.isArray(edges)) {
+        const ids = posts.continuations.get(m.id) ?? new Set<string>();
+        for (const edge of edges) if (edge?.node?.pk) ids.add(edge.node.pk);
+        posts.continuations.set(m.id, ids);
+      }
       if (typeof m.pk === "string" && /^\d+$/.test(m.pk) &&
           typeof m.code === "string" && /^[\w-]{1,48}$/.test(m.code) &&
           typeof m.user?.username === "string" && /^[\w.]{1,30}$/.test(m.user.username) &&
-          typeof m.caption?.text === "string" && m.caption.text.trim()) {
+          ((typeof m.caption?.text === "string" && m.caption.text.trim()) ||
+           (m.media_type === 1 || m.media_type === 8) && !m.caption?.text)) {
         posts.set(m.pk, m);
         onPost?.(m);
       }
@@ -42,7 +58,7 @@ function collectPosts(html: string, posts: Map<string, Media>, onPost?: (m: Medi
   }
 }
 
-function linkedPosts(posts: Map<string, Media>, code: string, onlyRoot = false) {
+function linkedPosts(posts: Posts, code: string, onlyRoot = false) {
   const root = Array.from(posts.values()).find(p => p.code === code);
   if (!root) return [];
   const linked = new Map([[root.pk!, root]]);
@@ -55,12 +71,16 @@ function linkedPosts(posts: Map<string, Media>, code: string, onlyRoot = false) 
     if (linked.size === before) break;
   }
   if (!onlyRoot && linked.size === 1 && root.text_post_app_info?.direct_reply_count !== 0) return [];
-  return Array.from(linked.values()).slice(0, 11).map(m => {
+  const ids = root.id && posts.continuations.get(root.id);
+  const followups = ids ? Array.from(ids).filter(id => id !== root.pk && linked.get(id)?.user?.username === root.user?.username) : [];
+  const ordered = [root, ...followups.map(id => linked.get(id)!),
+    ...Array.from(linked.values()).filter(m => m !== root && !followups.includes(m.pk!))];
+  return ordered.slice(0, 11).map(m => {
     const parent = linked.get(String(m.text_post_app_info?.reply_to_post_id ?? "").split("_")[0]!);
     const username = m.user!.username!;
     return {
-      id: m.code!, username, text: m.caption!.text!.slice(0, 700),
-      level: m === root ? "post" : parent === root ? "reply" : "nested",
+      id: m.code!, username, text: m.caption?.text?.slice(0, 700) ?? "",
+      level: m === root ? "post" : followups.includes(m.pk!) ? "continuation" : parent === root ? "reply" : "nested",
       groupId: parent && parent !== root ? parent.code : undefined,
       permalink: "https://www.threads.com/@" + username + "/post/" + m.code,
       timestamp: m.taken_at && Number.isFinite(m.taken_at) ? new Date(m.taken_at * 1000).toISOString() : undefined,
@@ -83,7 +103,8 @@ export async function readPublicPost(author: string, code: string, preview: bool
     await res.body?.cancel();
     return [];
   }
-  const posts = new Map<string, Media>();
+  const posts = new Posts();
+  let album: ReturnType<typeof downloadAlbum>;
   let frames: Promise<string | undefined> | undefined;
   let root: Media | undefined;
   const reader = res.body.getReader();
@@ -102,6 +123,7 @@ export async function readPublicPost(author: string, code: string, preview: bool
         collectPosts(pending.slice(0, end + 9), posts, m => {
           if (m.code !== code) return;
           root = m;
+          if (preview && !onlyRoot) album ??= downloadAlbum(m, request);
           if (!preview || frames || !Array.isArray(m.video_versions)) return;
           const urls = m.video_versions.filter(v => typeof v?.url === "string")
             .sort((a, b) => (a.width ?? 0) - (b.width ?? 0)).map(v => v.url!);
@@ -112,15 +134,18 @@ export async function readPublicPost(author: string, code: string, preview: bool
           if (onlyRoot) return true;
           const count = root.text_post_app_info?.direct_reply_count;
           const rows = linkedPosts(posts, code);
-          if (rows.length >= 11 || (Number.isSafeInteger(count) && count! >= 0 &&
-              rows.filter(r => r.level === "reply").length >= count!)) return true;
+          // 大量留言可能先於作者續文抵達，保留後續 JSON。
+          if (rows.length >= 11 && (!root.id || rows.some(r => r.level === "continuation"))) return true;
+          if (Number.isSafeInteger(count) && count! >= 0 &&
+              rows.filter(r => r.level === "reply" || r.level === "continuation").length >= count!) return true;
         }
       }
     } finally { await reader.cancel(); }
   });
   if (!complete) return [];
   const rows = await timed("parse", async () => linkedPosts(posts, code, onlyRoot));
-  const jpeg = await frames;
+  const [jpeg, images] = await Promise.all([frames, album]);
+  if (images && rows.length) Object.assign(rows[0]!, { album: images });
   if (jpeg && rows.length) Object.assign(rows[0]!, { storyboard: jpeg });
   return rows;
 }

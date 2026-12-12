@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 const stages = [
   "share-redirect", "reader-http", "browser-launch", "browser-context", "page-setup",
   "native-http", "redirect", "response-wait", "html-body", "parse", "fallback", "media-scan",
-  "video-download", "frames", "vision", "cleanup", "post-cache", "vision-cache", "share-cache", "coalesced",
+  "image-download", "image-vision", "video-download", "frames", "vision", "cleanup", "post-cache", "vision-cache", "share-cache", "coalesced",
 ] as const;
 type Stage = typeof stages[number];
 export type Timing = { stage: Stage; offset: number; ms: number };
@@ -33,7 +33,7 @@ export function importReaderTimings(header: string | null, start: number) {
     const elapsed = performance.now() - start;
     for (const entry of list.slice(0, 40)) {
       const { stage, offset, ms } = entry ?? {};
-      if (!stages.includes(stage) || ["reader-http", "vision", "share-redirect"].includes(stage) || !Number.isSafeInteger(offset) || !Number.isSafeInteger(ms) ||
+      if (!stages.includes(stage) || ["reader-http", "vision", "image-vision", "share-redirect"].includes(stage) || !Number.isSafeInteger(offset) || !Number.isSafeInteger(ms) ||
           offset < 0 || ms < 0 || offset + ms > elapsed + 2) continue;
       markStage(stage, start + offset, start + offset + ms);
     }

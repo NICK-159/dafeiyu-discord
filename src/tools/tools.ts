@@ -173,7 +173,7 @@ export function createCurrentTimeTool(
 }
 
 export interface CreateToolsOptions {
-  describeVideo?: (jpeg: string) => Promise<string>;
+  describeVideo?: import("./threads-vision.js").ThreadsDescriber;
   now?: () => Date;
   onSearchError?: (message: string) => void;
 }

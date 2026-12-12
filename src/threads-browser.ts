@@ -1,6 +1,7 @@
 /// <reference lib="dom" />
 import { timed, markStage } from "./threads-timing.js";
 import { readPublicPost, parsePublicThread } from "./threads-html.js";
+import { downloadAlbum } from "./threads-images.js";
 import { storyboard } from "./threads-video.js";
 import { chromium, type Page } from "playwright";
 import { homedir } from "node:os";
@@ -276,11 +277,16 @@ async function fastRead(lookup: Lookup, env: NodeJS.ProcessEnv) {
     const res = await navigate(page, lookup, true);
     if (!res?.ok() || !canonicalPage(lookup, page.url())) return [];
     const html = await timed("html-body", () => res.text());
-    const rows = await timed("parse", async () => parsePublicThread(html, lookup.value!));
+    let album: ReturnType<typeof downloadAlbum>;
+    const rows = await timed("parse", async () => parsePublicThread(html, lookup.value!, m => {
+      if (lookup.preview) album = downloadAlbum(m);
+    }));
     if (rows.length && lookup.preview) {
       await page.waitForLoadState("domcontentloaded", {timeout: 2000});
       const jpeg = await storyboard(page, lookup.value!).catch(() => undefined);
       if (jpeg) Object.assign(rows[0]!, { storyboard: jpeg });
+      const images = await album;
+      if (images) Object.assign(rows[0]!, { album: images });
     }
     return rows;
   } finally {
