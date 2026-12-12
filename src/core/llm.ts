@@ -70,13 +70,68 @@ export interface LlmCompletion {
   usage?: LlmTokenUsage | undefined;
 }
 
+export interface ReplyStream {
+  signal: AbortSignal;
+  preview(text: string): void;
+}
+
+async function readStream(response: Response, stream: ReplyStream) {
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "", content = "";
+  let usage: unknown;
+  let finished = false;
+  const calls = new Map<number, { id: string; type: string; function: { name: string; arguments: string } }>();
+  try {
+    outer: while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      const lines = buffer.split(/\r?\n/);
+      buffer = done ? "" : lines.pop()!;
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data) continue;
+        if (data === "[DONE]") { finished = true; break outer; }
+        const event = JSON.parse(data);
+        if (event.error) throw new Error("串流回應錯誤");
+        if (event.usage) usage = event.usage;
+        const choice = event.choices?.[0];
+        if (choice?.finish_reason) finished = true;
+        const delta = choice?.delta;
+        for (const part of delta?.tool_calls ?? []) {
+          const index = part.index ?? 0;
+          const call = calls.get(index) ?? { id: "", type: "function", function: { name: "", arguments: "" } };
+          call.id += part.id ?? "";
+          call.function.name += part.function?.name ?? "";
+          call.function.arguments += part.function?.arguments ?? "";
+          calls.set(index, call);
+        }
+        if (typeof delta?.content === "string") {
+          content += delta.content;
+          if (!calls.size && /[。！？!?\n]/u.test(delta.content) && !/\[(?:think|thought)\]/i.test(content)) {
+            const clean = stripReasoning(content);
+            if (clean) stream.preview(clean);
+          }
+        }
+      }
+      if (done) break;
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  if (!finished) throw new Error("串流提前結束");
+  return { choices: [{ message: { content, tool_calls: [...calls.values()] } }], usage };
+}
+
 export interface ChatCompleter {
   complete(messages: readonly LlmMessage[]): Promise<string>;
   /** 與 complete 相同，另外帶回端點回報的 token 用量；ChatEngine 有這個方法時優先使用。 */
-  completeDetailed?(messages: readonly LlmMessage[]): Promise<LlmCompletion>;
+  completeDetailed?(messages: readonly LlmMessage[], stream?: ReplyStream): Promise<LlmCompletion>;
   completeWithTools?(
     messages: readonly LlmMessage[],
     tools?: readonly ToolDefinition[],
+    stream?: ReplyStream,
   ): Promise<LlmTurn>;
 }
 
@@ -330,10 +385,12 @@ export class ChatCompletionsClient implements ChatCompleter {
   private async request(
     messages: readonly LlmMessage[],
     tools?: readonly ToolDefinition[],
+    stream?: ReplyStream,
   ): Promise<unknown> {
     const { timeoutMs, apiKey } = this.config;
     const startedAt = Date.now();
-    const signal = AbortSignal.timeout(timeoutMs);
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const signal = stream ? AbortSignal.any([timeout, stream.signal]) : timeout;
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (apiKey) headers.authorization = `Bearer ${apiKey}`;
 
@@ -342,7 +399,8 @@ export class ChatCompletionsClient implements ChatCompleter {
       messages,
       max_tokens: this.config.maxOutputTokens,
       temperature: this.config.temperature,
-      stream: false,
+      stream: Boolean(stream),
+      ...(stream ? { stream_options: { include_usage: true } } : {}),
     };
     if (this.config.reasoningEffort) {
       body.reasoning_effort = this.config.reasoningEffort;
@@ -364,6 +422,12 @@ export class ChatCompletionsClient implements ChatCompleter {
     try {
       try {
         response = await send();
+        if (stream && [400, 422].includes(response.status)) {
+          await response.body?.cancel();
+          body.stream = false;
+          delete body.stream_options;
+          response = await send();
+        }
       } catch (error) {
         // 長時間保持的閒置連線可能已被對端關閉，送出時才發現；換新連線重試一次。
         // 沿用同一個 signal，總逾時不變。
@@ -394,7 +458,8 @@ export class ChatCompletionsClient implements ChatCompleter {
 
     let payload: unknown;
     try {
-      payload = await response.json();
+      payload = stream && response.headers.get("content-type")?.includes("text/event-stream")
+        ? await readStream(response, stream) : await response.json();
     } catch (error) {
       throw toLlmError(error, "invalid_response", timeoutMs);
     }
@@ -415,8 +480,8 @@ export class ChatCompletionsClient implements ChatCompleter {
     return (await this.completeDetailed(messages)).content;
   }
 
-  async completeDetailed(messages: readonly LlmMessage[]): Promise<LlmCompletion> {
-    const payload = await this.request(messages);
+  async completeDetailed(messages: readonly LlmMessage[], stream?: ReplyStream): Promise<LlmCompletion> {
+    const payload = await this.request(messages, undefined, stream);
     const turn = extractTurn(payload, false);
     if (turn.type !== "text") {
       throw new LlmError("invalid_response", "模型 API 回應缺少 message.content");
@@ -428,9 +493,10 @@ export class ChatCompletionsClient implements ChatCompleter {
   async completeWithTools(
     messages: readonly LlmMessage[],
     tools?: readonly ToolDefinition[],
+    stream?: ReplyStream,
   ): Promise<LlmTurn> {
     const allowTools = Boolean(tools && tools.length > 0);
-    const payload = await this.request(messages, tools);
+    const payload = await this.request(messages, tools, stream);
     const turn = extractTurn(payload, allowTools);
     const usage = toTokenUsage(payload);
     return usage ? { ...turn, usage } : turn;

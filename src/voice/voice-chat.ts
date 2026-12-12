@@ -658,6 +658,33 @@ export class VoiceChatPipeline {
     const llmStart = Date.now();
     let answer: string;
     let taggedAnswer: string | undefined;
+    const synthOptions = (sentence: TaggedSpokenSentence): { signal: AbortSignal; emotion?: string } =>
+      sentence.emotion ? { signal, emotion: sentence.emotion } : { signal };
+    let early: { sentence: TaggedSpokenSentence; playback: Promise<boolean>; ready: number; start: number } | undefined;
+    const preview = (text: string) => {
+      if (!tts || early || signal.aborted) return;
+      const boundary = text.search(/[。！？!?]/u);
+      if (boundary < 0) return;
+      const prefix = text.slice(0, boundary + 1);
+      // 只提前播放能確定標記已完整的第一句，其他控制指令交由完整回覆處理。
+      const plain = prefix.replace(/\[(?:tone:[^\]]*|\/tone|\/?(?:zh|ja|en))\]/gi, "");
+      if (/[\[\]［］<>]|https?:|\x60/u.test(plain)) return;
+      if (["ja", "en", "zh"].some(lang => prefix.includes("[" + lang + "]") && !prefix.includes("[/" + lang + "]"))) return;
+      const sentence = splitTaggedSpeechSentences(prefix, 45, speechEmotions)[0];
+      if (!sentence) return;
+      const start = Date.now();
+      const playback = tts.synthesizeToPcm48k(sentence.ttsInput, synthOptions(sentence)).then(pcm => {
+        if (this.isStale(guildId, gen, signal)) return false;
+        early!.ready = Date.now();
+        this.options.onOverlayEvent?.({
+          state: "speaking", speaker: batch.overlaySpeaker, userText: batch.overlayUserText,
+          replyText: sentence.displayText, guildId, channelId: batch.channelId,
+        });
+        return voice.playPcmAndWait(guildId, pcm, signal);
+      });
+      early = { sentence, playback, ready: 0, start };
+      void playback.catch(() => undefined);
+    };
     try {
       // 取用任何脈絡之前先記下逐字稿世代：在佇列等待期間若有 /reset、記憶或人設指令，引擎就不提交這一輪。
       const transcriptEpoch = replier.getTranscriptEpoch?.();
@@ -708,6 +735,7 @@ export class VoiceChatPipeline {
         batch.replySpeaker,
         {
           priority: "high",
+          ...(tts && useTaggedReply ? { stream: { signal, preview } } : {}),
           ...(transcriptEpoch !== undefined ? { transcriptEpoch } : {}),
           extraSystemPrompt,
           ...(turnContext.length > 0 ? { turnContext } : {}),
@@ -729,6 +757,10 @@ export class VoiceChatPipeline {
     } catch (error) {
       if (!this.isStale(guildId, gen, signal)) {
         this.options.onOverlayEvent?.({ state: "idle", guildId, channelId: batch.channelId });
+        if (early) {
+          state.abortController?.abort();
+          voice.stopPlayback(guildId);
+        }
         this.log(`語音回覆生成失敗：${error instanceof Error ? error.message : String(error)}`);
       }
       this.finishTurnAndContinue(guildId, state, gen);
@@ -749,8 +781,6 @@ export class VoiceChatPipeline {
       : splitSpeechSentences(answer, 90)
           .slice(0, MAX_SPOKEN_SENTENCES)
           .map((s) => ({ displayText: s, ttsInput: s }));
-    const synthOptions = (sentence: TaggedSpokenSentence): { signal: AbortSignal; emotion?: string } =>
-      sentence.emotion ? { signal, emotion: sentence.emotion } : { signal };
     if (!tts || spokenSentences.length === 0) {
       this.options.onOverlayEvent?.({
         state: "idle",
@@ -775,6 +805,22 @@ export class VoiceChatPipeline {
       for (let i = 0; i < spokenSentences.length; i++) {
         if (this.isStale(guildId, gen, signal)) return;
         const currentSentence = spokenSentences[i]!;
+        if (i === 0 && early) {
+          const first = early;
+          if (first.sentence.ttsInput === currentSentence.ttsInput && first.sentence.emotion === currentSentence.emotion) {
+            const second = spokenSentences[1];
+            if (second) {
+              nextPcmPromise = tts.synthesizeToPcm48k(second.ttsInput, synthOptions(second));
+              void nextPcmPromise.catch(() => undefined);
+            }
+            if (!await first.playback || this.isStale(guildId, gen, signal)) return;
+            this.log(`${trace}${batch.speakerLabel}：「${batch.logUserText}」→「${answer}」（ASR ${batch.maxAsrMs}ms｜LLM首句 ${first.start - llmStart}ms｜LLM全段 ${llmMs}ms｜TTS首句 ${first.ready - first.start}ms｜最後收音結束至首句就緒 ${first.ready - lastEnd}ms）`);
+            continue;
+          }
+          if (!await first.playback || this.isStale(guildId, gen, signal)) return;
+          // 完稿若只修正語氣或語系，不重播已經聽過的文字。
+          if (first.sentence.displayText === currentSentence.displayText) continue;
+        }
         const ttsStart = Date.now();
         const pcm = nextPcmPromise
           ? await nextPcmPromise
@@ -798,6 +844,7 @@ export class VoiceChatPipeline {
             if (signal.aborted || isAbortError(err)) return Buffer.alloc(0);
             throw err;
           });
+          void nextPcmPromise.catch(() => undefined);
         }
 
         this.options.onOverlayEvent?.({

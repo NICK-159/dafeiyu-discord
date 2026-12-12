@@ -711,7 +711,9 @@ interface TurnResult {
   logs: string[];
 }
 
-async function runVoiceTurn(tts: TtsProvider, formatted: string, cleanAnswer: string): Promise<TurnResult> {
+async function runVoiceTurn(tts: TtsProvider, formatted: string, cleanAnswer: string, previews: string[] = [], interrupt = false): Promise<TurnResult> {
+  let started!: () => void;
+  const playing = new Promise<void>(resolve => { started = resolve; });
   const result: TurnResult = { prompts: [], askedForTagged: false, overlayTexts: [], logs: [] };
   const voice: VoiceController = {
     async join() {
@@ -721,6 +723,7 @@ async function runVoiceTurn(tts: TtsProvider, formatted: string, cleanAnswer: st
     stopPlayback: () => true,
     playTestTone: () => true,
     async playPcmAndWait(_g, _pcm, signal) {
+      started();
       return !signal?.aborted;
     },
     getStatus: () => null,
@@ -734,6 +737,12 @@ async function runVoiceTurn(tts: TtsProvider, formatted: string, cleanAnswer: st
       async reply(_ch, _text, _speaker, opts) {
         result.prompts = [...(opts?.extraSystemPrompt ?? [])];
         result.askedForTagged = typeof opts?.onFormattedReply === "function";
+        for (const prefix of previews) opts?.stream?.preview(prefix);
+        if (previews.length) {
+          await playing;
+          if (interrupt) pipeline.cancelGuild("g1");
+          assert.equal(result.overlayTexts.length, 1, "全段完成前已播第一句");
+        }
         opts?.onFormattedReply?.(formatted);
         return cleanAnswer;
       },
@@ -764,6 +773,23 @@ async function runVoiceTurn(tts: TtsProvider, formatted: string, cleanAnswer: st
   await pipeline.handleSpeechSegment(segment);
   return result;
 }
+
+test("首句開播時插話會丟棄後續的語氣與內容", async () => {
+  const { provider, calls } = makeProvider(sampleEmotions());
+  await runVoiceTurn(provider, "[tone:生氣]哼！[tone:害羞]好啦。", "哼！好啦。", ["[tone:生氣]哼！"], true);
+  assert.deepEqual(calls.map(c => c.text), ["哼！"]);
+});
+
+test("語音串流提前播首句，跨批標記、延續及重設都不重播", async () => {
+  const { provider, calls } = makeProvider(sampleEmotions());
+  const text = "[tone:生氣]哼！不理你了。[tone:害羞][ja]ありがとう[/ja]啦。[/tone]好吧。";
+  const result = await runVoiceTurn(provider, text, "哼！不理你了。ありがとう啦。好吧。",
+    ["[tone:", "[tone:生氣]哼！", "[tone:生氣]哼！不理你了。[to"]);
+  assert.deepEqual(calls.map(c => [c.text, c.emotion ?? null]), [
+    ["哼！", "生氣"], ["不理你了。", "生氣"], ["ありがとう", "害羞"], ["啦。", "害羞"], ["好吧。", null],
+  ]);
+  assert.equal(result.overlayTexts.filter(t => t === "哼！").length, 1);
+});
 
 const TAGGED_REPLY = "才沒有啦。[tone:害羞]日文的謝謝是[ja]ありがとう[/ja]啦。[tone:平常]好了不說了。";
 const CLEAN_REPLY = "才沒有啦。日文的謝謝是ありがとう啦。好了不說了。";

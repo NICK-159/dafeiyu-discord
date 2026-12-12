@@ -1,6 +1,7 @@
 import { DEFAULT_BUDGET_PERCENTAGES, type BudgetPercentages } from "../config.js";
 import {
   LlmError,
+  type ReplyStream,
   type ChatCompleter,
   type ChatMessage,
   type LlmMessage,
@@ -243,6 +244,7 @@ export interface ReplyContext {
   /** 單次請求專用的原始回覆前處理（於寫入歷史與繁體轉換前執行，例如擷取 [react:...] 與 [followup:...]）。 */
   onRawReply?: (rawReply: string) => string;
   /** 單次請求在繁體轉換後、剝除 [ja]/[en] 語音語系標記前呼叫（供多語 TTS 取得精準語系標記）。 */
+  stream?: ReplyStream;
   onFormattedReply?: (formattedReply: string) => void;
   /** 佇列優先權：語音提問使用 high 排在一般文字請求之前。 */
   priority?: QueuePriority;
@@ -514,7 +516,16 @@ export class ChatEngine implements Replier {
           // 僅供觀測，失敗不影響回覆。
         }
       }
-      const { content: rawAnswer, sent, usage, toolsSent } = await this.completeTurn(built.messages);
+      const { content: rawAnswer, sent, usage, toolsSent } = await this.completeTurn(built.messages, context?.stream && {
+        signal: context.stream.signal,
+        preview: raw => {
+          if (context.stream!.signal.aborted) return;
+          const text = context.onRawReply?.(raw) ?? raw;
+          const clean = label ? stripLeakedSpeakerEcho(text, label) : text;
+          context.stream!.preview(this.formatReply?.(clean) ?? clean);
+        },
+      });
+      context?.stream?.signal.throwIfAborted();
       const afterContext = context?.onRawReply ? context.onRawReply(rawAnswer) : rawAnswer;
       const hookOpts = context?.skipLive2d ? { skipLive2d: true } : undefined;
       const transformed = this.transformReply
@@ -597,7 +608,7 @@ export class ChatEngine implements Replier {
    * usage 為最後一次請求的端點用量（未回報時 undefined）；toolsSent 表示那次請求是否附帶工具定義。
    * 工具輪數用完時，messages 末尾會多一則 TOOL_BUDGET_EXHAUSTED_NOTICE（與版面設定無關）。
    */
-  private async completeTurn(initialMessages: LlmMessage[]): Promise<{
+  private async completeTurn(initialMessages: LlmMessage[], stream?: ReplyStream): Promise<{
     content: string;
     sent: readonly LlmMessage[];
     usage: LlmTokenUsage | undefined;
@@ -605,7 +616,7 @@ export class ChatEngine implements Replier {
   }> {
     if (!this.tools || !this.completer.completeWithTools) {
       if (this.completer.completeDetailed) {
-        const result = await this.completer.completeDetailed(initialMessages);
+        const result = await this.completer.completeDetailed(initialMessages, stream);
         return { content: result.content, sent: initialMessages, usage: result.usage, toolsSent: false };
       }
       return {
@@ -620,7 +631,7 @@ export class ChatEngine implements Replier {
     const turnMessages: LlmMessage[] = [...initialMessages];
 
     for (let round = 0; round < this.maxToolRounds; round++) {
-      const turn = await this.completer.completeWithTools(turnMessages, definitions);
+      const turn = await this.completer.completeWithTools(turnMessages, definitions, stream);
       if (turn.type === "text") {
         return { content: turn.content, sent: turnMessages, usage: turn.usage, toolsSent: definitions.length > 0 };
       }
@@ -656,7 +667,7 @@ export class ChatEngine implements Replier {
     turnMessages.push({ role: "user", content: TOOL_BUDGET_EXHAUSTED_NOTICE });
     let retryReason = "仍要求工具";
     try {
-      const finalTurn = await this.completer.completeWithTools(turnMessages, definitions);
+      const finalTurn = await this.completer.completeWithTools(turnMessages, definitions, stream);
       if (finalTurn.type === "text") {
         return {
           content: finalTurn.content,
@@ -675,7 +686,7 @@ export class ChatEngine implements Replier {
     // 保險：以同一份 messages（含提示）不帶 tools 再問一次。這次 prompt 開頭不同，端點快取不會命中。
     console.warn(`[llm] 工具額度用完後模型${retryReason}，改為不帶工具重問`);
     try {
-      const retryTurn = await this.completer.completeWithTools(turnMessages);
+      const retryTurn = await this.completer.completeWithTools(turnMessages, undefined, stream);
       if (retryTurn.type === "text") {
         return { content: retryTurn.content, sent: turnMessages, usage: retryTurn.usage, toolsSent: false };
       }

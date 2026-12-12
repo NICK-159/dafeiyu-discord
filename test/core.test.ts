@@ -389,6 +389,41 @@ const jsonResponse = (body: unknown, status = 200): Response =>
 const asFetch = (fn: (url: string, init: RequestInit) => Promise<Response>): typeof fetch =>
   fn as unknown as typeof fetch;
 
+test("語音串流組回跨批工具參數，不把工具文字傳給 TTS", async () => {
+  const parts = [
+    { tool_calls: [{ index: 0, id: "c1", type: "function", function: {name: "lookup", arguments: '{"q":'} }] },
+    { tool_calls: [{ index: 0, function: {arguments: '"abc"}'} }], content: "處理中！" },
+  ];
+  const client = new ChatCompletionsClient(clientConfig, async () => new Response(
+    parts.map(delta => "data: " + JSON.stringify({choices: [{delta}]}) + "\n\n").join("") + "data: [DONE]\n\n",
+    {headers: {"content-type": "text/event-stream"}},
+  ));
+  const result = await client.completeWithTools([], [{type:"function", function:{name:"lookup",description:"查詢",parameters:{}}}],
+    {signal: new AbortController().signal, preview: () => assert.fail("不應播放")});
+  assert.equal(result.type, "tool_calls");
+  if (result.type === "tool_calls") assert.equal(result.toolCalls[0]?.arguments, '{"q":"abc"}');
+});
+
+test("語音 SSE 支援跨位元組、情緒標記及快取統計，不朗讀推理", async () => {
+  const preview: string[] = [];
+  const client = new ChatCompletionsClient(clientConfig, async (_, init) => {
+    assert.equal(JSON.parse(String(init?.body)).stream, true);
+    const events = ["<think>測試！", "</think>[to", "ne:生氣]哼！", "好吧。"].map(content =>
+      "data: " + JSON.stringify({choices: [{delta: {content}}]}) + "\r\n\r\n");
+    const bytes = Buffer.from(events.join("") + 'data: {"choices":[],"usage":{"prompt_tokens":42}}\n\ndata: [DONE]\n\n');
+    return new Response(new ReadableStream({
+      start(controller) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  });
+  const result = await client.completeDetailed([], {signal: new AbortController().signal, preview: s => preview.push(s)});
+  assert.deepEqual(preview, ["[tone:生氣]哼！", "[tone:生氣]哼！好吧。"]);
+  assert.equal(result.content, preview[1]);
+  assert.equal(result.usage?.promptTokens, 42);
+});
+
 test("ChatCompletionsClient 送出正確請求並解析內容、移除思考區塊", async () => {
   let captured: { url: string; headers: Headers; body: Record<string, unknown> } | undefined;
   const client = new ChatCompletionsClient(
