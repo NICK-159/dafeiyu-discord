@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { Memory } from "@mastra/memory";
-import type { LibSQLStore } from "@mastra/libsql";
+import type { MastraCompositeStore } from "@mastra/core/storage";
 import type { ChatCompleter } from "../../../src/core/llm.js";
 import { apply, isField, fieldNames, parseAction, type Profile } from "./schema.ts";
 import { explicitForget } from "./extract.ts";
@@ -21,7 +21,7 @@ export class WorkingProfiles {
   private readonly now: () => number;
   private readonly prefix: string;
   private readonly ttlDays: number;
-  constructor(storage:LibSQLStore, client:ChatCompleter, now:()=>number=Date.now, prefix="profile-lab", ttlDays=0) {
+  constructor(storage:MastraCompositeStore, client:ChatCompleter, now:()=>number=Date.now, prefix="profile-lab", ttlDays=0) {
     this.client=client;
     this.now=now;
     this.prefix=prefix;

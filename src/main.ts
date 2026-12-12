@@ -297,7 +297,7 @@ async function main(): Promise<void> {
       workingMemory = await openWorkingMemory(PROJECT_ROOT, {
         client: auxCompleter, channels: discordConfig.memoryChannels, auto: config.memory.autoExtract,
         ttlDays: config.memory.ttlDays, isIdle: () => engine.isIdle(),
-        archive: config.archive.enabled && config.memory.autoReplay ? db : undefined,
+        database: db, replayEnabled: config.archive.enabled && config.memory.autoReplay,
         replayClient: signal => new ChatCompletionsClient(
           createAuxiliaryLlmConfig(config.llm, config.llm.auxReasoningEffort),
           (input, init) => pool.fetchImpl(input, {
@@ -306,9 +306,9 @@ async function main(): Promise<void> {
         ),
         changed: ({ guildId, userId }) => engine.invalidateTranscripts({ memoryKey: `guild:${guildId}:${userId}` }),
       });
-      console.log("[memory] 已啟用 Discord 個人 Working Memory");
+      console.log("[memory] 已啟用 Discord 個人 Working Memory（共用主資料庫）");
     } catch {
-      throw new Error("無法開啟 Working Memory，請檢查 Studio 相依套件與個人檔案資料庫");
+      throw new Error("無法開啟 Working Memory，請檢查 Studio 相依套件、主庫及舊檔移轉狀態");
     }
   }
   const autoMemory =

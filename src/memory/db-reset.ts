@@ -9,7 +9,7 @@ export type ResetMode = "extract" | "db";
 
 interface ProfileCounts { facts: number; pending: number; history: number; progress: number }
 interface ProfileReset {
-  file: string;
+  file?: string;
   resetProfile(raw: string): { summary: ProfileCounts; json: string };
 }
 export interface ExtractResetResult {
@@ -19,24 +19,25 @@ export interface ExtractResetResult {
   profiles: ProfileCounts;
 }
 
-/** 兩庫共用同一次交易。格式不符或任一步驟失敗時回滾，預覽只執行查詢。 */
+/** 所有主庫記憶共用同一次交易。格式不符或任一步驟失敗時回滾，預覽只執行查詢。 */
 export function resetExtractedMemory(dbPath: string, working?: ProfileReset, preview = false): ExtractResetResult {
-  const legacy = dbPath !== ":memory:" && existsSync(dbPath);
+  const hasMain = dbPath !== ":memory:" && existsSync(dbPath);
   const profiles = { facts: 0, pending: 0, history: 0, progress: 0 };
-  const result = { clearedFacts: 0, clearedStates: 0, existed: legacy || !!working, profiles };
+  const result = { clearedFacts: 0, clearedStates: 0, existed: hasMain || !!working?.file, profiles };
   if (!result.existed) return result;
-  const file = legacy ? dbPath : ":memory:";
-  const db = preview ? new DatabaseSync(file, { readOnly: legacy }) : openDatabase(file);
+  const file = hasMain ? dbPath : ":memory:";
+  const db = preview ? new DatabaseSync(file, { readOnly: hasMain }) : openDatabase(file);
   try {
     if (preview) db.exec("PRAGMA query_only = ON");
-    if (working) {
+    if (working?.file) {
       if (!existsSync(working.file)) throw new Error("找不到個人記憶庫");
       db.prepare("ATTACH DATABASE ? AS wm").run(working.file);
       if (!preview) db.exec("PRAGMA wm.secure_delete = ON");
     }
     db.exec(preview ? "BEGIN" : "BEGIN IMMEDIATE");
-    if (legacy) {
-      const tables = new Set(db.prepare("SELECT name FROM main.sqlite_master WHERE type='table'").all().map(r => r.name));
+    const tables = new Set(db.prepare("SELECT name FROM main.sqlite_master WHERE type='table'").all().map(r => r.name));
+    if (working?.file && tables.has("mastra_resources")) throw new Error("請先完成舊版記憶移轉");
+    if (hasMain) {
       const clear = (table: string, filter = "") => {
         if (!tables.has(table)) return 0;
         const target = `main.${table} ${filter}`;
@@ -47,9 +48,11 @@ export function resetExtractedMemory(dbPath: string, working?: ProfileReset, pre
       result.clearedStates = clear("memory_extract_state");
       profiles.progress += clear("working_memory_processed");
     }
-    if (working) {
-      const rows = db.prepare("SELECT id, workingMemory FROM wm.mastra_resources WHERE id GLOB 'discord:*'").all();
-      const update = db.prepare("UPDATE wm.mastra_resources SET workingMemory=?, updatedAt=? WHERE id=?");
+    if (working && (working.file || tables.has("mastra_resources"))) {
+      // 舊版未升級的專案仍能預覽及重設。升級後只讀寫主庫，備份永不加入。
+      const table = working.file ? "wm.mastra_resources" : "main.mastra_resources";
+      const rows = db.prepare(`SELECT id, workingMemory FROM ${table} WHERE id GLOB 'discord:*'`).all();
+      const update = db.prepare(`UPDATE ${table} SET workingMemory=?, updatedAt=? WHERE id=?`);
       for (const { id, workingMemory } of rows) {
         if (workingMemory == null || workingMemory === "") continue;
         if (typeof id !== "string" || !/^discord:[a-f0-9]{64}$/.test(id) || typeof workingMemory !== "string")
@@ -73,8 +76,16 @@ export function resetExtractedMemory(dbPath: string, working?: ProfileReset, pre
 
 export async function resetDiscordMemory(dbPath: string, root: string, preview = false) {
   const file = path.resolve(root, "data/studio/discord-profiles.db");
-  const working = existsSync(file) ? {
-    file, resetProfile: (await import(pathToFileURL(path.resolve(PROJECT_ROOT, "studio/src/profile/state.ts")).href)).resetProfile,
+  const pending = dbPath !== ":memory:" && existsSync(file) && path.resolve(dbPath) !== file;
+  let shared = false;
+  if (!pending && dbPath !== ":memory:" && existsSync(dbPath)) {
+    const db = new DatabaseSync(dbPath, {readOnly:true});
+    try { shared = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mastra_resources'").get(); }
+    finally { db.close(); }
+  }
+  const working = pending || shared ? {
+    file: pending ? file : undefined,
+    resetProfile: (await import(pathToFileURL(path.resolve(PROJECT_ROOT, "studio/src/profile/state.ts")).href)).resetProfile,
   } : undefined;
   return resetExtractedMemory(dbPath, working, preview);
 }

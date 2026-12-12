@@ -1,16 +1,15 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Client } from "discord.js";
 import { syncMemoryChannels } from "../../src/discord/discord.js";
 import { ChannelArchiveStore } from "../../src/memory/archive.js";
 import { MemoryStore } from "../../src/memory/memory.js";
 import { resetDiscordMemory } from "../../src/memory/db-reset.js";
-import { LibSQLStore } from "@mastra/libsql";
 import { openProfiles, openProfileStore, owner } from "../bot-memory.ts";
 import { replayProgressLog, processedMessages } from "../src/profile/replay.ts";
 import { replayArchive, verifyChannels } from "../memory-replay.ts";
@@ -52,14 +51,14 @@ function setup(t: TestContext) {
   return { root, dbPath, db, file, archive, message };
 }
 
-test("預覽不寫入，重設後保留兩庫手動值、忘記時間、歷史訊息與非 Discord 檔案", async t => {
+test("預覽不寫入，重設後保留共用資料庫的手動值、忘記時間、歷史訊息與非 Discord 檔案", async t => {
   const { root, dbPath, db, archive, message } = setup(t);
   const legacy = new MemoryStore(db);
   legacy.set("guild:"+guildId, userId, "備註", "保留", { source:"manual" });
   legacy.set("guild:"+guildId, userId, "興趣", "舊值", { source:"channel" });
   archive.upsertMany([message(1,"我的興趣是游泳")]);
   archive.setExtractSeq(channel,userId,1);
-  const store = await openProfileStore(root);
+  const store = await openProfileStore(root, db);
   try {
     const profiles = new WorkingProfiles(store,client,()=>2000,"discord");
     await replayArchive(db,channels,bot,{ profiles, guilds });
@@ -86,7 +85,7 @@ test("預覽不寫入，重設後保留兩庫手動值、忘記時間、歷史�
   assert.equal(db.prepare("SELECT count(*) n FROM working_memory_processed").get()?.n,0);
   assert.deepEqual(legacy.list("guild:"+guildId,userId),[{key:"備註",value:"保留"}]);
   assert.deepEqual((await resetDiscordMemory(dbPath,root)).profiles,{ facts:0, pending:0, progress:0, history:0 });
-  const reopened = await openProfileStore(root);
+  const reopened = await openProfileStore(root, db);
   try {
     const profiles = new WorkingProfiles(reopened,client,()=>2000,"discord");
     const state = await profiles.read(account);
@@ -104,17 +103,15 @@ test("預覽不寫入，重設後保留兩庫手動值、忘記時間、歷史�
 });
 
 test("Working Memory 格式異常會回滾舊記憶和擷取進度",async t=>{
-  const {root,dbPath,file,db,archive} = setup(t);
+  const {root,dbPath,db,archive} = setup(t);
   const legacy = new MemoryStore(db);
   legacy.set("guild:"+guildId,userId,"舊","保留",{source:"channel"});
   archive.setExtractSeq(channel,userId,5);
-  const store = await openProfileStore(root);
+  const store = await openProfileStore(root, db);
   try {
     await new WorkingProfiles(store,client,()=>2000,"discord").turn(account,{id:id(1),at:1001,text:"我的興趣是游泳"});
   } finally { await store.close(); }
-  const wm = new DatabaseSync(file);
-  wm.exec("UPDATE mastra_resources SET workingMemory='{}'");
-  wm.close();
+  db.exec("UPDATE mastra_resources SET workingMemory='{}'");
   await assert.rejects(resetDiscordMemory(dbPath,root));
   assert.equal(legacy.list("guild:"+guildId,userId).length,1);
   assert.equal(db.prepare("SELECT last_seq FROM memory_extract_state").get()?.last_seq,5);
@@ -126,7 +123,7 @@ test("重播按原發言順序，排除 Bot、敏感內容、指令與其他頻�
     message(6,"我的興趣是游泳",bot),message(5,"我的密碼是非常秘密"),message(4,"忘記 興趣"),
     message(3,"我的興趣是畫畫",userId,second),message(2,"記住 GPU=錯誤"),message(1,"5090 啊")]);
   assert.equal((await replayArchive(db,channels,bot)).candidates,2);
-  const store = await openProfileStore(root);
+  const store = await openProfileStore(root, db);
   let calls = 0;
   const profiles = new WorkingProfiles(store, {async complete(messages){
     if (++calls===2) throw new Error("暫時中斷");
@@ -143,7 +140,7 @@ test("重播按原發言順序，排除 Bot、敏感內容、指令與其他頻�
     await profiles.turn(account,{id:id(9),text:"忘記 興趣",at:1009});
   } finally { await store.close(); }
   await resetDiscordMemory(join(root,"history.sqlite"),root);
-  const reopened = await openProfileStore(root);
+  const reopened = await openProfileStore(root, db);
   try {
     const profiles = new WorkingProfiles(reopened,client,()=>2000,"discord");
     assert.equal((await replayArchive(db,channels,bot,{profiles,guilds})).stale,2);
@@ -162,15 +159,15 @@ test("只信任正式 Bot 回傳的伺服器對照，不接受私訊或頻道錯
 });
 
 test("自動整理僅限成功同步的允許頻道，略過已在即時處理的發言，後補舊頁仍會處理",async t=>{
-  const { db,archive,message } = setup(t);
+  const { root,db,archive,message } = setup(t);
   archive.upsertMany([message(7,"我的興趣是游泳"),message(8,"我的興趣是畫畫",userId,second),
     message(9,"我的興趣是畫畫",second),message(10,"我的興趣是游泳",second)]);
   let calls = 0;
   const changed:string[] = [];
-  const profiles = await openProfiles(".",{
-    channels, auto:true, ttlDays:0, archive:db, isIdle:()=>true, changed:m=>changed.push(m.userId),
+  const profiles = await openProfiles(root,{
+    channels, auto:true, ttlDays:0, database:db,replayEnabled:true, isIdle:()=>true, changed:m=>changed.push(m.userId),
     client:{complete(messages){calls++;return client.complete(messages);}},
-  },new LibSQLStore({id:"auto-replay",url:":memory:"}));
+  });
   try {
     const member = {guildId,userId:second};
     await profiles.learn({...member,channelId:channel,id:id(9),text:"我的興趣是畫畫",answer:"",at:1009,
@@ -195,7 +192,7 @@ test("自動整理僅限成功同步的允許頻道，略過已在即時處理�
 });
 
 test("前景接手時中止歷史推論，閒置後重試同一則；關閉時保留未完成工作", {timeout:5000}, async t=>{
-  const {db,archive,message}=setup(t);
+  const {root,db,archive,message}=setup(t);
   archive.upsertMany([message(1,"我的興趣是游泳")]);
   let idle=true;
   let attempts=0;
@@ -207,8 +204,8 @@ test("前景接手時中止歷史推論，閒置後重試同一則；關閉時�
   const started=event();
   const resumed=event();
   const aborted=event();
-  const profiles=await openProfiles(".",{
-    channels,auto:true,ttlDays:0,archive:db,client,isIdle:()=>idle,changed:()=>{},
+  const profiles=await openProfiles(root,{
+    channels,auto:true,ttlDays:0,database:db,replayEnabled:true,client,isIdle:()=>idle,changed:()=>{},
     replayClient:signal=>({async complete(messages) {
       attempts++;
       if (attempts===2) return client.complete(messages);
@@ -217,7 +214,7 @@ test("前景接手時中止歷史推論，閒置後重試同一則；關閉時�
       aborted.resolve();
       throw new Error("cancelled");
     }}),
-  },new LibSQLStore({id:"preempt",url:":memory:"}));
+  });
   const job=profiles.replay(guilds,bot,2000);
   await started.promise;
   idle=false;
@@ -236,12 +233,12 @@ test("前景接手時中止歷史推論，閒置後重試同一則；關閉時�
 });
 
 test("模擬 Discord 頻道同步會自動整理歷史，缺少讀取權限的頻道即使已有封存也不會送出", {timeout:5000}, async t=>{
-  const {db,archive,message}=setup(t);
+  const {root,db,archive,message}=setup(t);
   archive.upsertMany([message(7,"我的興趣是游泳"),message(8,"我的興趣是畫畫",userId,second)]);
   const allowed=new Set([channel,second]);
-  const profiles=await openProfiles(".",{
-    channels:allowed,auto:true,ttlDays:0,archive:db,client,isIdle:()=>true,changed:()=>{},
-  },new LibSQLStore({id:"ready-test",url:":memory:"}));
+  const profiles=await openProfiles(root,{
+    channels:allowed,auto:true,ttlDays:0,database:db,replayEnabled:true,client,isIdle:()=>true,changed:()=>{},
+  });
   const discord = { channels: { fetch: async (id:string) => ({
     name:"測試",guild:{id:guildId,members:{me:{roles:{}}}},
     isTextBased:()=>true,permissionsFor:()=>({has:()=>id===channel}),
@@ -256,7 +253,7 @@ test("模擬 Discord 頻道同步會自動整理歷史，缺少讀取權限的�
 });
 
 test("終端機進度會延續上輪，正確排除非候選、已完成與待重試訊息", async t => {
-  const { db, archive, message } = setup(t);
+  const { root, db, archive, message } = setup(t);
   const lines: string[] = [];
   const log = () => replayProgressLog(line => lines.push(line));
   await replayArchive(db, channels, bot, undefined, log());
@@ -264,7 +261,7 @@ test("終端機進度會延續上輪，正確排除非候選、已完成與待�
   archive.upsertMany([message(1,"我的興趣是游泳"),message(2,"我的興趣是畫畫"),
     message(3,"我的興趣是寫字"), message(4,"我的興趣是攝影",bot), message(5,"5090 啊")]);
   processedMessages(db)(channel,id(1));
-  const store = await openProfileStore(".",new LibSQLStore({id:"progress",url:":memory:"}));
+  const store = await openProfileStore(root,db);
   try {
     const profiles = new WorkingProfiles(store,client,()=>2000,"discord");
     const verified = {profiles,guilds,process:async (_member:unknown,turn:{id:string}) =>
@@ -298,4 +295,85 @@ test("終端機每 10 秒或 50 則更新，只用本輪完成量估時，未完
   assert.match(lines.at(-1)!,/99\.9%.*剩餘 1 則/);
   report(5000,true);
   assert.match(lines.at(-1)!,/100\.0%.*剩餘 0 則$/);
+});
+
+async function seedLegacy(root:string, file:string) {
+  mkdirSync(dirname(file),{recursive:true});
+  const old = new DatabaseSync(file);
+  old.exec("PRAGMA journal_mode=WAL");
+  const store = await openProfileStore(root,old);
+  try {
+    const profiles = new WorkingProfiles(store,client,()=>2000,"discord");
+    await profiles.turn(account,{id:id(1),at:1001,text:"我的興趣是游泳"});
+    await profiles.turn(account,{id:id(2),at:1002,text:"記住 稱呼=小明"});
+    await profiles.turn(account,{id:id(3),at:1003,text:"忘記 CPU"});
+    await profiles.turn(owner({guildId,userId:second}),{id:id(4),at:1004,text:"我的興趣是畫畫"});
+    old.exec("UPDATE mastra_resources SET metadata=jsonb('{}')");
+    return old.prepare("SELECT * FROM mastra_resources ORDER BY id").all();
+  } finally {await store.close();old.close();}
+}
+
+test("移轉只加入資源表，保留原始 JSONB、時間、手動值及忘記紀錄，重開不復活備份",async t=>{
+  const {root,dbPath,file,db,archive,message}=setup(t);
+  archive.upsertMany([message(1,"我的興趣是游泳")]);
+  processedMessages(db)(channel,id(1));
+  const old=await seedLegacy(root,file);
+  const tables=()=>db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name);
+  const before=tables();
+  const store=await openProfileStore(root,db);
+  try {
+    assert.deepEqual(tables().filter(n=>!before.includes(n)),["mastra_resources"]);
+    assert.equal(existsSync(file),false);
+    assert.equal(existsSync(file+".migrated.bak"),true);
+    assert.deepEqual(db.prepare("SELECT * FROM mastra_resources ORDER BY id").all(),old);
+    const profiles=new WorkingProfiles(store,client,()=>2000,"discord");
+    const state=await profiles.read(account);
+    assert.equal(state.profile.稱呼?.[0]?.value,"小明");
+    assert.equal(state.profile.興趣?.[0]?.value,"游泳");
+    assert.deepEqual(state.removed,[["CPU",1003]]);
+    assert.equal(db.prepare("SELECT count(*) n FROM working_memory_processed").get()?.n,1);
+  } finally {await store.close();}
+  assert.equal(archive.count(channel),1);
+  // 模擬已提交，但舊檔尚未完成更名的重啟。
+  renameSync(file+".migrated.bak",file);
+  await (await openProfileStore(root,db)).close();
+  assert.equal(db.prepare("SELECT count(*) n FROM mastra_resources").get()?.n,2);
+  const reset=await resetDiscordMemory(dbPath,root);
+  assert.equal(reset.profiles.facts,2);
+  const next=new DatabaseSync(dbPath);
+  const reopened=await openProfileStore(root,next);
+  try {
+    const profiles=new WorkingProfiles(reopened,client,()=>2000,"discord");
+    const state=await profiles.read(account);
+    assert.equal(state.profile.稱呼?.[0]?.value,"小明");
+    assert.equal(state.profile.興趣,undefined);
+    assert.deepEqual(state.removed,[["CPU",1003]]);
+    assert.equal(existsSync(file),false);
+  } finally {await reopened.close();next.close();}
+});
+
+test("主庫有相同成員但內容衝突時不覆蓋，整批回滾且不搬動舊檔",async t=>{
+  const {root,file,db}=setup(t);
+  const store=await openProfileStore(root,db);
+  try {
+    await new WorkingProfiles(store,client,()=>2000,"discord")
+      .turn(account,{id:id(6),at:1006,text:"記住 稱呼=原值"});
+  } finally {await store.close();}
+  const original=db.prepare("SELECT * FROM mastra_resources").all();
+  await seedLegacy(root,file);
+  await assert.rejects(openProfileStore(root,db),/衝突/);
+  assert.deepEqual(db.prepare("SELECT * FROM mastra_resources").all(),original);
+  assert.equal(existsSync(file),true);
+  assert.equal(existsSync(file+".migrated.bak"),false);
+});
+
+test("記憶體測試不讀取或移動正式路徑下的舊檔",async t=>{
+  const {root,file}=setup(t);
+  await seedLegacy(root,file);
+  const tmp=new DatabaseSync(":memory:");
+  const store=await openProfileStore(root,tmp);
+  try {
+    assert.equal(tmp.prepare("SELECT count(*) n FROM mastra_resources").get()?.n,0);
+    assert.equal(existsSync(file),true);
+  } finally {await store.close();tmp.close();}
 });

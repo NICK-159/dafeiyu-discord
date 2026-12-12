@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { strict as assert } from "node:assert";
 import { LibSQLStore } from "@mastra/libsql";
 import { Mastra } from "@mastra/core";
@@ -30,10 +31,11 @@ async function run() {
   const b = { ...a, userId:"100000000000000004" };
   const c = { ...a, guildId:"100000000000000005" };
   let time = Date.now();
-  const profiles = await openProfiles(".", {
+  const profileDb = new DatabaseSync(":memory:");
+  const profiles = await openProfiles(".", { database:profileDb,
     client, auto:true, channels, ttlDays:0, isIdle:()=>engine.isIdle(),
     changed: m=>engine.invalidateTranscripts({memoryKey:"guild:"+m.guildId+":"+m.userId}),
-  }, db("eval-memory"), ()=>++time);
+  }, ()=>++time);
   let checked = 0;
   const check = (value: unknown, name: string) => { assert.ok(value, name); checked++; };
   async function say(text: string, answer = "") {
@@ -96,7 +98,11 @@ async function run() {
     const tracesByTurn = await completed();
     check(tracesByTurn.length === views.size, "追蹤筆數");
     for (const spans of tracesByTurn) {
-      check(spans.every(s => s.input != null && s.output != null), "追蹤輸入與輸出");
+      // 處理器只輸出耗時，不應寫入原文。問答與推論層仍須逐層核對。
+      const required = ["workflow_run","workflow_step","agent_run","model_generation","model_step","model_inference"];
+      check(required.every(type => spans.some(s => s.spanType === type)) &&
+        spans.every(s => s.spanType === "processor_run" ? s.input == null && s.output == null :
+          s.input != null && s.output != null), "追蹤輸入與輸出");
       const workflow=spans.find(s=>s.spanType==="workflow_run")!;
       const question=z.object({question:z.string()}).parse(workflow.input).question;
       const task=[...views.entries()].find(([q])=>question.includes(q));
@@ -110,6 +116,7 @@ async function run() {
     console.log({checks:checked,traces:tracesByTurn.length});
   } finally {
     await profiles.close();
+    profileDb.close();
     await runtime.close();
     await studio.shutdown();
     await chat.close();

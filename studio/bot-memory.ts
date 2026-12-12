@@ -1,32 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
-import { resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
-import { LibSQLStore } from "@mastra/libsql";
+import { openProfileStore } from "./src/profile/storage.ts";
 import type { Member, WorkingMemory, WorkingOptions } from "../src/memory/working.js";
 import { fieldNames, isField, valueSchema } from "./src/profile/schema.ts";
 import { WorkingProfiles } from "./src/profile/working.ts";
 
 import { owner, valid, replayArchive, processedMessages, replayProgressLog } from "./src/profile/replay.ts";
-export { owner };
-
-export async function openProfileStore(root: string, store?: LibSQLStore) {
-  const directory = resolve(root, "data/studio");
-  if (!store) mkdirSync(directory, { recursive: true });
-  const db = store ?? new LibSQLStore({
-    id: "discord-profiles", url: pathToFileURL(resolve(directory, "discord-profiles.db")).href,
-  });
-  try { await db.init(); } catch (error) { await db.close(); throw error; }
-  return db;
-}
+export { owner, openProfileStore };
 
 export async function openProfiles(
-  root: string, options: WorkingOptions, store?: LibSQLStore, now = Date.now,
+  root: string, options: WorkingOptions, now = Date.now,
 ): Promise<WorkingMemory> {
-  const archive = options.auto ? options.archive : undefined;
+  const archive = options.auto && options.replayEnabled ? options.database : undefined;
   const mark = archive && processedMessages(archive);
-  const db = await openProfileStore(root, store);
+  const db = await openProfileStore(root, options.database);
   const profiles = new WorkingProfiles(db, options.client, now, "discord", options.ttlDays);
   let closing = false;
   let replayJob: Promise<void> | undefined;

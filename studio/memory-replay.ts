@@ -57,12 +57,13 @@ async function run() {
       process.exitCode = 1;
       return;
     }
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA secure_delete=ON");
     const api = new REST({ version: "10" }).setToken(loadDiscordConfig().token);
     const { guilds, botId } = await verifyChannels(memoryChannels, route => api.get(route));
     if (config.activity.clientId && config.activity.clientId !== botId) throw new Error("Bot 身分不符");
     const client = new ChatCompletionsClient(createAuxiliaryLlmConfig(config.llm, config.llm.auxReasoningEffort),
       (input, init) => fetch(input, { ...init, redirect: "error" }));
-    const store = await openProfileStore(PROJECT_ROOT);
+    const store = await openProfileStore(PROJECT_ROOT, db);
     try {
       const profiles = new WorkingProfiles(store, client, Date.now, "discord", config.memory.ttlDays);
       const stats = await replayArchive(db, memoryChannels, botId, { profiles, guilds },

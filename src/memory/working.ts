@@ -30,7 +30,8 @@ export interface WorkingMemory {
 }
 export interface WorkingOptions {
   client: ChatCompleter;
-  archive?: DatabaseSync;
+  database: DatabaseSync;
+  replayEnabled?: boolean;
   replayClient?(signal: AbortSignal): ChatCompleter;
   channels: ReadonlySet<string>;
   auto: boolean;

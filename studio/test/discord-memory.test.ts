@@ -1,6 +1,6 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { LibSQLStore } from "@mastra/libsql";
+import { DatabaseSync } from "node:sqlite";
 import { openProfiles } from "../bot-memory.ts";
 import { ChatEngine } from "../../src/core/chat.js";
 import { voicePreferences, type Member } from "../../src/memory/working.js";
@@ -17,11 +17,11 @@ const c = { ...a, guildId: "500000000000000005" };
 const channels = new Set([channelId]);
 
 async function setup(t: TestContext, ttlDays = 0) {
-  const db = new LibSQLStore({ id: "profiles", url: ":memory:" });
+  const db = new DatabaseSync(":memory:");
   let now = 10000;
   const requests: string[] = [];
   const changed: Member[] = [];
-  const profiles = await openProfiles(".", {
+  const profiles = await openProfiles(".", { database:db,
     auto: true, ttlDays, channels, isIdle: () => true, changed: member => changed.push(member),
     client: { async complete(messages) {
       const data = JSON.parse(String(messages[1]!.content));
@@ -31,8 +31,8 @@ async function setup(t: TestContext, ttlDays = 0) {
       if (text.includes("游泳")) return JSON.stringify([{ op:"ADD", field:"興趣", value:"游泳", evidence:text }]);
       return "[]";
     } },
-  }, db, () => ++now);
-  t.after(() => profiles.close());
+  }, () => ++now);
+  t.after(async () => { await profiles.close(); db.close(); });
   const learn = async (who: Member, text: string, answer = "", channel = channelId, at = ++now) => {
     const session = profiles.observe(who, channel);
     await profiles.learn({ ...who, text, answer, session, channelId:channel, at, id:"1000000000000" + now });

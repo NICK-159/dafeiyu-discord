@@ -439,7 +439,11 @@ npm run chat:dist
 
 記憶預設永久保留，直到你更新或刪除。若想自動到期，可將 `MEMORY_TTL_DAYS` 設成保存天數。
 
-資料庫檔儲存在執行程式的電腦或伺服器上，位置由 `DB_PATH` 指定。終端機聊天使用固定的程式內身分，使用同一份資料庫的人都會讀取同一組終端機記憶，不會依電腦登入帳號分開。
+Discord 正式個人記憶與頻道歷史共用 `DB_PATH` 指定的 SQLite 資料庫，預設為 `data/dafeiyu.sqlite`。在 DBeaver 可從 `mastra_resources` 的 `workingMemory` 欄位查看結構化個人檔案。自訂欄位在 `facts`，訊息在 `channel_messages`，整理進度在 `working_memory_processed`。
+
+若有舊版 `data/studio/discord-profiles.db`，首次開啟正式 Working Memory 時會核對並移轉到主庫。遇到同一成員內容不一致時會回滾，保留兩邊原始資料。成功後舊檔會更名為 `discord-profiles.db.migrated.bak`，不再載入。備份含移轉當時的個人資料，請妥善保管。日後的忘記與重設不會變更該備份。
+
+終端機聊天使用固定的程式內身分，使用同一份資料庫的人都會讀取同一組終端機記憶，不會依電腦登入帳號分開。
 
 需要備份時，先關閉程式再複製資料庫檔。還原時也先關閉程式，再換回備份檔。資料庫未加密，請勿存入密碼或 API 金鑰。
 
@@ -609,7 +613,7 @@ npm run download:asr:qwen3
 
 手動重播供維護使用。套用時以正式 Bot 的唯讀 Discord API 核對自身及記憶頻道所屬伺服器，從本機封存讀取訊息，更新 Working Memory 和共用進度，不啟動 Bot 或傳送訊息。
 
-`npm run reset:db` 會刪除主 SQLite 檔案及其頻道歷史，重啟後重新同步。獨立的 Discord Working Memory 和 Studio 資料庫會保留。
+**`npm run reset:db` 會刪除整個主資料庫，包括 Discord Working Memory、手動記憶、忘記紀錄、歷史與進度。** 重啟後會重新同步歷史。Studio 測試聊天、測試檔案、Trace 及舊版備份均獨立保留。
 
 ## 疑難排解
 
