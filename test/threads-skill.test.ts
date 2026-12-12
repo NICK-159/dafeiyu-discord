@@ -104,6 +104,28 @@ test("4096 預算下切換技能，無關輪次即使偽造呼叫也不能執行
   assert.equal(requests, 1);
 });
 
+test("貼文預設一次讀取原文與十則留言，明確只看原文時不查留言", async () => {
+  const urls: string[] = [];
+  const registry = new ToolRegistry();
+  const data = [{ level: "post", text: "原文" }, ...Array.from({ length: 12 }, (_, id) => ({
+    level: id ? "nested" : "reply", id: String(id), username: "user", text: "回應", groupId: id ? "0" : undefined,
+  }))];
+  for (const tool of readerTools({ url: "http://localhost", key: "test" }, async url => {
+    urls.push(String(url));
+    return Response.json({ data: String(url).endsWith("/conversation") ? data : data.slice(0, 1) });
+  })) registry.register(tool);
+  const turn = registry.forTurn("https://www.threads.com/@user/post/abc");
+  const run = (action: string) => turn.execute({
+    id: "1", name: "threads", arguments: JSON.stringify({ action, value: "abc" }),
+  }, 4096);
+  const result = await run("post");
+  assert.match(result, /原文/);
+  assert.equal(result.match(/回應/g)?.length, 10);
+  assert.match(result, /回#1/);
+  assert.doesNotMatch(await run("original"), /回應/);
+  assert.deepEqual(urls, ["http://localhost/threads/posts/abc/conversation", "http://localhost/threads/posts/abc"]);
+});
+
 test("官方搜尋模式也按需開放，拒絕未提供的操作", async () => {
   const registry = createToolsFromConfig({
     enabled: true,

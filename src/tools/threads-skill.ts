@@ -44,6 +44,7 @@ export function threadsInstructions(): string {
 export const threadsActions = [
   "search",
   "post",
+  "original",
   "replies",
   "conversation",
   "profile",
@@ -51,7 +52,7 @@ export const threadsActions = [
   "trending",
 ] as const;
 
-/** 統一七個唯讀操作，保留底層工具本身的參數檢查。 */
+/** 統一唯讀操作，保留底層工具本身的參數檢查。 */
 export function threadsTool(available: readonly AgentTool[]): AgentTool {
   const handlers = new Map<string, AgentTool>();
   for (const action of threadsActions) {
