@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "test": "node --import tsx --test test/*.test.ts",
     "predev": "node zh-tw.mjs",
     "zh": "node zh-tw.mjs",
     "restore": "node zh-tw.mjs --restore",

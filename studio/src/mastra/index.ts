@@ -1,5 +1,7 @@
 import { readFileSync, mkdirSync } from "node:fs";
 import { resolve, dirname } from "node:path";
+import { pathToFileURL } from "node:url";
+import { PersonalMemory, profileProcessor } from "../profile/memory.js";
 import { execFileSync } from "node:child_process";
 import { parse } from "dotenv";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
@@ -45,6 +47,14 @@ const clock = createTool({
 
 mkdirSync(".local", { recursive: true });
 const storage = new LibSQLStore({ id: "studio-local", url: "file:./.local/studio.db" });
+// 個人檔案不共用可由 Studio 編輯的對話庫，也不放在 public 目錄內。
+const checkout = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
+const profileDirectory = resolve(checkout, "data", "studio");
+mkdirSync(profileDirectory, { recursive: true });
+const profiles = new PersonalMemory(new LibSQLStore({
+  id: "studio-profiles",
+  url: pathToFileURL(resolve(profileDirectory, "profiles.db")).href,
+}));
 const fish = new Agent({
   id: "dafeiyu",
   name: "大肥魚",
@@ -52,6 +62,7 @@ const fish = new Agent({
     "\n這裡是本機測試室，使用繁體中文。需要知道當前時間時使用時間工具，不宣稱已連線 Discord。",
   model: strata.chatModel("dafeiyu-strata"),
   tools: { clock },
+  inputProcessors: [profileProcessor(profiles)],
   memory: new Memory({ storage, options: { lastMessages: 16, semanticRecall: false } }),
 });
 
