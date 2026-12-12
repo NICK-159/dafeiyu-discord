@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { parse } from "dotenv";
-import { loadAppConfig } from "../../src/config.js";
+import { loadAppConfig, parseChannelIds } from "../../src/config.js";
 import { ChatCompletionsClient, createAuxiliaryLlmConfig } from "../../src/core/llm.js";
 
 const root = dirname(execFileSync("git", ["rev-parse","--path-format=absolute","--git-common-dir"],{ encoding:"utf8" }).trim());
@@ -21,3 +21,7 @@ export const mainClient = new ChatCompletionsClient(config.llm, localFetch);
 export const database = resolve(root,env.DB_PATH?.trim() || "data/dafeiyu.sqlite");
 export const botId = env.DISCORD_CLIENT_ID?.trim() ?? "";
 export const directory = resolve(import.meta.dirname, "../../data/profile-eval");
+
+export function archiveChannels() {
+  return parseChannelIds(env.MEMORY_CHANNELS ?? env.ALLOWED_CHANNELS, "MEMORY_CHANNELS");
+}

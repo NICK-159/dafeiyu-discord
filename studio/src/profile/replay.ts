@@ -64,7 +64,7 @@ export function replayProgressLog(write: (line: string) => void = console.log, n
   };
 }
 
-function candidateText(content: unknown) {
+export function candidateText(content: unknown) {
   if (typeof content !== "string") return;
   const text = content.trim();
   if (/^(?:我(?!們)|(?:以後|請|可以)?叫我|(?:請)?用.{1,12}回[覆答]我)/u.test(text) && !skip(text)) return text;
