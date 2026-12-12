@@ -5,10 +5,13 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { Client } from "discord.js";
+import { syncMemoryChannels } from "../../src/discord/discord.js";
 import { ChannelArchiveStore } from "../../src/memory/archive.js";
 import { MemoryStore } from "../../src/memory/memory.js";
 import { resetDiscordMemory } from "../../src/memory/db-reset.js";
-import { openProfileStore, owner } from "../bot-memory.ts";
+import { LibSQLStore } from "@mastra/libsql";
+import { openProfiles, openProfileStore, owner } from "../bot-memory.ts";
 import { replayArchive, verifyChannels } from "../memory-replay.ts";
 import { WorkingProfiles } from "../src/profile/working.ts";
 import type { ChatCompleter } from "../../src/core/llm.js";
@@ -79,6 +82,7 @@ test("預覽不寫入，重設後保留兩庫手動值、忘記時間、歷史�
   assert.equal(legacy.list("guild:"+guildId,userId).length,2);
   assert.deepEqual(await resetDiscordMemory(dbPath,root),preview);
   assert.equal(archive.count(channel),1);
+  assert.equal(db.prepare("SELECT count(*) n FROM working_memory_processed").get()?.n,0);
   assert.deepEqual(legacy.list("guild:"+guildId,userId),[{key:"備註",value:"保留"}]);
   assert.deepEqual((await resetDiscordMemory(dbPath,root)).profiles,{ facts:0, pending:0, progress:0, history:0 });
   const reopened = await openProfileStore(root);
@@ -90,6 +94,7 @@ test("預覽不寫入，重設後保留兩庫手動值、忘記時間、歷史�
     assert.equal(state.history.length,0);
     assert.equal(state.pending.length,0);
     assert.equal(state.replayed,undefined);
+    assert.equal(state.lastReplay,undefined);
     assert.ok(state.removed.some(([field,at])=>field==="CPU" && at===1005));
     assert.equal((await profiles.turn(account,{ id:id(7),at:1007,text:"還原上一筆" })).status,"unavailable");
     const lab = new WorkingProfiles(reopened,client,()=>2000);
@@ -129,14 +134,14 @@ test("重播按原發言順序，排除 Bot、敏感內容、指令與其他頻�
   try {
     const run = () => replayArchive(db,channels,bot,{profiles,guilds});
     await assert.rejects(run(),/暫時中斷/);
-    assert.equal((await profiles.read(account)).replayed?.[channel],id(7));
+    assert.equal((await profiles.read(account)).lastReplay?.[channel],id(7));
     assert.deepEqual(await run(),{candidates:2,processed:1,stale:1,saved:1});
     assert.deepEqual((await profiles.read(account)).profile.興趣?.map(e=>e.value),["游泳","畫畫"]);
     assert.equal((await run()).stale,2);
     assert.equal(calls,3);
     await profiles.turn(account,{id:id(9),text:"忘記 興趣",at:1009});
   } finally { await store.close(); }
-  await resetDiscordMemory(":memory:",root);
+  await resetDiscordMemory(join(root,"history.sqlite"),root);
   const reopened = await openProfileStore(root);
   try {
     const profiles = new WorkingProfiles(reopened,client,()=>2000,"discord");
@@ -153,4 +158,98 @@ test("只信任正式 Bot 回傳的伺服器對照，不接受私訊或頻道錯
   await assert.rejects(verify(false,valid));
   await assert.rejects(verify(true,{id:channel}));
   await assert.rejects(verify(true,{...valid,id:second}));
+});
+
+test("自動整理僅限成功同步的允許頻道，略過已在即時處理的發言，後補舊頁仍會處理",async t=>{
+  const { db,archive,message } = setup(t);
+  archive.upsertMany([message(7,"我的興趣是游泳"),message(8,"我的興趣是畫畫",userId,second),
+    message(9,"我的興趣是畫畫",second),message(10,"我的興趣是游泳",second)]);
+  let calls = 0;
+  const changed:string[] = [];
+  const profiles = await openProfiles(".",{
+    channels, auto:true, ttlDays:0, archive:db, isIdle:()=>true, changed:m=>changed.push(m.userId),
+    client:{complete(messages){calls++;return client.complete(messages);}},
+  },new LibSQLStore({id:"auto-replay",url:":memory:"}));
+  try {
+    const member = {guildId,userId:second};
+    await profiles.learn({...member,channelId:channel,id:id(9),text:"我的興趣是畫畫",answer:"",at:1009,
+      session:profiles.observe(member,channel)});
+    const sync = new Map([[channel,guildId],[second,guildId]]);
+    await profiles.replay(new Map([[second,guildId]]),bot,1010);
+    assert.equal(calls,1);
+    await Promise.all([profiles.replay(sync,bot,1010),profiles.replay(sync,bot,1010)]);
+    assert.equal(calls,2);
+    assert.deepEqual(changed,[second,userId]);
+    assert.deepEqual((await profiles.view({guildId,userId})).facts.map(f=>f.value),["游泳"]);
+    await profiles.replay(sync,bot,1010);
+    assert.equal(calls,2);
+    archive.upsertMany([message(3,"我的 GPU 是 RTX 4070")]);
+    await profiles.replay(sync,bot,2000);
+    assert.equal(calls,4);
+    assert.ok((await profiles.view({guildId,userId})).facts.some(f=>f.value==="RTX 4070"));
+    assert.equal((await profiles.view(member)).facts.length,2);
+    await profiles.replay(sync,bot,2000);
+    assert.equal(calls,4);
+  } finally {await profiles.close();}
+});
+
+test("前景接手時中止歷史推論，閒置後重試同一則；關閉時保留未完成工作", {timeout:5000}, async t=>{
+  const {db,archive,message}=setup(t);
+  archive.upsertMany([message(1,"我的興趣是游泳")]);
+  let idle=true;
+  let attempts=0;
+  const event = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+  };
+  const started=event();
+  const resumed=event();
+  const aborted=event();
+  const profiles=await openProfiles(".",{
+    channels,auto:true,ttlDays:0,archive:db,client,isIdle:()=>idle,changed:()=>{},
+    replayClient:signal=>({async complete(messages) {
+      attempts++;
+      if (attempts===2) return client.complete(messages);
+      if (attempts===1) started.resolve(); else resumed.resolve();
+      await new Promise<void>(resolve=>signal.addEventListener("abort",()=>resolve(),{once:true}));
+      aborted.resolve();
+      throw new Error("cancelled");
+    }}),
+  },new LibSQLStore({id:"preempt",url:":memory:"}));
+  const job=profiles.replay(guilds,bot,2000);
+  await started.promise;
+  idle=false;
+  await aborted.promise;
+  assert.equal(db.prepare("SELECT count(*) n FROM working_memory_processed").get()?.n,0);
+  idle=true;
+  await job;
+  assert.equal(attempts,2);
+  assert.equal((await profiles.view({guildId,userId})).facts[0]?.value,"游泳");
+  archive.upsertMany([message(2,"我的興趣是畫畫")]);
+  const next=profiles.replay(guilds,bot,2000);
+  await resumed.promise;
+  await profiles.close();
+  await next;
+  assert.equal(db.prepare("SELECT count(*) n FROM working_memory_processed").get()?.n,1);
+});
+
+test("模擬 Discord 頻道同步會自動整理歷史，缺少讀取權限的頻道即使已有封存也不會送出", {timeout:5000}, async t=>{
+  const {db,archive,message}=setup(t);
+  archive.upsertMany([message(7,"我的興趣是游泳"),message(8,"我的興趣是畫畫",userId,second)]);
+  const allowed=new Set([channel,second]);
+  const profiles=await openProfiles(".",{
+    channels:allowed,auto:true,ttlDays:0,archive:db,client,isIdle:()=>true,changed:()=>{},
+  },new LibSQLStore({id:"ready-test",url:":memory:"}));
+  const discord = { channels: { fetch: async (id:string) => ({
+    name:"測試",guild:{id:guildId,members:{me:{roles:{}}}},
+    isTextBased:()=>true,permissionsFor:()=>({has:()=>id===channel}),
+    messages:{fetch:async()=>new Map()},
+  }) } } as unknown as Client;
+  try {
+    await syncMemoryChannels(discord,bot,{
+      memoryChannels:allowed,workingMemory:profiles,archiveStore:archive,
+    },2000);
+    assert.deepEqual((await profiles.view({guildId,userId})).facts.map(f=>f.value),["游泳"]);
+  } finally { await profiles.close(); }
 });

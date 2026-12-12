@@ -8,11 +8,8 @@ import type { Member, WorkingMemory, WorkingOptions } from "../src/memory/workin
 import { fieldNames, isField, valueSchema } from "./src/profile/schema.ts";
 import { WorkingProfiles } from "./src/profile/working.ts";
 
-function valid(id: string) { return /^\d{17,20}$/.test(id); }
-export function owner(member: Member) {
-  if (!valid(member.guildId) || !valid(member.userId)) throw new Error("缺少 Discord 成員身分");
-  return member.guildId + ":" + member.userId;
-}
+import { owner, valid, replayArchive, processedMessages } from "./src/profile/replay.ts";
+export { owner };
 
 export async function openProfileStore(root: string, store?: LibSQLStore) {
   const directory = resolve(root, "data/studio");
@@ -27,14 +24,69 @@ export async function openProfileStore(root: string, store?: LibSQLStore) {
 export async function openProfiles(
   root: string, options: WorkingOptions, store?: LibSQLStore, now = Date.now,
 ): Promise<WorkingMemory> {
+  const archive = options.auto ? options.archive : undefined;
+  const mark = archive && processedMessages(archive);
   const db = await openProfileStore(root, store);
   const profiles = new WorkingProfiles(db, options.client, now, "discord", options.ttlDays);
   let closing = false;
+  let replayJob: Promise<void> | undefined;
   let queued = 0;
+  let background: AbortController | undefined;
   let tail = Promise.resolve();
   const speakers = new Map<string, { key: string; session: string }>();
 
+  async function runHistory(guilds: ReadonlyMap<string, string>, botId: string, before: number) {
+    if (!archive || closing) return;
+    const channels = new Set([...guilds.keys()].filter(id => options.channels.has(id)));
+    if (!channels.size) return;
+    let failed = 0;
+    let consecutiveFailures = 0;
+    console.log(`[memory] 開始背景整理 ${channels.size} 個頻道的歷史自述`);
+    const result = await replayArchive(archive, channels, botId, {
+      profiles, guilds, before, stopped: () => closing,
+      async process(member, turn) {
+        while (!closing) {
+          // 不占用 ChatEngine 的對話佇列。有新語音、文字對話或即時記憶工作時中止並重試同一則。
+          if (queued || !options.isIdle()) { await wait(100); continue; }
+          const controller = new AbortController();
+          background = controller;
+          const poll = setInterval(() => {
+            if (closing || queued || !options.isIdle()) controller.abort();
+          }, 40);
+          try {
+            const client = options.replayClient?.(controller.signal) ?? options.client;
+            const outcome = await profiles.turn(owner(member), turn, {
+              async complete(messages) {
+                controller.signal.throwIfAborted();
+                const reply = await client.complete(messages);
+                controller.signal.throwIfAborted();
+                return reply;
+              },
+            });
+            consecutiveFailures = 0;
+            if (outcome.status === "saved") options.changed(member);
+            return outcome.status;
+          } catch {
+            if (controller.signal.aborted) continue;
+            failed++;
+            if (++consecutiveFailures >= 5) throw new Error("多次擷取失敗");
+            return "failed";
+          } finally {
+            clearInterval(poll);
+            background = undefined;
+          }
+        }
+        return "interrupted";
+      },
+    }, count => console.log(`[memory] 已檢查歷史自述 ${count} 則`));
+    if (!closing) console.log(`[memory] 歷史整理完成｜新處理 ${result.processed} 則｜略過 ${result.stale} 則｜更新 ${result.saved} 次｜待重試 ${failed} 則`);
+  }
+
   return {
+    replay(guilds, botId, before) {
+      replayJob ??= runHistory(guilds, botId, before).finally(() => { replayJob = undefined; });
+      return replayJob;
+    },
     hasField: isField,
     async view(member) {
       const { profile, pending } = await profiles.read(owner(member));
@@ -71,10 +123,12 @@ export async function openProfiles(
       // 回覆送出前可能已有人插話又換回原作者。只沿用收訊當下的對話段落。
       const channel = event.session ?? randomUUID();
       queued++;
+      background?.abort();
       const job = tail.then(async () => {
         for (let attempt = 0; !closing && !options.isIdle() && attempt < 50; attempt++) await wait(100);
         if (closing || !options.isIdle()) return;
         const result = await profiles.turn(key, { id: event.id, text: event.text, at: event.at, channel, auto: true });
+        mark?.(event.channelId, event.id);
         if (result.status === "saved") options.changed(event);
         if (event.answer && !closing && result.status !== "stale") await profiles.turn(key, {
           id: event.id, text: event.answer, at: event.at, role: "assistant", channel,
@@ -85,7 +139,8 @@ export async function openProfiles(
     },
     async close() {
       closing = true;
-      await tail;
+      background?.abort();
+      await Promise.allSettled([tail, replayJob]);
       await db.close();
     },
   };

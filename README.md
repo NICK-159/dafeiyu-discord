@@ -68,7 +68,8 @@ cp .env.example .env
 | `DB_PATH` | SQLite 資料庫路徑（個人記憶與頻道歷史共用，以專案根目錄為基準） | `data/dafeiyu.sqlite` |
 | `MEMORY_ENABLED` | 是否啟用個人記憶（終端機與 Discord 共用） | `true` |
 | `MASTRA_WORKING_MEMORY_ENABLED` | 開啟 Discord 結構化個人記憶（需要 Mastra 與個人記憶）。[使用說明](studio/README.md#discord-個人記憶) | `true` |
-| `AUTO_MEMORY_ENABLED` | 是否背景整理個人記憶。Working Memory 只比對允許頻道中的新文字對話，舊版另有歷史回填（需同時啟用 `MEMORY_ENABLED`） | `true` |
+| `AUTO_MEMORY_ENABLED` | 是否背景整理個人記憶（需同時啟用 `MEMORY_ENABLED`） | `true` |
+| `MASTRA_MEMORY_AUTO_REPLAY` | 啟動時自動整理已同步的記憶頻道歷史。需要 Working Memory、`AUTO_MEMORY_ENABLED` 及 `ARCHIVE_ENABLED`。關閉後仍可整理即時文字對話 | `true` |
 | `AUTO_MEMORY_CONCURRENCY` | 歷史記憶背景整理時同時處理的成員數（1～8；單槽本機模型建議維持 `1`，雲端或多併發服務可調至 `2`～`4`） | `1` |
 | `MEMORY_TTL_DAYS` | `0` 為永久保存；也可填入保存天數，更新同名項目重新起算 | `0` |
 | `MEMORY_MAX_FACTS_PER_USER` | 每位使用者在單一伺服器最多可保存的個人記憶筆數（1～500；超出對話預算時優先帶入手動與最新記憶） | `50` |
@@ -592,11 +593,13 @@ npm run download:asr:qwen3
 | `npm run memory:replay` | 離線統計記憶頻道內符合自述條件的歷史訊息，包含已處理的候選。需設定 `DISCORD_CLIENT_ID` 以排除 Bot |
 | `npm run memory:replay -- --apply` | 使用現有輔助模型依發言順序重新整理歷史自述，寫入 Discord Working Memory |
 
-若要從新對話開始累積，執行重設即可。重設保留手動記憶、忘記時間、頻道歷史、日記、Studio 聊天與追蹤。啟用 Working Memory 後，重啟不會自動重播。若改回舊版 SQLite 自動擷取，進度清空後仍會重新整理歷史。
+預設在 Bot 啟動時自動整理歷史。新增頻道到 `MEMORY_CHANNELS` 後重啟即可。只處理 Bot 有權查看和讀取歷史、且本次同步成功的頻道。每次同步量受 `ARCHIVE_MAX_BACKFILL` 限制。同步後依發言先後整理，後續補抓的舊頁也能接續。只想從新對話開始累積時，在啟動前設定 `MASTRA_MEMORY_AUTO_REPLAY=false`。
 
-歷史重播需開啟 Mastra、Working Memory、記憶及自動擷取。套用時使用正式 Bot 的唯讀 Discord API 核對自身及記憶頻道所屬伺服器。只讀取本機封存的 `MEMORY_CHANNELS` 訊息，不啟動 Bot 或傳送 Discord 訊息。與即時模式不同，歷史可能包含未曾呼叫 Bot 的發言。只選擇可獨立理解的中文自述句型，略過短答、敏感內容與管理指令。模型會收到候選原文及比對所需的舊值。
+歷史包含未曾呼叫 Bot 的發言。從中選擇可獨立理解的中文自述句型，過濾短答、敏感內容與管理指令。輔助模型會收到候選原文及比對所需的舊值。依原發言時間計算有效期限，新值及手動值會受到保護。歷史整理在閒置時進行，有新對話時會中止背景推論，待閒置再試。完成後記錄訊息 ID，重啟時略過已完成項目。
 
-每位成員各頻道的進度與記憶一起保存。中斷後可再次套用，已處理的訊息與更早的補抓內容會略過。以原發言時間計算有效期限，尊重現有手動值及忘記紀錄。舊系統沒有記下刪除時間的資料仍可能從原始訊息重新擷取。
+`reset:extract` 保留手動記憶、忘記時間、頻道歷史、日記、Studio 聊天與追蹤。預設下次啟動會重新整理。舊系統沒有記下刪除時間的資料仍可能從原始訊息重新擷取。
+
+手動重播供維護使用。套用時以正式 Bot 的唯讀 Discord API 核對自身及記憶頻道所屬伺服器，從本機封存讀取訊息，更新 Working Memory 和共用進度，不啟動 Bot 或傳送訊息。
 
 `npm run reset:db` 會刪除主 SQLite 檔案及其頻道歷史，重啟後重新同步。獨立的 Discord Working Memory 和 Studio 資料庫會保留。
 

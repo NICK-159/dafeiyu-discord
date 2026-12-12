@@ -415,6 +415,7 @@ export interface AppConfig {
   memory: {
     enabled: boolean;
     autoExtract: boolean;
+    autoReplay: boolean;
     autoExtractConcurrency: number;
     ttlDays: number;
     maxFactsPerOwner: number;
@@ -1018,6 +1019,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     memory: {
       enabled: memoryEnabled,
       autoExtract: autoMemoryEnabled,
+      autoReplay: readBool(env, "MASTRA_MEMORY_AUTO_REPLAY", true),
       autoExtractConcurrency: readInt(env, "AUTO_MEMORY_CONCURRENCY", 1, 1, 8),
       ttlDays: readInt(env, "MEMORY_TTL_DAYS", 0, 0, 3650),
       maxFactsPerOwner: readInt(env, "MEMORY_MAX_FACTS_PER_USER", 50, 1, 500),

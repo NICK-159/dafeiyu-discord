@@ -45,6 +45,7 @@ export function resetExtractedMemory(dbPath: string, working?: ProfileReset, pre
       };
       result.clearedFacts = clear("facts", "WHERE source='channel'");
       result.clearedStates = clear("memory_extract_state");
+      profiles.progress += clear("working_memory_processed");
     }
     if (working) {
       const rows = db.prepare("SELECT id, workingMemory FROM wm.mastra_resources WHERE id GLOB 'discord:*'").all();
@@ -54,7 +55,7 @@ export function resetExtractedMemory(dbPath: string, working?: ProfileReset, pre
         if (typeof id !== "string" || !/^discord:[a-f0-9]{64}$/.test(id) || typeof workingMemory !== "string")
           throw new Error("個人記憶格式不符");
         const { summary, json } = working.resetProfile(workingMemory);
-        if (!Object.values(summary).some(Boolean)) continue;
+        if (json === workingMemory) continue;
         for (const key of Object.keys(profiles) as (keyof ProfileCounts)[]) profiles[key] += summary[key];
         if (!preview && update.run(json, new Date().toISOString(), id).changes !== 1)
           throw new Error("個人記憶未更新");
@@ -113,7 +114,7 @@ if (isDirectRun()) {
         const p = res.profiles;
         console.log(`${preview ? "預覽，未寫入" : "已清除"}｜舊自動記憶 ${res.clearedFacts} 筆、擷取進度 ${res.clearedStates} 筆｜` +
           `Working Memory 自動記憶 ${p.facts} 筆、待確認 ${p.pending} 筆、相關歷史 ${p.history} 筆、重播進度 ${p.progress} 筆`);
-        console.log("保留手動記憶、忘記紀錄與頻道歷史。Working Memory 不會在重啟時自動重播。");
+        console.log("保留手動記憶、忘記紀錄與頻道歷史。若已啟用歷史自動整理，下次啟動會重新整理。");
       } catch {
         console.error("重設未完成，請確認資料庫格式、Studio 套件與檔案鎖定狀態。");
         process.exitCode = 1;

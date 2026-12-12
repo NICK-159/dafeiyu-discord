@@ -958,17 +958,18 @@ async function backfillChannel(
   const channelName = "name" in channel && channel.name ? `#${channel.name}` : channelId;
 
   const me = guild?.members.me;
-  if (me && "permissionsFor" in channel && typeof channel.permissionsFor === "function") {
-    const perms = channel.permissionsFor(me);
-    if (
-      !perms?.has(PermissionFlagsBits.ViewChannel) ||
-      !perms?.has(PermissionFlagsBits.ReadMessageHistory)
-    ) {
-      console.warn(
-        `[discord] 頻道 ${channelName} 缺少「檢視頻道」或「讀取訊息歷史」權限，暫不標記同步完成（補上權限後重啟即可自動回填）`,
-      );
-      return { guildId: guild?.id ?? null, channelName };
-    }
+  if (!me || !("permissionsFor" in channel) || typeof channel.permissionsFor !== "function") {
+    return { guildId: null, channelName };
+  }
+  const perms = channel.permissionsFor(me);
+  if (
+    !perms?.has(PermissionFlagsBits.ViewChannel) ||
+    !perms?.has(PermissionFlagsBits.ReadMessageHistory)
+  ) {
+    console.warn(
+      `[discord] 頻道 ${channelName} 缺少「檢視頻道」或「讀取訊息歷史」權限，暫不標記同步完成（補上權限後重啟即可自動回填）`,
+    );
+    return { guildId: null, channelName };
   }
 
   // 階段 A：若有既有紀錄，先補齊上次關機後到現在之間的新訊息，避免離線期間漏記。
@@ -1064,6 +1065,76 @@ async function backfillChannel(
     `[discord] 頻道 ${channelName} 歷史同步完成（補新 ${caughtUp} 則、回填 ${imported} 則，資料庫共 ${store.count(channelId)} 則${reachedBeginning ? "，已達頻道開頭" : ""}）`,
   );
   return { guildId: guild?.id ?? null, channelName };
+}
+
+/** 登入後的歷史同步。只有本次確實取得讀取權限的頻道可以交由個人記憶處理。 */
+export async function syncMemoryChannels(
+  client: Client,
+  botId: string,
+  options: Pick<DiscordBotOptions, "memoryChannels" | "archiveStore" | "archiveMaxBackfill" | "workingMemory" | "autoMemory">,
+  historyBefore: number,
+): Promise<void> {
+  const store = options.archiveStore;
+  if (!store || !options.memoryChannels.size) return;
+  const autoMemory = options.autoMemory ?? null;
+  const limit = options.archiveMaxBackfill ?? DEFAULT_ARCHIVE_BACKFILL_LIMIT;
+  const synced = new Map<string, string>();
+  for (const channelId of options.memoryChannels) {
+    try {
+      const info = await backfillChannel(client, channelId, botId, store, limit);
+      if (info.guildId) synced.set(channelId, info.guildId);
+      if (autoMemory && info.guildId) {
+        const pendingAuthors = store.listAuthorsPendingExtraction(channelId, botId);
+        if (pendingAuthors.length > 0) {
+          const startStats = store.getExtractionStats(channelId, botId);
+          const startPct =
+            startStats.totalMessages > 0
+              ? ((startStats.processedMessages / startStats.totalMessages) * 100).toFixed(1)
+              : "0.0";
+          console.log(
+            `[memory] 開始從頻道 ${info.channelName} 的歷史紀錄背景整理個人記憶（目前 ${startPct}%｜待處理 ${startStats.pendingMessages} / ${startStats.totalMessages} 則｜待處理成員 ${pendingAuthors.length} 位）…`,
+          );
+          let lastLoggedKey = "";
+          const summary = await autoMemory.extractFromArchive(
+            store,
+            channelId,
+            guildMemoryScope(info.guildId),
+            botId,
+            undefined,
+            (progress) => {
+              const key = `${progress.doneMessages}/${progress.completedAuthors}`;
+              if (key === lastLoggedKey) return;
+              lastLoggedKey = key;
+              console.log(
+                `[memory] 頻道 ${info.channelName} 記憶整理進度：${progress.percent.toFixed(1)}%（${progress.doneMessages} / ${progress.totalMessages} 則｜已完成 ${progress.completedAuthors} / ${progress.totalAuthors} 位成員｜本輪新增／更新 ${progress.savedFacts} 項）`,
+              );
+            },
+          );
+          const endStats = store.getExtractionStats(channelId, botId);
+          const endPct =
+            endStats.totalMessages > 0
+              ? ((endStats.processedMessages / endStats.totalMessages) * 100).toFixed(1)
+              : "100.0";
+          console.log(
+            `[memory] 頻道 ${info.channelName} 歷史記憶整理結束：${endPct}%（本輪處理 ${summary.processedMessages} 則訊息，新增／更新 ${summary.savedFacts} 項記憶）`,
+          );
+        }
+      }
+    } catch (error) {
+      console.warn(
+        `[discord] 同步頻道 ${channelId} 歷史失敗（請確認大肥魚有該頻道的讀取訊息歷史記錄權限）：`,
+        error instanceof Error ? error.message : error,
+      );
+    }
+  }
+  // 等各頻道同步完成再按發言順序整理。同一人可跨多個允許頻道更新資料。
+  if (synced.size && options.workingMemory) {
+    try {
+      await options.workingMemory.replay(synced, botId, historyBefore);
+    } catch {
+      console.warn("[memory] 歷史整理未完成，下次啟動會接續未處理的訊息");
+    }
+  }
 }
 
 function canBotReplyInChannel(message: Message): boolean {
@@ -1454,6 +1525,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
     );
   }
 
+  const historyBefore = Date.now();
   const recentIds = new RecentIdSet();
   const cooldown = new UserCooldown(options.userCooldownMs ?? DEFAULT_USER_COOLDOWN_MS);
   const resetTimestamps = new Map<string, number>();
@@ -1561,60 +1633,9 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
       })();
     }
 
-    if (options.archiveStore && options.memoryChannels.size > 0) {
-      const store = options.archiveStore;
-      const autoMemory = options.autoMemory ?? null;
-      const limit = options.archiveMaxBackfill ?? DEFAULT_ARCHIVE_BACKFILL_LIMIT;
-      void (async () => {
-        for (const channelId of options.memoryChannels) {
-          try {
-            const info = await backfillChannel(client, channelId, ready.user.id, store, limit);
-            if (autoMemory && info.guildId) {
-              const pendingAuthors = store.listAuthorsPendingExtraction(channelId, ready.user.id);
-              if (pendingAuthors.length > 0) {
-                const startStats = store.getExtractionStats(channelId, ready.user.id);
-                const startPct =
-                  startStats.totalMessages > 0
-                    ? ((startStats.processedMessages / startStats.totalMessages) * 100).toFixed(1)
-                    : "0.0";
-                console.log(
-                  `[memory] 開始從頻道 ${info.channelName} 的歷史紀錄背景整理個人記憶（目前 ${startPct}%｜待處理 ${startStats.pendingMessages} / ${startStats.totalMessages} 則｜待處理成員 ${pendingAuthors.length} 位）…`,
-                );
-                let lastLoggedKey = "";
-                const summary = await autoMemory.extractFromArchive(
-                  store,
-                  channelId,
-                  guildMemoryScope(info.guildId),
-                  ready.user.id,
-                  undefined,
-                  (progress) => {
-                    const key = `${progress.doneMessages}/${progress.completedAuthors}`;
-                    if (key === lastLoggedKey) return;
-                    lastLoggedKey = key;
-                    console.log(
-                      `[memory] 頻道 ${info.channelName} 記憶整理進度：${progress.percent.toFixed(1)}%（${progress.doneMessages} / ${progress.totalMessages} 則｜已完成 ${progress.completedAuthors} / ${progress.totalAuthors} 位成員｜本輪新增／更新 ${progress.savedFacts} 項）`,
-                    );
-                  },
-                );
-                const endStats = store.getExtractionStats(channelId, ready.user.id);
-                const endPct =
-                  endStats.totalMessages > 0
-                    ? ((endStats.processedMessages / endStats.totalMessages) * 100).toFixed(1)
-                    : "100.0";
-                console.log(
-                  `[memory] 頻道 ${info.channelName} 歷史記憶整理結束：${endPct}%（本輪處理 ${summary.processedMessages} 則訊息，新增／更新 ${summary.savedFacts} 項記憶）`,
-                );
-              }
-            }
-          } catch (error) {
-            console.warn(
-              `[discord] 同步頻道 ${channelId} 歷史失敗（請確認大肥魚有該頻道的讀取訊息歷史記錄權限）：`,
-              error instanceof Error ? error.message : error,
-            );
-          }
-        }
-      })();
-    }
+    void syncMemoryChannels(client, ready.user.id, options, historyBefore).catch(() => {
+      console.warn("[memory] 歷史同步未完成，下次啟動會接續未處理的訊息");
+    });
   });
   client.on(Events.ShardDisconnect, (event, shardId) => {
     console.warn(`[discord] 連線中斷（shard ${shardId}，代碼 ${event.code}）`);

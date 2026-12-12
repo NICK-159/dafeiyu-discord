@@ -297,6 +297,13 @@ async function main(): Promise<void> {
       workingMemory = await openWorkingMemory(PROJECT_ROOT, {
         client: auxCompleter, channels: discordConfig.memoryChannels, auto: config.memory.autoExtract,
         ttlDays: config.memory.ttlDays, isIdle: () => engine.isIdle(),
+        archive: config.archive.enabled && config.memory.autoReplay ? db : undefined,
+        replayClient: signal => new ChatCompletionsClient(
+          createAuxiliaryLlmConfig(config.llm, config.llm.auxReasoningEffort),
+          (input, init) => pool.fetchImpl(input, {
+            ...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
+          }),
+        ),
         changed: ({ guildId, userId }) => engine.invalidateTranscripts({ memoryKey: `guild:${guildId}:${userId}` }),
       });
       console.log("[memory] 已啟用 Discord 個人 Working Memory");

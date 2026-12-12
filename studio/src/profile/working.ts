@@ -58,7 +58,7 @@ export class WorkingProfiles {
   }
 
   // owner 只由受信任的事件處理器提供。
-  async turn(owner:string, turn:Turn) {
+  async turn(owner:string, turn:Turn, client = this.client) {
     if (!owner || !turn.id || turn.id.length>200 || !clock.safeParse(turn.at).success) throw new Error("無效記憶事件");
     const key=this.key(owner);
     const {resourceId}=key;
@@ -78,7 +78,9 @@ export class WorkingProfiles {
       let status="ignored";
       const dismiss=/^略過\s+(.+)$/.exec(text)?.[1];
       const cursor = turn.replay && turn.channel ? state.replayed?.[turn.channel] : undefined;
-      if ((cursor && BigInt(id) <= BigInt(cursor)) || (turn.auto && at <= Math.max(-1,...changes.values()))) {
+      if ((cursor && BigInt(id) <= BigInt(cursor)) ||
+          (turn.replay && turn.channel && state.lastReplay?.[turn.channel] === id) ||
+          (turn.auto && at <= Math.max(-1,...changes.values()))) {
         // 排隊期間已刪除或還原的舊發言連前文都不能留下。
         return {status:"stale",profile:profile as Profile,pending:state.pending,decisions,history:state.history};
       }
@@ -133,7 +135,7 @@ export class WorkingProfiles {
       } else if (action==="show" || text==="待確認") status="show";
       else if (action!=="invalid") {
         conversation=true;
-        decisions=await decide(this.client,text,profile,id,at,changes,review,
+        decisions=await decide(client,text,profile,id,at,changes,review,
           turn.replay?[]:this.dialogue.read(context,at));
         if (changed(before,profile).length) status="saved";
         // 只待確認新鮮且允許的候選。歷史重播及已刪除項目不能再次出現在清單中。
@@ -157,9 +159,9 @@ export class WorkingProfiles {
       if (status==="saved" || status==="restored") record(state.history,before,profile,at,reason,decisions);
       state.removed=[...changes.entries()];
       // 訊息進度與該次擷取結果同一筆提交。推論拋錯時不會跳過未完成的訊息。
-      if (turn.replay && turn.channel) (state.replayed ??= {})[turn.channel] = id;
+      if (turn.replay && turn.channel) (state.lastReplay ??= {})[turn.channel] = id;
       const json=JSON.stringify(stateSchema.parse(state));
-      if ((raw || status!=="ignored" || state.replayed) && json!==raw) await this.memory.updateWorkingMemory({...key,workingMemory:json});
+      if ((raw || status!=="ignored" || state.lastReplay) && json!==raw) await this.memory.updateWorkingMemory({...key,workingMemory:json});
       if (!turn.replay && conversation) this.dialogue.add(context,"self",text,at);
       return {status,profile:profile as Profile,pending:state.pending,decisions,history:state.history};
     };

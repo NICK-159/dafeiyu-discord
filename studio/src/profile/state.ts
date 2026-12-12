@@ -4,10 +4,12 @@ import { journalEntry } from "./journal.ts";
 
 const field = z.enum(fieldNames);
 export const clock = z.number().int().nonnegative();
+const cursors = z.record(z.string().regex(/^\d{17,20}$/), z.string().regex(/^\d{17,20}$/));
 export const stateSchema = z.strictObject({
   profile:profileSchema,
-  // 頻道內已處理的 Discord 訊息 ID。手動忘記時仍保留，避免舊發言再次寫入。
-  replayed:z.record(z.string().regex(/^\d{17,20}$/),z.string().regex(/^\d{17,20}$/)).optional(),
+  // 保留舊版手動重播的上限。新版逐則記錄，另存最後一筆以防寫入進度前中斷。
+  replayed:cursors.optional(),
+  lastReplay:cursors.optional(),
   history:z.array(journalEntry).max(30).default([]),
   removed:z.array(z.tuple([field,clock])).max(fieldNames.length),
   pending:z.array(z.strictObject({
@@ -37,6 +39,7 @@ export function resetProfile(raw: string) {
   state.history = history;
   state.pending = [];
   delete state.replayed;
+  delete state.lastReplay;
   // 保留 removed，避免將曾被 /forget 或 /forget-all 清除的訊息重新匯入。
   return { summary, json: JSON.stringify(stateSchema.parse(state)) };
 }

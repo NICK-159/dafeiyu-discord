@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { formatPersonalMemoryReference } from "../core/text.js";
@@ -24,10 +25,13 @@ export interface WorkingMemory {
   manage(member: Member, op: "remember" | "forget" | "clear" | "dismiss" | "undo", key?: string, value?: string): Promise<string>;
   observe(member: Member, channelId: string): string | undefined;
   learn(event: Observation): Promise<void>;
+  replay(guilds: ReadonlyMap<string, string>, botId: string, before: number): Promise<void>;
   close(): Promise<void>;
 }
 export interface WorkingOptions {
   client: ChatCompleter;
+  archive?: DatabaseSync;
+  replayClient?(signal: AbortSignal): ChatCompleter;
   channels: ReadonlySet<string>;
   auto: boolean;
   ttlDays: number;
