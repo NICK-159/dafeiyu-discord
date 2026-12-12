@@ -1,0 +1,156 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { ChannelArchiveStore } from "../../src/memory/archive.js";
+import { MemoryStore } from "../../src/memory/memory.js";
+import { resetDiscordMemory } from "../../src/memory/db-reset.js";
+import { openProfileStore, owner } from "../bot-memory.ts";
+import { replayArchive, verifyChannels } from "../memory-replay.ts";
+import { WorkingProfiles } from "../src/profile/working.ts";
+import type { ChatCompleter } from "../../src/core/llm.js";
+
+const guildId = "111111111111111111";
+const channel = "222222222222222222";
+const bot = "333333333333333333";
+const userId = "444444444444444444";
+const second = "555555555555555555";
+const account = owner({ guildId, userId });
+const channels = new Set([channel]);
+const guilds = new Map([[channel, guildId]]);
+const id = (n: number) => String(700000000000000000n + BigInt(n));
+const client: ChatCompleter = {
+  async complete(messages) {
+    const input = JSON.parse(String(messages[1]!.content));
+    const text = input.本人本輪 ?? input.本人發言;
+    const gpu = text.match(/RTX \d{4}/)?.[0];
+    const value = gpu ?? (text.includes("游泳") ? "游泳" : "畫畫");
+    return JSON.stringify([{field:gpu ? "GPU" : "興趣",op:"ADD",value,evidence:text}]);
+  },
+};
+
+function setup(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(),"dafeiyu-maintenance-"));
+  const dbPath = join(root, "history.sqlite");
+  const file = join(root, "data/studio/discord-profiles.db");
+  const db = new DatabaseSync(dbPath);
+  t.after(async () => {
+    db.close();
+    await rm(root, { recursive:true, force:true, maxRetries:4 });
+  });
+  const archive = new ChannelArchiveStore(db);
+  const message = (seq: number, content: string, authorId = userId, channelId = channel) => ({
+    messageId:id(seq), channelId, authorId, speaker:"同名", content, createdAt:1000+seq,
+  });
+  return { root, dbPath, db, file, archive, message };
+}
+
+test("預覽不寫入，重設後保留兩庫手動值、忘記時間、歷史訊息與非 Discord 檔案", async t => {
+  const { root, dbPath, db, archive, message } = setup(t);
+  const legacy = new MemoryStore(db);
+  legacy.set("guild:"+guildId, userId, "備註", "保留", { source:"manual" });
+  legacy.set("guild:"+guildId, userId, "興趣", "舊值", { source:"channel" });
+  archive.upsertMany([message(1,"我的興趣是游泳")]);
+  archive.setExtractSeq(channel,userId,1);
+  const store = await openProfileStore(root);
+  try {
+    const profiles = new WorkingProfiles(store,client,()=>2000,"discord");
+    await replayArchive(db,channels,bot,{ profiles, guilds });
+    await profiles.turn(account,{ id:id(2), at:1002, text:"記住 興趣=閱讀" });
+    await profiles.turn(account,{ id:id(3), at:1003, text:"我的 GPU 是 RTX 4080" });
+    await profiles.turn(account,{ id:id(4), at:1004, text:"我的 GPU 是 RTX 5090" });
+    await profiles.turn(account,{ id:id(5), at:1005, text:"忘記 CPU" });
+    const state = await profiles.read(account);
+    assert.equal(state.pending.length,1);
+    assert.equal(state.profile.興趣?.length,2);
+    const lab = new WorkingProfiles(store,client,()=>2000);
+    await lab.turn(account,{ id:id(6), at:1006, text:"我的興趣是游泳" });
+  } finally { await store.close(); }
+  const preview = await resetDiscordMemory(dbPath,root,true);
+  assert.equal(preview.clearedFacts,1);
+  assert.equal(preview.clearedStates,1);
+  assert.equal(preview.profiles.facts,2);
+  assert.equal(preview.profiles.pending,1);
+  assert.equal(preview.profiles.progress,1);
+  assert.ok(preview.profiles.history>0);
+  assert.equal(legacy.list("guild:"+guildId,userId).length,2);
+  assert.deepEqual(await resetDiscordMemory(dbPath,root),preview);
+  assert.equal(archive.count(channel),1);
+  assert.deepEqual(legacy.list("guild:"+guildId,userId),[{key:"備註",value:"保留"}]);
+  assert.deepEqual((await resetDiscordMemory(dbPath,root)).profiles,{ facts:0, pending:0, progress:0, history:0 });
+  const reopened = await openProfileStore(root);
+  try {
+    const profiles = new WorkingProfiles(reopened,client,()=>2000,"discord");
+    const state = await profiles.read(account);
+    assert.deepEqual(state.profile.興趣?.map(e=>e.value),["閱讀"]);
+    assert.equal(state.profile.GPU,undefined);
+    assert.equal(state.history.length,0);
+    assert.equal(state.pending.length,0);
+    assert.equal(state.replayed,undefined);
+    assert.ok(state.removed.some(([field,at])=>field==="CPU" && at===1005));
+    assert.equal((await profiles.turn(account,{ id:id(7),at:1007,text:"還原上一筆" })).status,"unavailable");
+    const lab = new WorkingProfiles(reopened,client,()=>2000);
+    assert.equal((await lab.read(account)).profile.興趣?.[0]?.value,"游泳");
+  } finally { await reopened.close(); }
+});
+
+test("Working Memory 格式異常會回滾舊記憶和擷取進度",async t=>{
+  const {root,dbPath,file,db,archive} = setup(t);
+  const legacy = new MemoryStore(db);
+  legacy.set("guild:"+guildId,userId,"舊","保留",{source:"channel"});
+  archive.setExtractSeq(channel,userId,5);
+  const store = await openProfileStore(root);
+  try {
+    await new WorkingProfiles(store,client,()=>2000,"discord").turn(account,{id:id(1),at:1001,text:"我的興趣是游泳"});
+  } finally { await store.close(); }
+  const wm = new DatabaseSync(file);
+  wm.exec("UPDATE mastra_resources SET workingMemory='{}'");
+  wm.close();
+  await assert.rejects(resetDiscordMemory(dbPath,root));
+  assert.equal(legacy.list("guild:"+guildId,userId).length,1);
+  assert.equal(db.prepare("SELECT last_seq FROM memory_extract_state").get()?.last_seq,5);
+});
+
+test("重播按原發言順序，排除 Bot、敏感內容、指令與其他頻道，推論失敗後從該則接續",async t=>{
+  const { root, db, archive, message } = setup(t);
+  archive.upsertMany([message(8,"我的興趣是畫畫"),message(7,"我的興趣是游泳"),
+    message(6,"我的興趣是游泳",bot),message(5,"我的密碼是非常秘密"),message(4,"忘記 興趣"),
+    message(3,"我的興趣是畫畫",userId,second),message(2,"記住 GPU=錯誤"),message(1,"5090 啊")]);
+  assert.equal((await replayArchive(db,channels,bot)).candidates,2);
+  const store = await openProfileStore(root);
+  let calls = 0;
+  const profiles = new WorkingProfiles(store, {async complete(messages){
+    if (++calls===2) throw new Error("暫時中斷");
+    return client.complete(messages);
+  }},()=>2000,"discord");
+  try {
+    const run = () => replayArchive(db,channels,bot,{profiles,guilds});
+    await assert.rejects(run(),/暫時中斷/);
+    assert.equal((await profiles.read(account)).replayed?.[channel],id(7));
+    assert.deepEqual(await run(),{candidates:2,processed:1,stale:1,saved:1});
+    assert.deepEqual((await profiles.read(account)).profile.興趣?.map(e=>e.value),["游泳","畫畫"]);
+    assert.equal((await run()).stale,2);
+    assert.equal(calls,3);
+    await profiles.turn(account,{id:id(9),text:"忘記 興趣",at:1009});
+  } finally { await store.close(); }
+  await resetDiscordMemory(":memory:",root);
+  const reopened = await openProfileStore(root);
+  try {
+    const profiles = new WorkingProfiles(reopened,client,()=>2000,"discord");
+    assert.equal((await replayArchive(db,channels,bot,{profiles,guilds})).stale,2);
+    assert.deepEqual((await profiles.read(account)).profile,{});
+  } finally { await reopened.close(); }
+});
+
+test("只信任正式 Bot 回傳的伺服器對照，不接受私訊或頻道錯置", async () => {
+  const verify = (isBot:boolean,record:unknown) => verifyChannels(channels, async route =>
+    route==="/users/@me" ? {id:bot,bot:isBot} : record);
+  const valid = {id:channel,guild_id:guildId};
+  assert.deepEqual(await verify(true,valid),{botId:bot,guilds});
+  await assert.rejects(verify(false,valid));
+  await assert.rejects(verify(true,{id:channel}));
+  await assert.rejects(verify(true,{...valid,id:second}));
+});

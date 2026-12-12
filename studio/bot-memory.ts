@@ -9,20 +9,25 @@ import { fieldNames, isField, valueSchema } from "./src/profile/schema.ts";
 import { WorkingProfiles } from "./src/profile/working.ts";
 
 function valid(id: string) { return /^\d{17,20}$/.test(id); }
-function owner(member: Member) {
+export function owner(member: Member) {
   if (!valid(member.guildId) || !valid(member.userId)) throw new Error("缺少 Discord 成員身分");
   return member.guildId + ":" + member.userId;
 }
 
-export async function openProfiles(
-  root: string, options: WorkingOptions, store?: LibSQLStore, now = Date.now,
-): Promise<WorkingMemory> {
+export async function openProfileStore(root: string, store?: LibSQLStore) {
   const directory = resolve(root, "data/studio");
   if (!store) mkdirSync(directory, { recursive: true });
   const db = store ?? new LibSQLStore({
     id: "discord-profiles", url: pathToFileURL(resolve(directory, "discord-profiles.db")).href,
   });
   try { await db.init(); } catch (error) { await db.close(); throw error; }
+  return db;
+}
+
+export async function openProfiles(
+  root: string, options: WorkingOptions, store?: LibSQLStore, now = Date.now,
+): Promise<WorkingMemory> {
+  const db = await openProfileStore(root, store);
   const profiles = new WorkingProfiles(db, options.client, now, "discord", options.ttlDays);
   let closing = false;
   let queued = 0;

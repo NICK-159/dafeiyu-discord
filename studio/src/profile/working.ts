@@ -1,26 +1,15 @@
 import { createHash } from "node:crypto";
 import { Memory } from "@mastra/memory";
 import type { LibSQLStore } from "@mastra/libsql";
-import { z } from "zod";
 import type { ChatCompleter } from "../../../src/core/llm.js";
-import { apply, isField, fieldNames, parseAction, profileSchema, valueSchema, type Profile } from "./schema.ts";
+import { apply, isField, fieldNames, parseAction, type Profile } from "./schema.ts";
 import { explicitForget } from "./extract.ts";
 import { decide, type Decision } from "./decide.ts";
 import { Dialogue } from "./dialogue.ts";
-import { journalEntry, record, purge, restore, changed } from "./journal.ts";
+import { record, purge, restore, changed } from "./journal.ts";
 import type { Review } from "./update.ts";
+import { clock, stateSchema, type State } from "./state.ts";
 
-const field = z.enum(fieldNames);
-const clock = z.number().int().nonnegative();
-const stateSchema = z.strictObject({
-  profile:profileSchema,
-  history:z.array(journalEntry).max(30).default([]),
-  removed:z.array(z.tuple([field,clock])).max(fieldNames.length),
-  pending:z.array(z.strictObject({
-    field, value:valueSchema, reason:z.enum(["unclear","conflict"]), at:clock,
-  })).max(12),
-});
-type State=z.infer<typeof stateSchema>;
 type Turn={id:string; text:string; at:number; channel?:string; clear?:boolean; auto?:boolean; replay?:boolean; role?:"self"|"assistant"|"other"};
 
 // 正式 Bot 與評測使用不同資料庫及資源前綴。每次以一筆資源同時提交檔案、刪除時間及待確認項目。
@@ -88,7 +77,8 @@ export class WorkingProfiles {
       let reason:"自動"|"手動"|"還原"="自動";
       let status="ignored";
       const dismiss=/^略過\s+(.+)$/.exec(text)?.[1];
-      if (turn.auto && at <= Math.max(-1,...changes.values())) {
+      const cursor = turn.replay && turn.channel ? state.replayed?.[turn.channel] : undefined;
+      if ((cursor && BigInt(id) <= BigInt(cursor)) || (turn.auto && at <= Math.max(-1,...changes.values()))) {
         // 排隊期間已刪除或還原的舊發言連前文都不能留下。
         return {status:"stale",profile:profile as Profile,pending:state.pending,decisions,history:state.history};
       }
@@ -166,8 +156,10 @@ export class WorkingProfiles {
       }
       if (status==="saved" || status==="restored") record(state.history,before,profile,at,reason,decisions);
       state.removed=[...changes.entries()];
+      // 訊息進度與該次擷取結果同一筆提交。推論拋錯時不會跳過未完成的訊息。
+      if (turn.replay && turn.channel) (state.replayed ??= {})[turn.channel] = id;
       const json=JSON.stringify(stateSchema.parse(state));
-      if ((raw || status!=="ignored") && json!==raw) await this.memory.updateWorkingMemory({...key,workingMemory:json});
+      if ((raw || status!=="ignored" || state.replayed) && json!==raw) await this.memory.updateWorkingMemory({...key,workingMemory:json});
       if (!turn.replay && conversation) this.dialogue.add(context,"self",text,at);
       return {status,profile:profile as Profile,pending:state.pending,decisions,history:state.history};
     };

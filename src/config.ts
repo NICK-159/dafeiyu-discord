@@ -873,6 +873,11 @@ function loadVtsConfig(env: Env): VtsConfig {
   };
 }
 
+export function resolveDatabasePath(env: Env = process.env): string {
+  const raw = env.DB_PATH?.trim() || "data/dafeiyu.sqlite";
+  return raw === ":memory:" ? raw : resolvePersonaPath(raw);
+}
+
 export function loadAppConfig(env: Env = process.env): AppConfig {
   const memoryEnabled = readBool(env, "MEMORY_ENABLED", true);
   const autoMemoryEnabled = readBool(env, "AUTO_MEMORY_ENABLED", true);
@@ -907,8 +912,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     );
   }
 
-  const rawDbPath = env.DB_PATH?.trim() || "data/dafeiyu.sqlite";
-  const dbPath = rawDbPath === ":memory:" ? ":memory:" : resolvePersonaPath(rawDbPath);
+  const dbPath = resolveDatabasePath(env);
   const tools = loadToolsConfig(env);
   const vision: VisionConfig = {
     enabled: readBool(env, "VISION_ENABLED", false),
