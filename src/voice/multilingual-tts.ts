@@ -537,6 +537,35 @@ export interface TaggedSpokenSentence {
   emotion?: string;
 }
 
+/** 回傳首段結束的 UTF-16 位置。只依已收到的前綴決定，避免後文改變已播放的切點。 */
+export function firstSpeechBreak(text: string): number {
+  let count = 0;
+  let previousPause = 0;
+  let language = "";
+  for (const match of text.matchAll(/\[[^\]\n]*\]|./gsu)) {
+    const token = match[0];
+    const end = match.index + token.length;
+    if (token.startsWith("[")) {
+      const tag = /^\[(\/?)(zh|ja|en)\]$/i.exec(token);
+      if (tag) language = tag[1] ? "" : tag[2]!;
+      else if (/^\[(?:tone:[^\]]*|\/tone)\]$/i.test(token)) {
+        if (!language && count >= 6) return match.index;
+      } else return 0;
+      continue;
+    }
+    if (/[。！？!?\n]/u.test(token)) return end;
+    if (/[\p{L}\p{N}]/u.test(token)) count++;
+    if (language) continue;
+    if (token === "～" && count >= 6) return end;
+    if (/[，；;]/u.test(token)) {
+      if (count >= 12) return end;
+      if (count >= 8) previousPause = end;
+    }
+    if (count >= 24 && previousPause) return previousPause;
+  }
+  return 0;
+}
+
 /** 分句期間暫時代替語氣標記的私用區字元（不會出現在任何輸出）。 */
 const EMOTION_MARK_OPEN = "\u{E000}";
 const EMOTION_MARK_CLOSE = "\u{E001}";

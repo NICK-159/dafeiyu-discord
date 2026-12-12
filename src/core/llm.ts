@@ -81,6 +81,7 @@ async function readStream(response: Response, stream: ReplyStream) {
   let buffer = "", content = "";
   let usage: unknown;
   let finished = false;
+  let nextPauseCheck = 24;
   const calls = new Map<number, { id: string; type: string; function: { name: string; arguments: string } }>();
   try {
     outer: while (true) {
@@ -109,7 +110,10 @@ async function readStream(response: Response, stream: ReplyStream) {
         }
         if (typeof delta?.content === "string") {
           content += delta.content;
-          if (!calls.size && /[。！？!?\n]/u.test(delta.content) && !/\[(?:think|thought)\]/i.test(content)) {
+          const boundary = /[。！？!?\n，；;～\]]/u.test(delta.content);
+          const recheck = content.length >= nextPauseCheck && /[，；;]/u.test(content);
+          if (recheck) nextPauseCheck = content.length + 6;
+          if (!calls.size && (boundary || recheck) && !/\[(?:think|thought)\]/i.test(content)) {
             const clean = stripReasoning(content);
             if (clean) stream.preview(clean);
           }

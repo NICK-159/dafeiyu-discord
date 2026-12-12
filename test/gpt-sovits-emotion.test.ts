@@ -32,6 +32,7 @@ import {
   SPEECH_LANG_TAG_PROMPT_SECTION,
   buildSpeechEmotionPromptSection,
   segmentMultilingualTts,
+  firstSpeechBreak,
   splitTaggedSpeechSentences,
 } from "../src/voice/multilingual-tts.js";
 import {
@@ -773,6 +774,31 @@ async function runVoiceTurn(tts: TtsProvider, formatted: string, cleanAnswer: st
   await pipeline.handleSpeechSegment(segment);
   return result;
 }
+
+test("首段只選自然停頓，略過短開場及語系標記內的逗號", () => {
+  for (const [head, tail] of [
+    ["我正在深海裡泡著看大家打遊戲聊天啊，", "放鬆中～你有什麼想跟我聊的嗎？"],
+    ["我的話，現在就泡在水裡發呆、搖尾巴，", "偶爾點個頭聽你們聊天這樣～要我表演點別的嗎？"],
+    ["好呀，那我先歪個頭再點個頭～", "這樣夠有誠意了吧？"],
+    ["嗨嗨，又見面啦～", ""],
+    ["今天想一起玩遊戲", "[tone:害羞]可以嗎？"],
+    ["[ja]こんにちは、今日はいい天気ですね，そうですね[/ja]。", "嗯。"],
+    ["今天在深海裡面游泳，", "看看大家今天在遊戲裡面做了什麼事情。"],
+  ]) assert.equal(firstSpeechBreak(head + tail), head.length);
+  assert.equal(firstSpeechBreak("[tone:生氣]我的話，"), 0);
+});
+
+test("逗號首播後保留後半段、情緒延續與切換", async () => {
+  const { provider, calls } = makeProvider(sampleEmotions());
+  const head = "[tone:生氣]我正在深海裡泡著看大家打遊戲聊天啊，";
+  const text = head + "放鬆中～你想聊什麼？[tone:害羞]說吧。";
+  await runVoiceTurn(provider, text, text.replace(/\[.*?\]/g, ""), [head, text]);
+  assert.deepEqual(calls.map(c => [c.text, c.emotion]), [
+    ["我正在深海裡泡著看大家打遊戲聊天啊，", "生氣"],
+    ["放鬆中～你想聊什麼？", "生氣"], ["說吧。", "害羞"],
+  ]);
+  await provider.close();
+});
 
 test("首句開播時插話會丟棄後續的語氣與內容", async () => {
   const { provider, calls } = makeProvider(sampleEmotions());

@@ -404,6 +404,19 @@ test("語音串流組回跨批工具參數，不把工具文字傳給 TTS", asyn
   if (result.type === "tool_calls") assert.equal(result.toolCalls[0]?.arguments, '{"q":"abc"}');
 });
 
+test("串流在長子句逗號抵達時就交出首段", async () => {
+  const head = "我正在深海裡泡著看大家打遊戲聊天啊，";
+  const parts = [head, "放鬆中～", "你想聊什麼？"];
+  const client = new ChatCompletionsClient(clientConfig, async () => new Response(
+    parts.map(content => "data: " + JSON.stringify({choices: [{delta: {content}}]}) + "\n\n").join("") + "data: [DONE]\n\n",
+    {headers: {"content-type": "text/event-stream"}},
+  ));
+  const previews: string[] = [];
+  const result = await client.completeDetailed([], {signal: new AbortController().signal, preview: s => previews.push(s)});
+  assert.equal(previews[0], head);
+  assert.equal(result.content, parts.join(""));
+});
+
 test("語音 SSE 支援跨位元組、情緒標記及快取統計，不朗讀推理", async () => {
   const preview: string[] = [];
   const client = new ChatCompletionsClient(clientConfig, async (_, init) => {

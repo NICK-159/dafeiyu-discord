@@ -5,6 +5,7 @@ import type { OverlayUpdate } from "../live2d/overlay.js";
 import {
   SPEECH_LANG_TAG_PROMPT_SECTION,
   buildSpeechEmotionPromptSection,
+  firstSpeechBreak,
   splitTaggedSpeechSentences,
   type TaggedSpokenSentence,
 } from "./multilingual-tts.js";
@@ -660,12 +661,12 @@ export class VoiceChatPipeline {
     let taggedAnswer: string | undefined;
     const synthOptions = (sentence: TaggedSpokenSentence): { signal: AbortSignal; emotion?: string } =>
       sentence.emotion ? { signal, emotion: sentence.emotion } : { signal };
-    let early: { sentence: TaggedSpokenSentence; playback: Promise<boolean>; ready: number; start: number } | undefined;
+    let early: { prefix: string; sentence: TaggedSpokenSentence; playback: Promise<boolean>; ready: number; start: number } | undefined;
     const preview = (text: string) => {
       if (!tts || early || signal.aborted) return;
-      const boundary = text.search(/[。！？!?]/u);
-      if (boundary < 0) return;
-      const prefix = text.slice(0, boundary + 1);
+      const boundary = firstSpeechBreak(text);
+      if (!boundary) return;
+      const prefix = text.slice(0, boundary);
       // 只提前播放能確定標記已完整的第一句，其他控制指令交由完整回覆處理。
       const plain = prefix.replace(/\[(?:tone:[^\]]*|\/tone|\/?(?:zh|ja|en))\]/gi, "");
       if (/[\[\]［］<>]|https?:|\x60/u.test(plain)) return;
@@ -682,7 +683,7 @@ export class VoiceChatPipeline {
         });
         return voice.playPcmAndWait(guildId, pcm, signal);
       });
-      early = { sentence, playback, ready: 0, start };
+      early = { prefix, sentence, playback, ready: 0, start };
       void playback.catch(() => undefined);
     };
     try {
@@ -776,8 +777,13 @@ export class VoiceChatPipeline {
 
     // 本機多語 TTS（fish-rvc、gpt-sovits）推論時間與句長近似線性相關，縮短單句切分上限以壓低首音等待時間，並保留語系標記給 TTS
     // 語氣標記在這裡解析成每一句的 emotion 並從文字剝除；沒有宣告情緒的 Provider 拿到的句子不會帶 emotion。
+    const tagged = taggedAnswer ?? answer;
+    // 只在已送交合成的首段後補分界，整段一起解析以延續語氣，後文保留原有句數額度。
+    const split = early && tagged.startsWith(early.prefix) && !/[。！？!?\n]$/u.test(early.prefix)
+      ? early.prefix.length : 0;
+    const spoken = split ? tagged.slice(0, split) + "\n" + tagged.slice(split) : tagged;
     const spokenSentences: TaggedSpokenSentence[] = useTaggedReply
-      ? splitTaggedSpeechSentences(taggedAnswer ?? answer, 45, speechEmotions).slice(0, MAX_SPOKEN_SENTENCES)
+      ? splitTaggedSpeechSentences(spoken, 45, speechEmotions).slice(0, MAX_SPOKEN_SENTENCES + (split ? 1 : 0))
       : splitSpeechSentences(answer, 90)
           .slice(0, MAX_SPOKEN_SENTENCES)
           .map((s) => ({ displayText: s, ttsInput: s }));
