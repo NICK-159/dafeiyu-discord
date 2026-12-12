@@ -9,6 +9,7 @@ export type Lookup = {
   value?: string;
   preview?: boolean;
   fast?: boolean;
+  author?: string;
 };
 
 export function parseLookup(raw: string): Lookup | null {
@@ -55,6 +56,8 @@ export function readerServer(key: string, read: (lookup: Lookup) => Promise<unkn
     const lookup = parseLookup(req.url ?? "");
     if (!lookup) return reply(400, { error: "invalid_lookup" });
     if (lookup.kind === "conversation" && req.headers["x-threads-preview"] === "post") lookup.fast = true;
+    const author = req.headers["x-threads-author"];
+    if (lookup.fast && typeof author === "string" && userPattern.test(author)) lookup.author = author;
     if (busy) return reply(429, { error: "busy" });
     busy = true;
     try {

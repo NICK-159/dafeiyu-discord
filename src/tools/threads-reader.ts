@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { ThreadsCache } from "./threads-cache.js";
 import { importReaderTimings, timed } from "../threads-timing.js";
 import { truncateToTokens } from "../core/text.js";
 import type { AgentTool } from "./tools.js";
@@ -19,6 +21,10 @@ const actions = {
 } as const;
 
 export function readerTools(config: ReaderConfig, request: typeof fetch = fetch, describe?: (jpeg: string) => Promise<string>): AgentTool[] {
+  const failedVision = "畫面辨識失敗，僅依文字回答。";
+  const posts = new ThreadsCache<string | undefined>("post-cache", 30_000, Date.now,
+    result => !!result && !result.includes(failedVision));
+  const summaries = new ThreadsCache<string>("vision-cache", 30 * 60_000);
   return Object.entries(actions).map(([action, [field, description]]) => {
     const name = "threads_" + action;
     return {
@@ -36,7 +42,7 @@ export function readerTools(config: ReaderConfig, request: typeof fetch = fetch,
           },
         },
       },
-      async execute(args) {
+      async execute(args, options) {
         const val = field ? args[field] : "";
         if (
           typeof val !== "string" ||
@@ -54,10 +60,12 @@ export function readerTools(config: ReaderConfig, request: typeof fetch = fetch,
               : field === "username"
                 ? "users/" + val + (action === "posts" ? "/posts" : "")
                 : "trending";
-        try {
+        const author = options?.author;
+        const load = async () => {
           const started = performance.now();
           const res = await timed("reader-http", () => request(config.url + "/threads/" + route, {
-            headers: { Authorization: "Bearer " + config.key, ...(action === "post" ? { "X-Threads-Preview": "post" } : {}) },
+            headers: { Authorization: "Bearer " + config.key, ...(action === "post" ? { "X-Threads-Preview": "post" } : {}),
+              ...(action === "post" && author && userPattern.test(author) ? { "X-Threads-Author": author } : {}) },
             redirect: "error",
             signal: AbortSignal.timeout(action === "post" ? 46000 : 30000),
           }));
@@ -70,10 +78,11 @@ export function readerTools(config: ReaderConfig, request: typeof fetch = fetch,
                 const jpeg = root.storyboard;
                 let media = root.mediaNote;
                 if (describe && typeof jpeg === "string" && jpeg.length < 600000 && jpeg.startsWith("/9j/")) {
-                  const summary = await timed("vision", () => describe(jpeg)).catch(() => "");
+                  const hash = createHash("sha256").update(jpeg).digest("hex");
+                  const summary = await summaries.read(hash, () => timed("vision", () => describe(jpeg))).catch(() => "");
                   media = summary.trim()
                     ? "影片六格抽樣（無音訊，描述可能有誤）" + truncateToTokens(summary.trim(), 110)
-                    : "畫面辨識失敗，僅依文字回答。";
+                    : failedVision;
                 }
                 // Discord 單次工具結果僅有 480 tokens，先保留空間給留言。
                 const replies = comments.slice(0, 10).map(({ username, text, groupId, level }) => {
@@ -97,6 +106,11 @@ export function readerTools(config: ReaderConfig, request: typeof fetch = fetch,
               );
             }
           }
+          return undefined;
+        };
+        try {
+          const result = action === "post" ? await posts.read(val, load, options?.refresh) : await load();
+          if (result) return result;
         } catch {
           /* 避免外部錯誤進入模型 */
         }

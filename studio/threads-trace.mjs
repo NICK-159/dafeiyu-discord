@@ -29,7 +29,7 @@ export async function tracePrefetch(parent, run) {
       const full = fallback && emit(http ?? parent, fallback);
       for (const entry of entries) {
         if (entry === reader || entry === fallback) continue;
-        const external = ["vision", "share-redirect"].includes(entry.stage);
+        const external = ["vision", "share-redirect", "post-cache", "vision-cache", "share-cache", "coalesced"].includes(entry.stage);
         const base = external ? parent : full && entry.offset >= fallback.offset ? full : http ?? parent;
         emit(base, entry).end({ output: { ms: entry.ms } });
       }

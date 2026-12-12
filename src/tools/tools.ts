@@ -13,7 +13,7 @@ import {
 export interface AgentTool {
   readonly name: string;
   readonly definition: ToolDefinition;
-  execute(args: Record<string, unknown>): Promise<string>;
+  execute(args: Record<string, unknown>, options?: { author?: string | undefined; refresh: boolean }): Promise<string>;
 }
 
 /** 管理所有可供模型呼叫的工具；執行失敗時回傳安全提示而非中斷對話。 */

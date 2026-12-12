@@ -1,3 +1,4 @@
+import { ThreadsCache } from "./threads-cache.js";
 import { timed } from "../threads-timing.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -59,6 +60,9 @@ export const threadsActions = [
   "trending",
 ] as const;
 
+type Share = { id: string; author?: string | undefined };
+const sharesByReader = new WeakMap<AgentTool, ThreadsCache<Share | undefined>>();
+
 export async function resolveShare(code: string, request: typeof fetch = fetch) {
   if (!/^[\w-]{1,48}$/.test(code)) return;
   const origin = "https://www.threads.com";
@@ -69,7 +73,8 @@ export async function resolveShare(code: string, request: typeof fetch = fetch) 
     if (!location || res.status < 300 || res.status >= 400) return;
     const target = new URL(location, origin);
     if (target.origin !== origin || target.username || target.password) return;
-    return /^\/(?:@[\w.]+\/post|t)\/([\w-]{1,48})\/?$/.exec(target.pathname)?.[1];
+    const match = /^\/(?:@([\w.]{1,30})\/post|t)\/([\w-]{1,48})\/?$/.exec(target.pathname);
+    if (match) return { id: match[2]!, author: match[1] };
   } catch { return; }
 }
 
@@ -100,14 +105,23 @@ export function threadsTool(available: readonly AgentTool[], currentText = "", r
       },
     },
     async execute(args) {
+      let author: string | undefined;
+      const refresh = /最新|重新|刷新|更新留言|再查一次|refresh/i.test(currentText);
       if (handlers.has("post") && typeof args.value === "string" &&
           ["search", "post", "original", "conversation", "replies"].includes(String(args.action))) {
         const shares = currentText.matchAll(/(?:^|[^\w./-])https?:\/\/(?:www\.)?threads\.(?:com|net)\/share\/([\w-]{1,48})(?=[/?#\s>)，。]|$)/giu);
         for (const [raw, code] of shares) {
           if (!code || (args.value !== code && args.value.replace(/[?#].*$/, "").replace(/\/$/, "") !== raw.slice(raw.indexOf("http")))) continue;
-          const id = await timed("share-redirect", () => resolveShare(code, request));
-          if (!id) return "目前無法解析分享連結，請提供原貼文網址。";
-          args = { ...args, action: args.action === "search" ? "post" : args.action, value: id };
+          const reader = handlers.get("post")!;
+          let cache = sharesByReader.get(reader);
+          if (!cache) {
+            cache = new ThreadsCache("share-cache", 30 * 60_000);
+            sharesByReader.set(reader, cache);
+          }
+          const target = await cache.read(code, () => timed("share-redirect", () => resolveShare(code, request)), refresh);
+          if (!target) return "目前無法解析分享連結，請提供原貼文網址。";
+          author = target.author;
+          args = { ...args, action: args.action === "search" ? "post" : args.action, value: target.id };
           break;
         }
       }
@@ -121,7 +135,11 @@ export function threadsTool(available: readonly AgentTool[], currentText = "", r
           : args.value !== undefined && args.value !== ""
       )
         return "請確認查詢參數。";
-      return tool.execute(field ? { [field]: args.value } : {});
+      if (args.action === "post" && !author) {
+        const links = currentText.matchAll(/(?:^|[^\w./-])https?:\/\/(?:www\.)?threads\.(?:com|net)\/@([\w.]{1,30})\/post\/([\w-]{1,48})(?=[/?#\s>)，。]|$)/giu);
+        for (const link of links) if (link[2] === args.value) { author = link[1]; break; }
+      }
+      return tool.execute(field ? { [field]: args.value } : {}, { author, refresh });
     },
   };
 }

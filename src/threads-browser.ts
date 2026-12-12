@@ -300,7 +300,9 @@ export async function readThreads(lookup: Lookup): Promise<unknown[]> {
     ),
   );
   if (lookup.fast && lookup.kind === "conversation" && lookup.value) {
-    const rows = await fastRead(lookup, env).catch(() => []);
+    // 僅替換首次公開導覽的路徑，保留短碼驗證。帳號改名或取得失敗仍以原路徑回退。
+    const direct = lookup.author ? { ...lookup, path: "/@" + lookup.author + "/post/" + lookup.value } : lookup;
+    const rows = await fastRead(direct, env).catch(() => []);
     if (rows.length) return rows;
   }
   return timed("fallback", () => fullRead(lookup, profile, env));

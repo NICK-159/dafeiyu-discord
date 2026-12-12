@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 const stages = [
   "share-redirect", "reader-http", "browser-launch", "browser-context", "page-setup",
   "redirect", "response-wait", "html-body", "parse", "fallback", "media-scan",
-  "video-download", "frames", "vision", "cleanup",
+  "video-download", "frames", "vision", "cleanup", "post-cache", "vision-cache", "share-cache", "coalesced",
 ] as const;
 type Stage = typeof stages[number];
 export type Timing = { stage: Stage; offset: number; ms: number };
