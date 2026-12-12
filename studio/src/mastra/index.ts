@@ -5,6 +5,7 @@ import { PersonalMemory, profileProcessor } from "../profile/memory.js";
 import { execFileSync } from "node:child_process";
 import { parse } from "dotenv";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import { openTraces, studioStorage } from "../../trace-storage.mjs";
 import { Mastra } from "@mastra/core";
 import { ensureLocalReader } from "../../../src/threads-start.js";
 import { FishAgent, threadsIntegration } from "../threads.js";
@@ -58,6 +59,8 @@ const profiles = new PersonalMemory(new LibSQLStore({
 }));
 const settingsPath = resolve(checkout, ".env");
 const localEnv = existsSync(settingsPath) ? parse(readFileSync(settingsPath)) : {};
+const sharedStorage = (localEnv.MASTRA_BOT_ENABLED ?? env.MASTRA_BOT_ENABLED)?.trim() === "false"
+  ? storage : await studioStorage(storage, openTraces(checkout));
 const threads = threadsIntegration(checkout, { ...env, ...localEnv });
 await ensureLocalReader(checkout, threads?.config);
 const fish = new FishAgent({
@@ -76,7 +79,7 @@ const fish = new FishAgent({
 export const mastra = new Mastra({
   agents: { dafeiyu: fish },
   tools: { clock },
-  storage,
+  storage: sharedStorage,
   server: { host: "127.0.0.1", port: Number(process.env.DAFEIYU_STUDIO_PORT || 4111) },
   observability: new Observability({
     configs: { local: { serviceName: "dafeiyu", exporters: [new MastraStorageExporter()], spanOutputProcessors: [new SensitiveDataFilter()] } },

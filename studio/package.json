@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "eval:bot": "node --import tsx eval/bot-turns.ts",
     "eval:timing": "node --disable-warning=ExperimentalWarning --import tsx eval/timing.ts",
     "eval:profile": "node --disable-warning=ExperimentalWarning --import tsx eval/run.ts",
     "test": "node --import tsx --test test/*.test.ts",
@@ -10,6 +11,9 @@
     "zh": "node zh-tw.mjs",
     "restore": "node zh-tw.mjs --restore",
     "dev": "mastra dev"
+  },
+  "devDependencies": {
+    "@mastra/server": "^1.89.0"
   },
   "dependencies": {
     "@ai-sdk/openai-compatible": "^2.0.96",

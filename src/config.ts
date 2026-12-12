@@ -405,6 +405,7 @@ export interface AppConfig {
   historyMaxMessages: number;
   /** 是否採用利於 LLM 端點對話快取的「逐字稿追加」版面（false 完全回到舊順序）。 */
   promptCacheLayout: boolean;
+  mastraBot: boolean;
   queueMaxPending: number;
   convertToTraditional: boolean;
   budgetPercentages: BudgetPercentages;
@@ -1000,6 +1001,7 @@ export function loadAppConfig(env: Env = process.env): AppConfig {
     },
     personaPath: resolvePersonaPath(env.PERSONA_PATH?.trim() || DEFAULT_PERSONA_PATH),
     historyMaxMessages: readInt(env, "HISTORY_MAX_MESSAGES", 16, 1, 100),
+    mastraBot: readBool(env, "MASTRA_BOT_ENABLED", true),
     promptCacheLayout: readBool(env, "PROMPT_CACHE_LAYOUT", true),
     queueMaxPending: readInt(env, "QUEUE_MAX_PENDING", 8, 1, 100),
     convertToTraditional,

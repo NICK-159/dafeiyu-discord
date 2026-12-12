@@ -55,6 +55,7 @@ export type LlmMessage =
 
 /** 端點回報的單次請求 token 用量（usage.prompt_tokens／completion_tokens）。 */
 export interface LlmTokenUsage {
+  cachedTokens?: number;
   promptTokens: number;
   /** 含思考鏈在內的輸出 token；端點未回報時為 undefined。 */
   completionTokens?: number | undefined;
@@ -363,6 +364,7 @@ function toTokenUsage(payload: unknown): LlmTokenUsage | undefined {
   if (!usage) return undefined;
   return {
     promptTokens: usage.promptTokens,
+    ...(usage.cachedTokens !== undefined ? { cachedTokens: usage.cachedTokens } : {}),
     ...(usage.completionTokens !== undefined ? { completionTokens: usage.completionTokens } : {}),
   };
 }

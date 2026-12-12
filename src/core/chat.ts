@@ -16,6 +16,7 @@ import {
   normalizeVoiceLanguageTags,
   truncateToTokens,
 } from "./text.js";
+import { directTurns, type TurnInfo, type TurnRunner, type PendingTools } from "./turn-runner.js";
 import type { ToolRegistry } from "../tools/tools.js";
 import type { ImageInput } from "./vision.js";
 
@@ -267,9 +268,17 @@ export interface Replier {
   getTranscriptEpoch?(): number;
 }
 
+interface TurnResult {
+  content: string;
+  sent: readonly LlmMessage[];
+  usage: LlmTokenUsage | undefined;
+  toolsSent: boolean;
+}
+
 export interface ChatEngineOptions {
   persona: string;
   completer: ChatCompleter;
+  turns?: TurnRunner;
   contextTokens: number;
   maxOutputTokens: number;
   historyMaxMessages: number;
@@ -421,6 +430,7 @@ interface BuiltPrompt {
 export class ChatEngine implements Replier {
   private readonly persona: string;
   private readonly completer: ChatCompleter;
+  private readonly turns: TurnRunner;
   private readonly queue: SerialQueue;
   private readonly histories: ChannelHistories;
   private readonly historyMaxMessages: number;
@@ -455,6 +465,7 @@ export class ChatEngine implements Replier {
   constructor(options: ChatEngineOptions) {
     this.persona = options.persona;
     this.completer = options.completer;
+    this.turns = options.turns ?? directTurns;
     this.queue = new SerialQueue(options.queueMaxPending);
     this.histories = new ChannelHistories(options.historyMaxMessages, options.maxChannels);
     this.historyMaxMessages = options.historyMaxMessages;
@@ -526,7 +537,12 @@ export class ChatEngine implements Replier {
         }
       }
       const normalizeVoice = (text: string) => channelId.startsWith("voice:") ? normalizeVoiceLanguageTags(text) : text;
-      const { content: rawAnswer, sent, usage, toolsSent } = await this.completeTurn(built.messages, tools, context?.stream && {
+      const { content: rawAnswer, sent, usage, toolsSent } = await this.completeTurn({
+        source: channelId.startsWith("voice:") ? "voice" : "text",
+        layout: built.layout?.mode ?? "legacy",
+        streaming: Boolean(context?.stream),
+        tools: tools?.size ?? 0,
+      }, built.messages, tools, context?.stream && {
         signal: context.stream.signal,
         preview: raw => {
           if (context.stream!.signal.aborted) return;
@@ -620,30 +636,62 @@ export class ChatEngine implements Replier {
    * usage 為最後一次請求的端點用量（未回報時 undefined）；toolsSent 表示那次請求是否附帶工具定義。
    * 工具輪數用完時，messages 末尾會多一則 TOOL_BUDGET_EXHAUSTED_NOTICE（與版面設定無關）。
    */
-  private async completeTurn(initialMessages: LlmMessage[], tools: ToolRegistry | undefined, stream?: ReplyStream): Promise<{
-    content: string;
-    sent: readonly LlmMessage[];
-    usage: LlmTokenUsage | undefined;
-    toolsSent: boolean;
-  }> {
+  private async completeTurn(
+    info: TurnInfo,
+    initialMessages: LlmMessage[],
+    tools?: ToolRegistry,
+    stream?: ReplyStream,
+  ): Promise<TurnResult> {
+    const messages = [...initialMessages];
+    let result: TurnResult | undefined;
+    let round = 0;
+    const last = messages.at(-1)?.content;
+    const input = Array.isArray(last) ? last.map(part => part.type === "text" ? part.text : "").join("") : last;
+    const content = await this.turns.run({
+      info,
+      instructions: messages[0]?.role === "system" ? messages[0].content : this.persona,
+      input: input || "（圖片）",
+      toolNames: tools?.names ?? [],
+      maxSteps: this.maxToolRounds + 1,
+      signal: stream?.signal,
+      infer: async (results) => {
+        stream?.signal.throwIfAborted();
+        if (result || round > this.maxToolRounds) throw new Error("對話流程已結束");
+        const previous = messages.at(-1);
+        const calls = previous?.role === "assistant" && "tool_calls" in previous ? previous.tool_calls : [];
+        if (results.length !== calls.length) throw new Error("工具結果數量不符");
+        calls.forEach((call, i) => {
+          messages.push({ role: "tool", tool_call_id: call.id, content: results[i]! });
+        });
+        const next = await this.completeRound(messages, tools, stream, round++);
+        if ("calls" in next) return next;
+        result = next;
+        return { content: next.content, usage: next.usage };
+      },
+    });
+    if (!result) throw new Error("對話流程提前結束");
+    return { ...result, content };
+  }
+
+  /** ChatEngine 保留端點原始格式，流程負責工具調度和下一次推論。 */
+  private async completeRound(
+    turnMessages: LlmMessage[],
+    tools: ToolRegistry | undefined,
+    stream: ReplyStream | undefined,
+    round: number,
+  ): Promise<TurnResult | PendingTools> {
     if (!tools?.size || !this.completer.completeWithTools) {
-      if (this.completer.completeDetailed) {
-        const result = await this.completer.completeDetailed(initialMessages, stream);
-        return { content: result.content, sent: initialMessages, usage: result.usage, toolsSent: false };
-      }
-      return {
-        content: await this.completer.complete(initialMessages),
-        sent: initialMessages,
-        usage: undefined,
-        toolsSent: false,
-      };
+      const result = this.completer.completeDetailed
+        ? await this.completer.completeDetailed(turnMessages, stream)
+        : { content: await this.completer.complete(turnMessages), usage: undefined };
+      return { content: result.content, sent: turnMessages, usage: result.usage, toolsSent: false };
     }
 
     const definitions = tools.definitions;
-    const turnMessages: LlmMessage[] = [...initialMessages];
-
-    for (let round = 0; round < this.maxToolRounds; round++) {
-      const turn = await this.completer.completeWithTools(turnMessages, definitions, stream);
+    const infer = (available: typeof definitions | undefined) =>
+      this.completer.completeWithTools!(turnMessages, available, stream);
+    if (round < this.maxToolRounds) {
+      const turn = await infer(definitions);
       if (turn.type === "text") {
         return { content: turn.content, sent: turnMessages, usage: turn.usage, toolsSent: definitions.length > 0 };
       }
@@ -663,15 +711,21 @@ export class ChatEngine implements Replier {
         160,
         Math.floor(MAX_TOOL_RESULT_TOKENS_PER_ROUND / Math.max(1, calls.length)),
       );
-      for (const call of calls) {
-        this.onToolCall?.(call.name, call.arguments);
-        const result = await tools.execute(call, perCallMaxTokens);
-        turnMessages.push({
-          role: "tool",
-          tool_call_id: call.id,
-          content: result,
-        });
-      }
+      return {
+        usage: turn.usage,
+        calls: calls.map(call => {
+          // 模型自創的名字可能含有使用者文字，不交給追蹤或日誌。
+          const name = definitions.some(d => d.function.name === call.name) ? call.name : "unknown";
+          return {
+            name,
+            execute: async () => {
+              stream?.signal.throwIfAborted();
+              this.onToolCall?.(name, call.arguments);
+              return tools.execute(call, perCallMaxTokens);
+            },
+          };
+        }),
+      };
     }
 
     // 工具輪數用完：最後一次仍附帶 tools（維持 prompt 前綴，端點的對話快取才接得上），
@@ -679,7 +733,7 @@ export class ChatEngine implements Replier {
     turnMessages.push({ role: "user", content: TOOL_BUDGET_EXHAUSTED_NOTICE });
     let retryReason = "仍要求工具";
     try {
-      const finalTurn = await this.completer.completeWithTools(turnMessages, definitions, stream);
+      const finalTurn = await infer(definitions);
       if (finalTurn.type === "text") {
         return {
           content: finalTurn.content,
@@ -698,7 +752,7 @@ export class ChatEngine implements Replier {
     // 保險：以同一份 messages（含提示）不帶 tools 再問一次。這次 prompt 開頭不同，端點快取不會命中。
     console.warn(`[llm] 工具額度用完後模型${retryReason}，改為不帶工具重問`);
     try {
-      const retryTurn = await this.completer.completeWithTools(turnMessages, undefined, stream);
+      const retryTurn = await infer(undefined);
       if (retryTurn.type === "text") {
         return { content: retryTurn.content, sent: turnMessages, usage: retryTurn.usage, toolsSent: false };
       }

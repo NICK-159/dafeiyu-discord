@@ -1037,6 +1037,13 @@ test("ChatEngine：promptCacheLayout=false 完全回到舊行為（變動段落�
   assert.deepEqual(layouts, [], "舊版面不回報延續／重建");
 });
 
+test("Discord 預設使用 Mastra 主對話，可明確關閉", () => {
+  const env = { LLM_API_URL: "http://127.0.0.1:8081/v1/chat/completions", LLM_MODEL: "test-model" };
+  assert.equal(loadAppConfig(env).mastraBot, true);
+  assert.equal(loadAppConfig({ ...env, MASTRA_BOT_ENABLED: "false" }).mastraBot, false);
+  assert.throws(() => loadAppConfig({ ...env, MASTRA_BOT_ENABLED: "yes" }), /MASTRA_BOT_ENABLED/);
+});
+
 test("loadAppConfig 解析 PROMPT_CACHE_LAYOUT；已移除的 HISTORY_BATCH_STEP 不再有對應設定", () => {
   const env = { LLM_API_URL: "http://127.0.0.1:8081/v1/chat/completions", LLM_MODEL: "test-model" };
   assert.equal(loadAppConfig(env).promptCacheLayout, true);

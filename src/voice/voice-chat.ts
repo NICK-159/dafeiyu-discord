@@ -5,7 +5,7 @@ import type { OverlayUpdate } from "../live2d/overlay.js";
 import {
   SPEECH_LANG_TAG_PROMPT_SECTION,
   buildSpeechEmotionPromptSection,
-  firstSpeechBreak,
+  firstPlayableSpeech,
   splitTaggedSpeechSentences,
   type TaggedSpokenSentence,
 } from "./multilingual-tts.js";
@@ -664,15 +664,9 @@ export class VoiceChatPipeline {
     let early: { prefix: string; sentence: TaggedSpokenSentence; playback: Promise<boolean>; ready: number; start: number } | undefined;
     const preview = (text: string) => {
       if (!tts || early || signal.aborted) return;
-      const boundary = firstSpeechBreak(text);
-      if (!boundary) return;
-      const prefix = text.slice(0, boundary);
-      // 只提前播放能確定標記已完整的第一句，其他控制指令交由完整回覆處理。
-      const plain = prefix.replace(/\[(?:tone:[^\]]*|\/tone|\/?(?:zh|ja|en))\]/gi, "");
-      if (/[\[\]［］<>]|https?:|\x60/u.test(plain)) return;
-      if (["ja", "en", "zh"].some(lang => prefix.includes("[" + lang + "]") && !prefix.includes("[/" + lang + "]"))) return;
-      const sentence = splitTaggedSpeechSentences(prefix, 45, speechEmotions)[0];
-      if (!sentence) return;
+      const first = firstPlayableSpeech(text, speechEmotions);
+      if (!first) return;
+      const { prefix, sentence } = first;
       const start = Date.now();
       const playback = tts.synthesizeToPcm48k(sentence.ttsInput, synthOptions(sentence)).then(pcm => {
         if (this.isStale(guildId, gen, signal)) return false;
