@@ -20,6 +20,7 @@ export const fields = {
   GPU:          { group: "技術與設備", limit: 1 },
   RAM:          { group: "技術與設備", limit: 1 },
   作息偏好:     { group: "生活習慣", limit: 2 },
+  飼養寵物:     { group: "生活習慣", limit: 6 },
   飲食偏好:     { group: "生活習慣", limit: 4 },
   回答長度:     { group: "互動偏好", limit: 1 },
   聊天風格:     { group: "互動偏好", limit: 3 },

@@ -7,11 +7,13 @@ import { AutoMemoryExtractor } from "../../src/memory/auto-memory.js";
 import { MemoryStore } from "../../src/memory/memory.js";
 import { toTraditionalTaiwan } from "../../src/core/traditional.js";
 import { profileSchema, apply, parseAction, type Profile } from "../src/profile/schema.js";
-import { cases, holdout, type Example } from "./cases.js";
+import { cases, holdout, transfer, type Example } from "./cases.js";
 import { client, config, directory } from "./env.js";
+import { decide } from "./decide.js";
 import { extractC } from "./extract.js";
 import { summarize, type Row } from "./score.js";
 
+const v3=process.argv.includes("--v3");
 async function run(input: Example[], history: boolean, name: string) {
   const db = new DatabaseSync(":memory:");
   const store = new MemoryStore(db, config.memory.ttlDays, undefined, config.memory);
@@ -40,7 +42,7 @@ async function run(input: Example[], history: boolean, name: string) {
     for (const [i, ex] of input.entries()) {
       if (owners.has(ex.id)) throw new Error("duplicate-case");
       owners.add(ex.id);
-      for (const method of (i % 2 ? ["C","B","A"] as const : ["A","B","C"] as const)) {
+      for (const method of (v3 ? ["C"] as const : i % 2 ? ["C","B","A"] as const : ["A","B","C"] as const)) {
         const owner = method + ex.id;
         const key = {resourceId:owner,threadId:owner};
         const seed: Profile = {};
@@ -62,7 +64,10 @@ async function run(input: Example[], history: boolean, name: string) {
           const prev = JSON.stringify(state);
           if (method === "B") apply(state, parseAction(ex.text),"current",Date.now());
           else {
-            try { await extractC(measured,ex.text,state,"current",Date.now()); }
+            try {
+              if (v3) await decide(measured,ex.text,state,"current",Date.now(),new Map(),[]);
+              else await extractC(measured,ex.text,state,"current",Date.now());
+            }
             catch (error) {
               if (!(error instanceof Error) || !["invalid-json","invalid-batch","empty-response","Strata request failed"].includes(error.message)) throw error;
               failed = true;
@@ -77,14 +82,15 @@ async function run(input: Example[], history: boolean, name: string) {
       }
       if ((i+1)%10===0) console.log("已完成",i+1,"/",input.length);
     }
-    const metrics = summarize(input,results);
+    const metrics = summarize(input,results,v3?["C"]:undefined);
     mkdirSync(directory,{recursive:true});
-    writeFileSync(join(directory,name+".json"),JSON.stringify(history?{metrics}:{metrics,results},null,2));
+    writeFileSync(join(directory,(v3?"v3-":"")+name+".json"),JSON.stringify(history?{metrics}:{metrics,results},null,2));
     console.table(metrics);
     if (results.some(r=>r.failed)) process.exitCode=1;
   } finally { a.stop(); db.close(); await storage.close(); }
 }
 const history = process.argv.includes("--history");
 const fresh = process.argv.includes("--holdout");
-const input = history ? (await import("./sample.js")).sample() : fresh ? holdout : cases;
-await run(input, history, history?"sample-summary":fresh?"holdout":"synthetic");
+const additional = process.argv.includes("--transfer");
+const input = additional ? transfer : history ? (await import("./sample.js")).sample() : fresh ? holdout : cases;
+await run(input, history, additional?"transfer":history?"sample-summary":fresh?"holdout":"synthetic");
