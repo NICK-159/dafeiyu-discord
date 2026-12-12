@@ -317,6 +317,7 @@ test("遮罩本機設定、憑證、圖片位元組，保留自然語言與一�
     auth: "Bearer SKIP_PRIVATE_AUTH", url: "https://example.com/?token=SKIP_PRIVATE_QUERY",
     bot: "SKIP_PRIVATE_CONFIG SKIP_PRIVATE_STREAM", text: "一般遊戲內容",
     image_url: { url: "data:image/png;base64,YWJj" }, secret: "SKIP_PRIVATE_FIELD",
+    file: { type: "file", mediaType: "image/jpeg", data: "SKIP_PRIVATE_BASE64" },
     path: "D:\\Repo\\SKIP_PRIVATE_PATH",
   });
   assert.doesNotMatch(JSON.stringify(masked), /SKIP_PRIVATE|YWJj/);

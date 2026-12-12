@@ -1,3 +1,5 @@
+import { albumPrompt } from "../tools/threads-reader.js";
+import type { Album } from "../threads-images.js";
 import { DEFAULT_BUDGET_PERCENTAGES, type BudgetPercentages } from "../config.js";
 import {
   LlmError,
@@ -617,7 +619,7 @@ export class ChatEngine implements Replier {
     definitionTokens: number,
   ): void {
     this.transcripts.delete(channelId);
-    if (!draft || epoch !== this.transcriptEpoch) return;
+    if (!draft || epoch !== this.transcriptEpoch || sent.some(m => Array.isArray(m.content))) return;
     const replyEstimate = estimateMessageTokens(answer);
     let estimate = replyEstimate;
     for (const message of sent) estimate += estimateLlmMessageTokens(message);
@@ -684,13 +686,25 @@ export class ChatEngine implements Replier {
       const args = JSON.stringify({ action: "post", value: code });
       const id = "prefetch_" + crypto.randomUUID();
       this.onToolCall?.("threads", args);
-      const data = await collectTimings(entries, () => tools.execute({ id, name: "threads", arguments: args }, MAX_TOOL_RESULT_TOKENS_PER_ROUND));
+      let album: Album | undefined;
+      const data = await collectTimings(entries, () => tools.execute({ id, name: "threads", arguments: args },
+        MAX_TOOL_RESULT_TOKENS_PER_ROUND, value => { album = value; }));
       stream?.signal.throwIfAborted();
       // 將外部文字保留在工具角色，避免提升為系統指令。
       messages.push(
         { role: "assistant", content: null, tool_calls: [{ id, type: "function", function: { name: "threads", arguments: args } }] },
         { role: "tool", tool_call_id: id, content: data },
       );
+      if (album) {
+        const remaining = this.promptBudget - messages.reduce((sum, m) => sum + estimateLlmMessageTokens(m), 0) - 180;
+        // 多圖由 Reader 優先選取 320px 縮圖，另留空間給圖片說明。
+        const reserve = album.total > 4 ? 512 : IMAGE_RESERVE_TOKENS_PER_IMAGE;
+        const photos = album.photos.slice(0, Math.max(0, Math.floor(remaining / reserve)));
+        messages.push({ role: "user", content: [
+          { type: "text", text: albumPrompt(album, photos.length) },
+          ...photos.map(p => ({ type: "image_url" as const, image_url: { url: p.dataUrl } })),
+        ] });
+      }
       prepared = true;
     } : undefined;
     const content = await this.turns.run({

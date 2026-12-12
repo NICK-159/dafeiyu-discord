@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readPublicPost } from "../src/threads-html.js";
 import { downloadAlbum } from "../src/threads-images.js";
+import { ToolRegistry } from "../src/tools/tools.js";
 import { readerTools } from "../src/tools/threads-reader.js";
 
 const image = (url: string) => ({ media_type: 1, image_versions2: { candidates: [
@@ -70,4 +71,31 @@ test("重新讀取留言仍共用相同圖片辨識，辨識失敗可重試，�
   assert.doesNotMatch(result, /base64/);
   assert.equal(await read(true), result);
   assert.equal(calls, 2);
+});
+
+test("單篇連結預讀與快取命中都直接供圖，無辨識請求或工具文字夾帶圖片", async () => {
+  let downloads = 0, summaries = 0;
+  const describe = Object.assign(async () => "", { images: async () => { summaries++; return "摘要"; } });
+  const registry = new ToolRegistry();
+  for (const tool of readerTools({ key: "test", url: "http://localhost" }, async () => {
+    downloads++;
+    return Response.json({ data: [
+      { text: "原文", username: "a", album: { total: 1, photos: [
+        { index: 1, dataUrl: "data:image/jpeg;base64,/9j/" },
+        { index: 2, dataUrl: "https://example.com/invalid" },
+      ] } },
+      { username: "b", text: "留言" },
+    ] });
+  }, describe)) registry.register(tool);
+  for (let i = 0; i < 2; i++) {
+    const turn = registry.forTurn("https://www.threads.com/@a/post/abc");
+    const urls: string[] = [];
+    const result = await turn.execute({ id: "x", name: "threads", arguments: '{"action":"post","value":"abc"}' },
+      480, album => urls.push(...album.photos.map(p => p.dataUrl)));
+    assert.deepEqual(urls, ["data:image/jpeg;base64,/9j/"]);
+    assert.match(result, /原文.*@b 留言/s);
+    assert.doesNotMatch(result, /base64|example.com/);
+  }
+  assert.equal(summaries, 0);
+  assert.equal(downloads, 1);
 });

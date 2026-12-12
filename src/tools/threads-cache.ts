@@ -7,7 +7,7 @@ export class ThreadsCache<T> {
 
   constructor(private readonly stage: "post-cache" | "share-cache" | "vision-cache",
     private readonly ttl: number, private readonly now = Date.now,
-    private readonly cacheable: (value: T) => boolean = Boolean) {}
+    private readonly cacheable: (value: T) => boolean = Boolean, private readonly capacity = 128) {}
 
   async read(key: string, load: () => Promise<T>, refresh = false): Promise<T> {
     const running = this.pending.get(key);
@@ -23,7 +23,7 @@ export class ThreadsCache<T> {
       const value = await job;
       if (this.cacheable(value)) {
         for (const [id, item] of this.values) if (item.expires <= this.now()) this.values.delete(id);
-        if (this.values.size >= 128) this.values.delete(this.values.keys().next().value!);
+        if (this.values.size >= this.capacity) this.values.delete(this.values.keys().next().value!);
         const expires = this.now() + this.ttl;
         this.values.set(key, { expires, value });
         setTimeout(() => {

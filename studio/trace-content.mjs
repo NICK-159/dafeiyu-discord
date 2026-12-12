@@ -36,6 +36,9 @@ export function createRedactor(env = process.env) {
       }
       return text(value);
     }
+    if (value?.type === "file" && /^image\//i.test(value.mediaType) && value.data != null) {
+      return { type: "file", mediaType: value.mediaType, data: "[附件]" };
+    }
     if (Array.isArray(value)) return value.map(v => clean(v, depth + 1));
     if (value && typeof value === "object") return Object.fromEntries(Object.entries(value)
       .map(([k,v]) => [text(k), credential.test(k) ? hidden : clean(v, depth + 1)]));

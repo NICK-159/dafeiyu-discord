@@ -10,10 +10,12 @@ import {
   createWebSearchTool,
 } from "./web-search.js";
 
+export type ReceiveAlbum = (album: import("../threads-images.js").Album) => void;
+
 export interface AgentTool {
   readonly name: string;
   readonly definition: ToolDefinition;
-  execute(args: Record<string, unknown>, options?: { author?: string | undefined; refresh: boolean }): Promise<string>;
+  execute(args: Record<string, unknown>, options?: { author?: string | undefined; refresh: boolean; receiveAlbum?: ReceiveAlbum | undefined }): Promise<string>;
 }
 
 /** 管理所有可供模型呼叫的工具；執行失敗時回傳安全提示而非中斷對話。 */
@@ -63,7 +65,7 @@ export class ToolRegistry {
     return estimateTokens(JSON.stringify(this.definitions)) + 32;
   }
 
-  async execute(call: ToolCall, maxResultTokens: number): Promise<string> {
+  async execute(call: ToolCall, maxResultTokens: number, receiveAlbum?: ReceiveAlbum): Promise<string> {
     const tool = this.tools.get(call.name);
     if (!tool) {
       return `沒有名為「${call.name}」的可用工具，請直接依既有資訊誠實回覆。`;
@@ -73,7 +75,7 @@ export class ToolRegistry {
       return `工具「${call.name}」的參數格式無效，無法執行。`;
     }
     try {
-      const raw = await tool.execute(parsedArgs);
+      const raw = await tool.execute(parsedArgs, receiveAlbum ? { refresh: false, receiveAlbum } : undefined);
       return truncateToTokens(raw.trim() || "工具未回傳內容。", Math.max(32, maxResultTokens));
     } catch {
       return `工具「${call.name}」執行失敗，請直接誠實告知目前無法完成這項操作。`;

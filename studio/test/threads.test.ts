@@ -13,10 +13,12 @@ test("Mastra 依當輪訊息載入原生技能和工具，串流和一般對話�
     {
       THREADS_READER_URL: "http://127.0.0.1:8787",
       THREADS_READER_KEY: key,
+      VISION_ENABLED: "true", LLM_API_URL: "http://localhost/v1", LLM_MODEL: "test",
     },
     async (url) => {
       requests.push(String(url));
-      return Response.json({ data: [{ text: "fixture" }] });
+      return Response.json({ data: [{ text: "fixture", ...(String(url).endsWith("/preview") ?
+        { album: { total: 1, photos: [{ index: 1, dataUrl: "data:image/jpeg;base64,/9j/" }] } } : {}) }] });
     },
   )!;
   const seen: boolean[] = [];
@@ -29,6 +31,7 @@ test("Mastra 依當輪訊息載入原生技能和工具，串流和一般對話�
       const names = body.tools?.map((t: any) => t.function.name) ?? [];
       if (JSON.stringify(body.messages).includes("/post/abc")) {
         assert.ok(JSON.stringify(body.messages).includes("fixture"));
+        assert.equal(body.messages.at(-1).content.at(-1).image_url.url, "data:image/jpeg;base64,/9j/");
         assert.ok(!names.includes("threads"));
         previews++;
       }
@@ -93,5 +96,5 @@ test("Mastra 依當輪訊息載入原生技能和工具，串流和一般對話�
   await (await agent.stream("https://www.threads.com/@user/post/abc")).text;
   assert.equal(previews, 1);
   assert.equal(requests.length, 2);
-  assert.equal(requests[1], "http://127.0.0.1:8787/threads/posts/abc/conversation");
+  assert.equal(requests[1], "http://127.0.0.1:8787/threads/posts/abc/preview");
 });
