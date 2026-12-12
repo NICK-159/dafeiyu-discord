@@ -977,10 +977,16 @@ export class ChatEngine implements Replier {
     const history: readonly ChatMessage[] = entries
       ? entries.slice(-this.historyMaxMessages).map(({ role, content: text }) => ({ role, content: text }))
       : (context?.historyOverride ?? this.histories.get(channelId));
+    // 分享連結時，歷史中其他成員的問題只提供背景，不是本輪待辦。
+    const asHistory = ({ role, content }: ChatMessage): ChatMessage => ({
+      role,
+      content: tools?.sharedLink && role === "user" ? "【先前群聊，僅供參考，不需回答】" + content : content,
+    });
     const selected: ChatMessage[] = [];
     for (let i = history.length - 1; i >= 0; i--) {
-      const message = history[i];
-      if (!message) continue;
+      const entry = history[i];
+      if (!entry) continue;
+      const message = asHistory(entry);
       const cost = estimateMessageTokens(message.content);
       if (cost > historyRemaining) break;
       historyRemaining -= cost;
@@ -1155,7 +1161,7 @@ export class ChatEngine implements Replier {
     }
     const appended: LlmMessage[] = [
       { role: "assistant", content: transcript.pendingReply },
-      ...newEntries.map(({ role, content: text }): ChatMessage => ({ role, content: text })),
+      ...newEntries.map(asHistory),
       ...toContextMessages(blocks),
       ...earlierUserMessages,
       finalUserMessage,
