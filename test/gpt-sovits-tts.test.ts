@@ -59,6 +59,8 @@ const SAMPLE_GSV_CONFIG: GptSovitsTtsConfig = {
   device: "cuda",
   seed: 42,
   speed: 1,
+  emotions: [],
+  mixedLang: "segments",
   targetRms: 0.1,
   maxPending: 4,
   startupTimeoutMs: 60000,
@@ -139,6 +141,9 @@ test("TTS_PROVIDER=gpt-sovits 設定解析：必要項、預設值、路徑解�
       device: "cpu",
       seed: 7,
       speed: 1.15,
+      emotions: [],
+      mixedLang: "single",
+      pauseRepair: true,
       targetRms: 0,
       maxPending: 3,
       startupTimeoutMs: 200000,
@@ -157,6 +162,7 @@ test("TTS_PROVIDER=gpt-sovits 設定解析：必要項、預設值、路徑解�
     { TTS_GSV_TARGET_RMS: "0.9" },
     { TTS_GSV_MAX_PENDING: "0" },
     { TTS_GSV_WARMUP: "yes" },
+    { TTS_GSV_PAUSE_REPAIR: "yes" },
   ]) {
     assert.throws(() => loadAppConfig({ ...GSV_ENV, ...bad }), ConfigError, JSON.stringify(bad));
   }
@@ -476,6 +482,7 @@ test("GptSovitsTtsProvider 逾時：單段推論逾時拋 TimeoutError 並重設
 });
 
 test("buildGptSovitsWorkerArgs 與 parseReadyInfo：參數完整且保留顯存尖峰欄位", () => {
+  assert.ok(buildGptSovitsWorkerArgs({ ...SAMPLE_GSV_CONFIG, pauseRepair: false }, "r", "w").includes("--no-pause-repair"));
   const args = buildGptSovitsWorkerArgs(
     { ...SAMPLE_GSV_CONFIG, speed: 1.2, targetRms: 0.08, refLang: "ja", device: "cpu", seed: 9 },
     "readings.json",

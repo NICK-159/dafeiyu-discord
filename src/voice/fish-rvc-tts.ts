@@ -63,6 +63,15 @@ export interface WorkerResponse {
   sampleRate?: number;
   /** Fish worker 本次實際使用的參考：語言代碼，或 "default"（預設參考）。 */
   refLang?: string;
+  /** GPT-SoVITS worker 本次實際使用的情緒名稱（預設語氣時為 "預設"；未設定任何情緒時沒有這個欄位）。 */
+  emotion?: string;
+  /** GPT-SoVITS worker：換上該語氣的參考特徵快取所花的毫秒數，以及官方程式是否沿用了快取（僅在有設定情緒時回報）。 */
+  refSwitchMs?: number;
+  refCacheHit?: boolean;
+  /** GPT-SoVITS worker 多語一次推論：實際念的段數、官方切成的句數與音素總數（只有帶 spans 的請求會回報）。 */
+  spanCount?: number;
+  sentenceCount?: number;
+  phoneCount?: number;
 }
 
 /** 可抽換的常駐 Worker 介面（便於單元測試與真實子程序切換）。 */

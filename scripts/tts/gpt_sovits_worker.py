@@ -9,6 +9,11 @@
 
 另有不載入語音模型的音素探測模式，用來驗證讀音表：
     python gpt_sovits_worker.py --repo <GPT-SoVITS repo> [--readings <讀音表>] --probe "垃圾要記得拿去丟"
+    python gpt_sovits_worker.py --repo <GPT-SoVITS repo> --probe-spans '[{"text":"早安是","lang":"zh"},{"text":"おはよう","lang":"ja"}]'
+
+多語句子（中日、中英混合）可以一次推論念完：synthesize 請求帶 spans（[{text, lang}]，語言由呼叫端指定），
+本行程把官方文字前處理的 preprocess 換成認得這份清單的版本（install_mixed_preprocess），逐段照各語言的規則算好
+音素與 BERT 特徵後串接，交給官方 TTS.run 一次推論。沒有 spans 的請求走原本的路徑，完全不變。
 """
 
 from __future__ import annotations
@@ -39,9 +44,19 @@ PROTO_LOCK = threading.Lock()
 # 請求的語言代碼 → GPT-SoVITS 的 text_lang。一律明確指定語言，不使用官方的 auto 自動切分
 # （auto 會把日文後面緊接的中文語氣詞併進日文段而漏念）。
 LANG_TO_GSV = {"zh": "all_zh", "ja": "all_ja", "en": "en"}
+# 官方的切句方式（湊四句一切）；一般請求與多語一次推論共用。
+TEXT_SPLIT_METHOD = "cut1"
+# 一個請求最多帶幾段指定語言的文字
+MAX_SPANS = 32
 SUPPORTED_VERSIONS = ("v1", "v2", "v3", "v4", "v2Pro", "v2ProPlus", "v5dev", "v5turbo")
 REF_MIN_SECONDS = 3.0
 REF_MAX_SECONDS = 10.0
+# 情緒參考音的音色來源：self＝情緒片段是唯一參考音；anchor＝情緒片段只給語氣、音色只用預設參考音；
+# blend＝音色取情緒片段與預設參考音的平均（官方 aux_ref_audio_paths 的行為）。
+EMOTION_MODES = ("self", "anchor", "blend")
+DEFAULT_EMOTION_LABEL = "預設"
+# 各情緒就緒前的確認句（確認快取的參考特徵可以直接用，並量測切換後第一句的耗時）。
+EMOTION_CHECK_TEXT = "嗯，我知道了。"
 
 # ready 前的預熱句：每種語言至少一句（含各語言文字前端的首次載入），中文另加一句較長的句子。
 WARMUP_ITEMS = (
@@ -106,7 +121,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--speed", type=float, default=1.0, help="語速倍率")
     parser.add_argument("--target-rms", type=float, default=0.1, help="輸出音量目標（有聲音框 RMS；0 表示不調整）")
+    parser.add_argument("--emotions-file", help="情緒清單 JSON（名稱、參考音、逐字稿、音色模式）；未指定時只用預設參考音")
     parser.add_argument("--no-warmup", action="store_true", help="略過 ready 前的預熱推論")
+    parser.add_argument("--no-pause-repair", action="store_true", help="停用中文的字後候選停頓修正")
     parser.add_argument(
         "--probe",
         action="append",
@@ -115,6 +132,13 @@ def parse_args() -> argparse.Namespace:
         help="音素探測模式（可重複）：只載入文字前端，印出 TEXT 經讀音表後的音素，不載入語音模型",
     )
     parser.add_argument("--probe-lang", default="zh", help="音素探測的語言：zh / ja / en")
+    parser.add_argument(
+        "--probe-spans",
+        action="append",
+        default=[],
+        metavar="JSON",
+        help="多語音素探測（可重複）：JSON 陣列 [{text, lang}] 或 @檔案路徑；印出一次推論會用的分段與音素",
+    )
     return parser.parse_args()
 
 
@@ -216,6 +240,58 @@ def load_readings(path: Path | None) -> dict | None:
     except ValueError as exc:
         fail(f"讀音表 {path.name} 格式錯誤：{exc}")
     return None
+
+
+def emotion_key(name) -> str:
+    """情緒名稱比對用的正規化（全形轉半形、去空白、轉小寫）。
+    Node 端送來的一律是設定裡的原名（繁簡等寫法差異已在 Node 端對好），這裡不需要再做繁簡轉換。"""
+    import unicodedata
+
+    return unicodedata.normalize("NFKC", str(name or "")).strip().lower()
+
+
+def load_emotions(path: Path | None) -> list[dict]:
+    """讀取並驗證情緒清單檔；格式錯誤或檔案不存在時啟動失敗（訊息只含檔名）。須在 chdir 之前呼叫。"""
+    if path is None:
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except OSError as exc:
+        fail(f"情緒清單 {path.name} 無法讀取：{exc.strerror or exc}")
+    except json.JSONDecodeError:
+        fail(f"情緒清單 {path.name} 不是有效的 JSON")
+    items = data.get("emotions") if type(data) is dict else None
+    if type(items) is not list:
+        fail(f"情緒清單 {path.name} 格式錯誤：缺少 emotions 陣列")
+    emotions: list[dict] = []
+    seen: set[str] = set()
+    for item in items:
+        if type(item) is not dict:
+            fail(f"情緒清單 {path.name} 格式錯誤：emotions 的項目必須是物件")
+        name = str(item.get("name") or "").strip()
+        key = emotion_key(name)
+        if not key or key in seen:
+            fail(f"情緒清單 {path.name} 格式錯誤：情緒名稱空白或重複（{name or '空白'}）")
+        seen.add(key)
+        mode = str(item.get("mode") or "self").strip().lower()
+        if mode not in EMOTION_MODES:
+            fail(f"情緒「{name}」的音色模式只支援 {'、'.join(EMOTION_MODES)}")
+        audio_raw = str(item.get("refAudio") or "").strip()
+        text_raw = str(item.get("refText") or "").strip()
+        if not audio_raw or not text_raw:
+            fail(f"情緒「{name}」缺少參考音訊或逐字稿路徑")
+        audio = Path(audio_raw).resolve()
+        text_file = Path(text_raw).resolve()
+        if not audio.is_file():
+            fail(f"情緒「{name}」找不到參考音訊 {audio.name}")
+        try:
+            text = text_file.read_text(encoding="utf-8-sig").strip()
+        except OSError as exc:
+            fail(f"情緒「{name}」的逐字稿 {text_file.name} 無法讀取：{exc.strerror or exc}")
+        if not text:
+            fail(f"情緒「{name}」的逐字稿 {text_file.name} 是空的")
+        emotions.append({"name": name, "key": key, "mode": mode, "audio": audio, "text": text})
+    return emotions
 
 
 def _normalize_syllable(value) -> str:
@@ -328,6 +404,155 @@ def describe_readings(stats: dict) -> str:
     return f"{summary}；一併改寫官方詞典的複合詞：{shown}{more}"
 
 
+def parse_spans(raw) -> "list[tuple[str, str]] | None":
+    """驗證請求的 spans（[{text, lang}]）；沒給回傳 None，格式不對拋 ValueError。"""
+    if raw is None:
+        return None
+    if type(raw) is not list or not raw or len(raw) > MAX_SPANS:
+        raise ValueError(f"spans 必須是 1～{MAX_SPANS} 項的陣列")
+    spans: list[tuple[str, str]] = []
+    for item in raw:
+        if type(item) is not dict:
+            raise ValueError("spans 的項目必須是物件")
+        text = item.get("text")
+        lang = str(item.get("lang") or "").strip().lower()
+        if type(text) is not str or not text.strip():
+            raise ValueError("spans 的 text 不可為空")
+        if lang not in LANG_TO_GSV:
+            raise ValueError(f"unsupported lang: {lang or '(empty)'}")
+        spans.append((text.strip(), lang))
+    return spans
+
+
+def expand_span(text: str, lang: str) -> list[tuple[str, str]]:
+    """一段「已指定語言」的文字 → 官方前端逐段處理的（文字, 語言）清單。
+    規則與官方 get_phones_and_bert 對 all_zh／all_ja／en 的處理相同（中文、日文段裡的英文字仍會被分出來用英文念），
+    差別只在語言是呼叫端指定的，不經官方 auto 模式的自動語言偵測。"""
+    text = re.sub(r" {2,}", " ", text)
+    if lang == "en":
+        return [(text, "en")]
+    from text.LangSegmenter import LangSegmenter
+
+    return [(item["text"], item["lang"]) for item in LangSegmenter.getTexts(text, lang)]
+
+
+def plan_mixed_sentences(preprocessor, spans: list[tuple[str, str]], split_method: str) -> list[list[tuple[str, str]]]:
+    """把多語句子交給官方的切句流程（原封不動呼叫），再把切好的每一句依呼叫端指定的語言分成數段。
+    回傳每一句的 [(文字, 語言)]。官方切句時補上的字（過短句的句首句號、句尾標點）歸給同一句裡相鄰的那一段。"""
+    import difflib
+
+    source = "".join(text for text, _ in spans)
+    owner: list[int] = []
+    for index, (text, _) in enumerate(spans):
+        owner.extend([index] * len(text))
+    cleaned = preprocessor.replace_consecutive_punctuation(source)
+    sentences = preprocessor.pre_seg_text(cleaned, LANG_TO_GSV[spans[0][1]], split_method)
+    joined = "".join(sentences)
+    assigned: list[int | None] = [None] * len(joined)
+    matcher = difflib.SequenceMatcher(None, source, joined, autojunk=False)
+    for block in matcher.get_matching_blocks():
+        for offset in range(block.size):
+            assigned[block.b + offset] = owner[block.a + offset]
+
+    plans: list[list[tuple[str, str]]] = []
+    pos = 0
+    for sentence in sentences:
+        own = assigned[pos : pos + len(sentence)]
+        pos += len(sentence)
+        inserted = [value is None for value in own]
+        last = None
+        for i, value in enumerate(own):
+            if value is None:
+                own[i] = last
+            else:
+                last = value
+        nxt = None
+        for i in range(len(own) - 1, -1, -1):
+            if own[i] is None:
+                own[i] = nxt
+            else:
+                nxt = own[i]
+        chars = list(sentence)
+        pieces: list[tuple[str, str]] = []
+        start = 0
+        for i in range(len(chars) + 1):
+            if i < len(chars):
+                if own[i] is None:
+                    own[i] = 0
+                # 官方補的句號依第一段的語言決定全形或半形；補在別種語言的段落上時換成該語言的寫法
+                if inserted[i] and chars[i] in "。.":
+                    chars[i] = "." if spans[own[i]][1] == "en" else "。"
+            if i == len(chars) or (i > start and own[i] != own[start]):
+                if i > start:
+                    pieces.append(("".join(chars[start:i]), spans[own[start]][1]))
+                start = i
+        if pieces:
+            plans.append(pieces)
+    return plans
+
+
+def mixed_sentence_items(pieces: list[tuple[str, str]], clean) -> list[dict]:
+    """一句多語文字逐段轉成音素；一次推論（mixed_sentence_features）與 --probe-spans 共用這一個函式。
+    clean(文字, 語言) 回傳（phones, word2ph, norm_text）：推論時是官方的 clean_text_inf（音素編號），探測時是官方的 clean_text（音素符號）。
+    回傳每一小段的 {lang, text, norm, phones, word2ph}。含官方對過短文字的處理：整句音素不到 6 個時在最前面補一個「.」重算一次。"""
+
+    def compute(items: list[tuple[str, str]]) -> list[dict]:
+        out: list[dict] = []
+        for text, lang in items:
+            if not text.strip():
+                continue
+            for sub_text, sub_lang in expand_span(text, lang):
+                phones, word2ph, norm_text = clean(sub_text, sub_lang)
+                out.append({"lang": sub_lang, "text": sub_text, "norm": norm_text, "phones": list(phones), "word2ph": word2ph})
+        return out
+
+    result = compute(pieces)
+    if result and sum(len(item["phones"]) for item in result) < 6:
+        result = compute([("." + pieces[0][0], pieces[0][1]), *pieces[1:]])
+    return result
+
+
+def mixed_sentence_features(preprocessor, pieces: list[tuple[str, str]], version: str, state=None):
+    """一句多語文字的音素與 BERT 特徵：逐段用官方函式計算後串接（與官方混合語言模式的串接方式相同），供一次推論使用。
+    回傳（phones, bert, norm_text）；沒有任何音素時 phones 為 None。"""
+    import torch
+
+    with preprocessor.bert_lock:
+        items = mixed_sentence_items(pieces, lambda text, lang: preprocessor.clean_text_inf(text, lang, version))
+        if not items:
+            return None, None, ""
+        berts = [preprocessor.get_bert_inf(item["phones"], item["word2ph"], item["norm"], item["lang"]) for item in items]
+    phones: list[int] = []
+    for item in items:
+        phones.extend(item["phones"])
+    if state is not None:
+        state.setdefault("languages", {})[tuple(phones)] = [item["lang"] for item in items for _ in item["phones"]]
+    return phones, torch.cat(berts, dim=1), "".join(item["norm"] for item in items)
+
+
+def install_mixed_preprocess(tts, state: dict) -> None:
+    """讓官方文字前處理認得「呼叫端指定語言的分段清單」（只換掉這個行程裡的物件方法，不改 GPT-SoVITS 的檔案）。
+    state["spans"] 是 None 時原封不動呼叫官方的 preprocess，單一語言的句子完全不受影響。"""
+    preprocessor = tts.text_preprocessor
+    original = preprocessor.preprocess
+
+    def preprocess(text, lang, text_split_method, version="v2"):
+        spans = state.get("spans")
+        if spans is None:
+            return original(text, lang, text_split_method, version)
+        result = []
+        for pieces in plan_mixed_sentences(preprocessor, spans, text_split_method):
+            phones, bert_features, norm_text = mixed_sentence_features(preprocessor, pieces, version, state)
+            if phones is None or norm_text == "":
+                continue
+            result.append({"phones": phones, "bert_features": bert_features, "norm_text": norm_text})
+        state["sentences"] = len(result)
+        state["phones"] = sum(len(item["phones"]) for item in result)
+        return result
+
+    preprocessor.preprocess = preprocess
+
+
 def setup_repo(repo: Path) -> None:
     if not (repo / "GPT_SoVITS").is_dir():
         fail("TTS_GSV_REPO 指向的目錄裡沒有 GPT_SoVITS 資料夾")
@@ -340,7 +565,19 @@ def setup_repo(repo: Path) -> None:
     sys.path.insert(0, str(repo / "GPT_SoVITS"))
 
 
-def run_probe(args: argparse.Namespace, readings: dict | None) -> int:
+def load_probe_spans(raw: str) -> list[tuple[str, str]]:
+    """--probe-spans 的值：JSON 陣列 [{text, lang}]，或 @檔案路徑（UTF-8）。須在 chdir 之前呼叫。"""
+    try:
+        text = Path(raw[1:]).read_text(encoding="utf-8-sig") if raw.startswith("@") else raw
+        spans = parse_spans(json.loads(text))
+    except (OSError, ValueError) as exc:
+        fail(f"--probe-spans 無法解析：{exc}")
+    if not spans:
+        fail("--probe-spans 不可為空")
+    return spans
+
+
+def run_probe(args: argparse.Namespace, readings: dict | None, span_lists: list[list[tuple[str, str]]]) -> int:
     from text.cleaner import clean_text
 
     if readings is not None:
@@ -357,6 +594,23 @@ def run_probe(args: argparse.Namespace, readings: dict | None) -> int:
         with PROTO_LOCK:
             PROTO_OUT.write(f"{text} => [{lang}] {norm_text} => {' '.join(phones)}\n")
             PROTO_OUT.flush()
+    if span_lists:
+        # 多語句子：與一次推論呼叫同一組函式（plan_mixed_sentences 切句分段、mixed_sentence_items 轉音素，
+        # 含過短文字補「.」重算）；差別只在不載入模型、不算 BERT，音素印的是符號而不是編號
+        from TTS_infer_pack.TextPreprocessor import TextPreprocessor
+
+        preprocessor = TextPreprocessor(None, None, "cpu")
+        for spans in span_lists:
+            plans = plan_mixed_sentences(preprocessor, spans, TEXT_SPLIT_METHOD)
+            out = {"spans": [{"text": t, "lang": l} for t, l in spans], "sentences": []}
+            for pieces in plans:
+                items = mixed_sentence_items(pieces, lambda sub_text, sub_lang: clean_text(sub_text, sub_lang, "v2"))
+                out["sentences"].append(
+                    [{"lang": i["lang"], "text": i["text"], "norm": i["norm"], "phones": i["phones"]} for i in items]
+                )
+            with PROTO_LOCK:
+                PROTO_OUT.write(json.dumps(out, ensure_ascii=False) + "\n")
+                PROTO_OUT.flush()
     return 0
 
 
@@ -367,9 +621,10 @@ def main() -> int:
     # 讀音表先驗證格式（不需載入任何模型，格式錯誤可立即回報）。
     readings = load_readings(readings_path)
 
-    if args.probe:
+    if args.probe or args.probe_spans:
+        span_lists = [load_probe_spans(raw) for raw in args.probe_spans]
         setup_repo(repo)
-        return run_probe(args, readings)
+        return run_probe(args, readings, span_lists)
 
     if args.version not in SUPPORTED_VERSIONS:
         fail(f"不支援的模型版本：{args.version}")
@@ -390,6 +645,7 @@ def main() -> int:
         fail(f"參考逐字稿 {ref_text_file.name} 無法讀取：{exc.strerror or exc}")
     if not ref_text:
         fail("參考逐字稿檔案為空")
+    emotions = load_emotions(Path(args.emotions_file).resolve() if args.emotions_file else None)
     work_dir.mkdir(parents=True, exist_ok=True)
 
     load_start = time.perf_counter()
@@ -406,6 +662,17 @@ def main() -> int:
         fail(
             f"參考音訊長度 {ref_seconds:.2f} 秒不在 GPT-SoVITS 要求的 3～10 秒範圍內，請更換或裁剪參考音訊"
         )
+    for emo in emotions:
+        try:
+            emo_info = sf.info(str(emo["audio"]))
+            emo_seconds = emo_info.frames / float(emo_info.samplerate)
+        except Exception as exc:
+            fail(f"情緒「{emo['name']}」的參考音訊 {emo['audio'].name} 無法讀取：{exc}")
+        if not (REF_MIN_SECONDS <= emo_seconds <= REF_MAX_SECONDS):
+            fail(
+                f"情緒「{emo['name']}」的參考音訊長度 {emo_seconds:.2f} 秒不在 GPT-SoVITS 要求的 3～10 秒範圍內，"
+                "請更換或裁剪"
+            )
 
     setup_repo(repo)
 
@@ -438,6 +705,13 @@ def main() -> int:
     tts_config.configs_path = str(work_dir / "tts_infer.yaml")
     tts = TTS(tts_config)
     pin_cudnn()
+    # 多語一次推論：state["spans"] 有值的那一次推論才會走指定語言的分段，其餘時候是官方原本的前處理
+    mixed_state: dict = {"spans": None, "sentences": 0, "phones": 0}
+    install_mixed_preprocess(tts, mixed_state)
+    if args.version == "v2ProPlus" and not args.no_pause_repair:
+        from text import symbols2
+        from gsv_pause_repair import install_pause_repair
+        install_pause_repair(tts, mixed_state, list(symbols2.symbols), torch, log)
 
     if readings is not None:
         try:
@@ -464,19 +738,51 @@ def main() -> int:
             return 0.0, 0.0
         return mb(torch.cuda.max_memory_allocated()), mb(torch.cuda.max_memory_reserved())
 
-    def run_inference(text: str, lang: str, seed: int, speed: float):
-        """回傳（取樣率, float32 單聲道波形）。"""
+    # 情緒切換用的參考特徵快取（只有設定了情緒才會用到）：鍵是正規化後的情緒名稱，"" 是預設參考音。
+    # 每一筆存的是官方 tts.prompt_cache 的一份完整內容（語氣提示、逐字稿特徵、音色頻譜），
+    # 合成前整份換上去，官方程式比對路徑與逐字稿都相同，就不會重新計算。
+    profiles: dict[str, dict] = {}
+    # 最近一次推論的切換資訊（給回應與日誌用）
+    last_run = {"switchMs": 0.0, "cacheHit": True}
+    cache_miss_logged: set[str] = set()
+
+    def activate_profile(profile: dict) -> None:
+        cache = dict(profile["cache"])
+        # 清單要給新的副本：官方程式會就地改寫 refer_spec[0]，不可動到保存的那一份
+        cache["refer_spec"] = list(profile["cache"]["refer_spec"])
+        cache["aux_ref_audio_paths"] = list(profile["cache"]["aux_ref_audio_paths"])
+        tts.prompt_cache = cache
+
+    def profile_cache_intact(profile: dict) -> bool:
+        """推論後檢查官方程式有沒有重新計算參考特徵（有的話代表快取沒命中，切換會變慢）。"""
+        saved = profile["cache"]
+        now = tts.prompt_cache
+        if now.get("prompt_semantic") is not saved["prompt_semantic"] or now.get("phones") is not saved["phones"]:
+            return False
+        specs = now.get("refer_spec") or []
+        return len(specs) == len(saved["refer_spec"]) and all(a is b for a, b in zip(specs, saved["refer_spec"]))
+
+    def run_inference(text: str, lang: str, seed: int, speed: float, profile: dict | None = None, spans=None):
+        """回傳（取樣率, float32 單聲道波形）。profile 為 None 時走原本的單一參考音路徑。
+        spans（[(文字, 語言)]）有給時整句一次推論，各段語言照 spans；此時 text／lang 應是各段串起來的文字與第一段的語言。"""
         pin_cudnn()
+        last_run["switchMs"] = 0.0
+        last_run["cacheHit"] = True
+        if profile is not None:
+            t_switch = time.perf_counter()
+            activate_profile(profile)
+            last_run["switchMs"] = (time.perf_counter() - t_switch) * 1000.0
         inputs = {
             "text": text,
             "text_lang": LANG_TO_GSV[lang],
-            "ref_audio_path": ref_audio_str,
-            "prompt_text": ref_text,
+            "ref_audio_path": profile["refAudio"] if profile is not None else ref_audio_str,
+            "prompt_text": profile["promptText"] if profile is not None else ref_text,
             "prompt_lang": gsv_ref_lang,
+            "aux_ref_audio_paths": list(profile["aux"]) if profile is not None else [],
             "top_k": 15,
             "top_p": 1,
             "temperature": 1,
-            "text_split_method": "cut1",
+            "text_split_method": TEXT_SPLIT_METHOD,
             "batch_size": 1,
             "speed_factor": float(speed),
             "seed": int(seed),
@@ -485,10 +791,26 @@ def main() -> int:
         }
         chunks = []
         sample_rate = None
-        for sample_rate, audio in tts.run(inputs):
-            chunks.append(np.asarray(audio))
+        mixed_state["spans"] = spans
+        mixed_state["lang"] = lang
+        mixed_state["languages"] = {}
+        mixed_state["enabled"] = True
+        mixed_state["sentences"] = 0
+        mixed_state["phones"] = 0
+        try:
+            for sample_rate, audio in tts.run(inputs):
+                chunks.append(np.asarray(audio))
+        finally:
+            mixed_state["spans"] = None
+            mixed_state["languages"] = {}
+            mixed_state["enabled"] = False
         if on_cuda:
             torch.cuda.synchronize()
+        if profile is not None and not profile_cache_intact(profile):
+            last_run["cacheHit"] = False
+            if profile["label"] not in cache_miss_logged:
+                cache_miss_logged.add(profile["label"])
+                log(f"警告：語氣「{profile['label']}」的參考特徵快取未命中，官方程式重新計算了一次（切換會變慢）")
         if not chunks or sample_rate is None:
             raise RuntimeError("GPT-SoVITS 未產生任何音訊")
         audio = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
@@ -529,6 +851,82 @@ def main() -> int:
     ref_peak_mb, _ = read_peak()
     log(f"模型載入顯存尖峰 {model_peak_mb} MB｜參考音訊編碼顯存尖峰 {ref_peak_mb} MB")
 
+    # 有設定情緒時，啟動階段就把每種情緒的參考特徵算好存起來，之後切換只是換一份快取。
+    # 全程只呼叫官方物件的方法並在本行程內組合結果，不改動 GPT-SoVITS 的任何檔案。
+    if emotions:
+        if bool(getattr(tts.configs, "use_vocoder", False)) and any(e["mode"] != "self" for e in emotions):
+            fail(f"{args.version} 只支援 mode=self 的情緒參考音（anchor、blend 需要 v1、v2、v2Pro 或 v2ProPlus）")
+        try:
+            from TTS_infer_pack.text_segmentation_method import splits as prompt_end_chars
+        except Exception:
+            prompt_end_chars = set("，。？！,.?!~:：—…")
+
+        def normalize_prompt(text: str) -> str:
+            # 與官方 run() 對參考逐字稿的處理相同（去頭尾換行、句尾補標點）；先做好，官方比對快取時才會一致
+            text = text.strip("\n")
+            if text[-1] not in prompt_end_chars:
+                text += "。" if gsv_ref_lang != "en" else "."
+            return text
+
+        def prime_prompt_text(text: str) -> None:
+            phones, bert_features, norm_text = tts.text_preprocessor.segment_and_extract_feature_for_text(
+                text, gsv_ref_lang, tts.configs.version
+            )
+            tts.prompt_cache["prompt_text"] = text
+            tts.prompt_cache["prompt_lang"] = gsv_ref_lang
+            tts.prompt_cache["phones"] = phones
+            tts.prompt_cache["bert_features"] = bert_features
+            tts.prompt_cache["norm_text"] = norm_text
+
+        def take_profile(label: str, mode: str, ref_path: str, prompt: str, aux: list[str]) -> dict:
+            cache = dict(tts.prompt_cache)
+            cache["refer_spec"] = list(tts.prompt_cache["refer_spec"])
+            cache["aux_ref_audio_paths"] = list(aux)
+            return {"label": label, "mode": mode, "refAudio": ref_path, "promptText": prompt, "aux": list(aux), "cache": cache}
+
+        reset_peak()
+        t_emotions = time.perf_counter()
+        try:
+            default_prompt = normalize_prompt(ref_text)
+            tts.prompt_cache["refer_spec"] = [tts.prompt_cache["refer_spec"][0]]
+            tts.prompt_cache["aux_ref_audio_paths"] = []
+            prime_prompt_text(default_prompt)
+            default_spec = tts.prompt_cache["refer_spec"][0]
+            default_raw = (tts.prompt_cache.get("raw_audio"), tts.prompt_cache.get("raw_sr"))
+            profiles[""] = take_profile(DEFAULT_EMOTION_LABEL, "default", ref_audio_str, default_prompt, [])
+        except Exception as exc:
+            fail(f"預設參考音的特徵無法建立：{exc}")
+        for emo in emotions:
+            t_emo = time.perf_counter()
+            emo_path = str(emo["audio"])
+            try:
+                # 語氣提示（prompt_semantic）與這段音訊自己的頻譜；ref_audio_path 也記成這個情緒的路徑
+                tts.set_ref_audio(emo_path)
+                emo_spec = tts.prompt_cache["refer_spec"][0]
+                aux: list[str] = []
+                if emo["mode"] == "anchor":
+                    # 鎖音色：解碼只看預設參考音的頻譜與聲紋向量，情緒片段只留下語氣提示
+                    tts.prompt_cache["refer_spec"] = [default_spec]
+                    tts.prompt_cache["raw_audio"], tts.prompt_cache["raw_sr"] = default_raw
+                elif emo["mode"] == "blend":
+                    # 各半：與官方 aux_ref_audio_paths=[預設參考音] 得到的 refer_spec 相同（解碼時取平均）
+                    tts.prompt_cache["refer_spec"] = [emo_spec, default_spec]
+                    aux = [ref_audio_str]
+                else:
+                    tts.prompt_cache["refer_spec"] = [emo_spec]
+                emo_prompt = normalize_prompt(emo["text"])
+                prime_prompt_text(emo_prompt)
+                profiles[emo["key"]] = take_profile(emo["name"], emo["mode"], emo_path, emo_prompt, aux)
+            except Exception as exc:
+                fail(f"情緒「{emo['name']}」的參考音訊 {emo['audio'].name} 無法使用：{exc}")
+            log(f"情緒「{emo['name']}」（{emo['mode']}）參考特徵已快取｜{(time.perf_counter() - t_emo) * 1000:.0f} ms")
+        activate_profile(profiles[""])
+        emotion_peak_mb, _ = read_peak()
+        ref_peak_mb = max(ref_peak_mb, emotion_peak_mb)
+        log(
+            f"已快取 {len(emotions)} 種情緒的參考特徵｜共 {time.perf_counter() - t_emotions:.2f}s｜顯存尖峰 {emotion_peak_mb} MB"
+        )
+
     load_seconds = time.perf_counter() - load_start
     load_peak_mb = max(model_peak_mb, ref_peak_mb)
 
@@ -543,13 +941,28 @@ def main() -> int:
             try:
                 t_item = time.perf_counter()
                 reset_peak()
-                run_inference(warm_text, warm_lang, args.seed, 1.0)
+                run_inference(warm_text, warm_lang, args.seed, 1.0, profiles.get(""))
                 item_peak_mb, item_reserved_mb = read_peak()
                 warmup_peak_mb = max(warmup_peak_mb, item_peak_mb)
                 warmup_reserved_peak_mb = max(warmup_reserved_peak_mb, item_reserved_mb)
                 log(f"預熱[{warm_lang}] {time.perf_counter() - t_item:.2f}s｜顯存尖峰 {item_peak_mb} MB")
             except Exception as exc:
                 log(f"預熱推論失敗（不影響就緒）：{sanitize(str(exc))}")
+        # 每種情緒各念一句短句：確認快取的參考特徵能直接使用（沒命中會記一行警告）
+        for emo in emotions:
+            try:
+                t_item = time.perf_counter()
+                reset_peak()
+                run_inference(EMOTION_CHECK_TEXT, "zh", args.seed, 1.0, profiles[emo["key"]])
+                item_peak_mb, item_reserved_mb = read_peak()
+                warmup_peak_mb = max(warmup_peak_mb, item_peak_mb)
+                warmup_reserved_peak_mb = max(warmup_reserved_peak_mb, item_reserved_mb)
+                log(
+                    f"預熱[情緒 {emo['name']}] {time.perf_counter() - t_item:.2f}s｜"
+                    f"快取{'命中' if last_run['cacheHit'] else '未命中'}｜顯存尖峰 {item_peak_mb} MB"
+                )
+            except Exception as exc:
+                log(f"情緒「{emo['name']}」預熱推論失敗（不影響就緒）：{sanitize(str(exc))}")
         warmup_seconds = time.perf_counter() - warmup_start
         torch.cuda.empty_cache()
 
@@ -659,6 +1072,25 @@ def main() -> int:
             return {"id": req_id, "ok": False, "error": "missing text or output path"}
         if lang not in LANG_TO_GSV:
             return {"id": req_id, "ok": False, "error": f"unsupported lang: {lang or '(empty)'}"}
+        # 多語一次推論：spans 是呼叫端切好並指定語言的分段清單；只有一段時等同一般請求
+        try:
+            spans = parse_spans(req.get("spans"))
+        except ValueError as exc:
+            return {"id": req_id, "ok": False, "error": sanitize(str(exc))}
+        if spans is not None:
+            lang = spans[0][1]
+            if len(spans) == 1:
+                text, spans = spans[0][0], None
+            else:
+                text = "".join(span_text for span_text, _ in spans)
+        # 情緒：沒設定任何情緒時完全不看這個欄位；不認得的名稱退回預設語氣並記一行警告，不讓請求失敗。
+        profile = None
+        if profiles:
+            wanted = emotion_key(req.get("emotion"))
+            profile = profiles.get(wanted)
+            if profile is None:
+                log(f"警告：不認得的情緒「{sanitize(wanted)[:24]}」，改用預設語氣")
+                profile = profiles[""]
         if not begin_request(req_id):
             return cancelled_msg
 
@@ -668,7 +1100,10 @@ def main() -> int:
             speed = float(req.get("speed", args.speed))
             target_rms = float(req.get("targetRms", args.target_rms))
             reset_peak()
-            sample_rate, wav = run_inference(text, lang, seed, speed)
+            sample_rate, wav = run_inference(text, lang, seed, speed, profile, spans)
+            mixed_sentences, mixed_phones = mixed_state["sentences"], mixed_state["phones"]
+            switch_ms = round(last_run["switchMs"], 3)
+            cache_hit = bool(last_run["cacheHit"])
             peak_mb, _reserved_peak_mb = read_peak()
 
             # 取消的請求不得寫出輸出（推論本身不一定能中途停下）。
@@ -695,8 +1130,10 @@ def main() -> int:
             Path(output_pcm).write_bytes(stereo_i16.tobytes())
 
             elapsed = time.perf_counter() - t0
-            log(f"完成[{lang}] {elapsed:.2f}s｜音量增益 ×{gain:.2f}｜顯存尖峰 {peak_mb} MB")
-            return {
+            emotion_note = f"[{profile['label']}]" if profile is not None else ""
+            lang_note = "+".join(span_lang for _, span_lang in spans) if spans is not None else lang
+            log(f"完成[{lang_note}]{emotion_note} {elapsed:.2f}s｜音量增益 ×{gain:.2f}｜顯存尖峰 {peak_mb} MB")
+            response = {
                 "id": req_id,
                 "ok": True,
                 "sampleRate": sample_rate,
@@ -705,6 +1142,18 @@ def main() -> int:
                 "vramAllocatedMb": vram_now(),
                 "vramPeakMb": peak_mb,
             }
+            if spans is not None:
+                # 一次推論：實際念了幾段、官方切成幾句、總共幾個音素（供檢查有沒有漏段）
+                response["spanCount"] = len(spans)
+                response["sentenceCount"] = mixed_sentences
+                response["phoneCount"] = mixed_phones
+            if profile is not None:
+                # 實際使用的語氣、換上該語氣快取所花的時間，以及官方程式有沒有沿用快取
+                response["emotion"] = profile["label"]
+                response["emotionMode"] = profile["mode"]
+                response["refSwitchMs"] = switch_ms
+                response["refCacheHit"] = cache_hit
+            return response
         except Exception as exc:
             if is_cancelled(req_id):
                 return cancelled_msg

@@ -4,7 +4,9 @@ import type { VoiceTextBridgeContext } from "../discord/liveness.js";
 import type { OverlayUpdate } from "../live2d/overlay.js";
 import {
   SPEECH_LANG_TAG_PROMPT_SECTION,
+  buildSpeechEmotionPromptSection,
   splitTaggedSpeechSentences,
+  type TaggedSpokenSentence,
 } from "./multilingual-tts.js";
 import { TAIWAN_PREVIEW_VOICES, splitSpeechSentences, type TtsProvider } from "./tts.js";
 import type { VoiceController, VoiceSegment } from "./voice.js";
@@ -236,8 +238,8 @@ export function formatVoiceBatchPrompt(utterances: readonly VoiceUtterance[]): F
   };
 }
 
-const RESERVED_BRACKET_TAGS = new Set(["ja", "en", "zh", "live2d", "mood", "react", "followup"]);
-const RESERVED_BRACKET_TAG_RE = /^\/?(?:ja|en|zh|live2d|mood|react|followup)(?:$|[\s:：])/i;
+const RESERVED_BRACKET_TAGS = new Set(["ja", "en", "zh", "live2d", "mood", "react", "followup", "tone", "語氣", "语气"]);
+const RESERVED_BRACKET_TAG_RE = /^\/?\s*(?:ja|en|zh|live2d|mood|react|followup|tone|語氣|语气)(?:$|[\s:：=])/i;
 const SPEAKER_BRACKET_RE = /\[([^[\]\r\n]{1,120})\]|［([^［］\r\n]{1,120})］|【([^【】\r\n]{1,120})】/g;
 const NAME_LIST_SEPARATOR_RE = /[、,，]/;
 const AFTER_NAME_SEPARATOR_RE = /^[\s:：,，、]/;
@@ -645,6 +647,9 @@ export class VoiceChatPipeline {
 
     // 會自行依語系標記分段的 Provider（fish-rvc、gpt-sovits）：請主模型輸出 [ja]／[en] 標記
     const useSpeechLangTags = tts?.speechLangTags === true;
+    // 可切換情緒的 Provider（目前是有設定 TTS_GSV_EMOTIONS 的 gpt-sovits）：請主模型用 [tone:名稱] 標出語氣
+    const speechEmotions = tts?.speechEmotions ?? [];
+    const useTaggedReply = useSpeechLangTags || speechEmotions.length > 0;
     const llmStart = Date.now();
     let answer: string;
     let taggedAnswer: string | undefined;
@@ -657,13 +662,15 @@ export class VoiceChatPipeline {
       const isPart = (part: string | undefined): part is string => Boolean(part);
       const activityContext = this.options.getActivityContext?.(guildId, batch.channelId);
       const langTagSection = useSpeechLangTags ? SPEECH_LANG_TAG_PROMPT_SECTION : undefined;
+      // 語氣標記指引只由 Provider 的情緒清單決定，跨輪不變，與語系標記指引一樣放在 system 的固定段落。
+      const emotionTagSection = buildSpeechEmotionPromptSection(speechEmotions);
       const cacheLayout = this.options.promptCacheLayout ?? true;
       // 各段獨立計算預算。快取友善配置：system 只放固定段落（語音辨識提醒在最前），
       // 每輪變動的旁聽／文字銜接／活動感知放「本輪脈絡」，單人／多人風格指示固定放最後、緊貼生成位置。
       // 舊配置（回退）：全部依原順序放 extraSystemPrompt。
       const extraSystemPrompt = (
         cacheLayout
-          ? [VOICE_ASR_NOTE, guildPersonaSection, langTagSection]
+          ? [VOICE_ASR_NOTE, guildPersonaSection, langTagSection, emotionTagSection]
           : [
               VOICE_ASR_NOTE,
               guildPersonaSection,
@@ -671,6 +678,7 @@ export class VoiceChatPipeline {
               textBridge.systemNote,
               activityContext,
               langTagSection,
+              emotionTagSection,
               batch.styleInstruction,
             ]
       ).filter(isPart);
@@ -704,7 +712,7 @@ export class VoiceChatPipeline {
           ...(batch.userTurns ? { userTurns: batch.userTurns } : {}),
           onRawReply: (raw) => unwrapSpeakerBrackets(raw, knownNames),
           ...(textBridge.images && textBridge.images.length > 0 ? { images: textBridge.images } : {}),
-          ...(useSpeechLangTags
+          ...(useTaggedReply
             ? {
                 onFormattedReply: (formatted) => {
                   taggedAnswer = formatted;
@@ -730,11 +738,14 @@ export class VoiceChatPipeline {
     }
 
     // 本機多語 TTS（fish-rvc、gpt-sovits）推論時間與句長近似線性相關，縮短單句切分上限以壓低首音等待時間，並保留語系標記給 TTS
-    const spokenSentences = useSpeechLangTags
-      ? splitTaggedSpeechSentences(taggedAnswer ?? answer, 45).slice(0, MAX_SPOKEN_SENTENCES)
+    // 語氣標記在這裡解析成每一句的 emotion 並從文字剝除；沒有宣告情緒的 Provider 拿到的句子不會帶 emotion。
+    const spokenSentences: TaggedSpokenSentence[] = useTaggedReply
+      ? splitTaggedSpeechSentences(taggedAnswer ?? answer, 45, speechEmotions).slice(0, MAX_SPOKEN_SENTENCES)
       : splitSpeechSentences(answer, 90)
           .slice(0, MAX_SPOKEN_SENTENCES)
           .map((s) => ({ displayText: s, ttsInput: s }));
+    const synthOptions = (sentence: TaggedSpokenSentence): { signal: AbortSignal; emotion?: string } =>
+      sentence.emotion ? { signal, emotion: sentence.emotion } : { signal };
     if (!tts || spokenSentences.length === 0) {
       this.options.onOverlayEvent?.({
         state: "idle",
@@ -762,7 +773,7 @@ export class VoiceChatPipeline {
         const ttsStart = Date.now();
         const pcm = nextPcmPromise
           ? await nextPcmPromise
-          : await tts.synthesizeToPcm48k(currentSentence.ttsInput, { signal });
+          : await tts.synthesizeToPcm48k(currentSentence.ttsInput, synthOptions(currentSentence));
         nextPcmPromise = null;
 
         if (i === 0) {
@@ -778,7 +789,7 @@ export class VoiceChatPipeline {
         // 預先合成下一句，減少句間空檔（若插話中止則靜默吸收，避免成為未處理拒絕）
         const upcoming = spokenSentences[i + 1];
         if (upcoming) {
-          nextPcmPromise = tts.synthesizeToPcm48k(upcoming.ttsInput, { signal }).catch((err) => {
+          nextPcmPromise = tts.synthesizeToPcm48k(upcoming.ttsInput, synthOptions(upcoming)).catch((err) => {
             if (signal.aborted || isAbortError(err)) return Buffer.alloc(0);
             throw err;
           });

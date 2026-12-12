@@ -1,7 +1,10 @@
 import { Converter, type ConverterFunction } from "opencc-js/t2cn";
 import {
+  SPEECH_EMOTION_RESET_NAME,
   hasSpeechLanguageTags,
   parseSpeechLanguageTags,
+  scanSpeechEmotionTags,
+  stripSpeechEmotionTags,
   type SpeechLanguageTag,
 } from "../core/text.js";
 import { PCM_BYTES_PER_SECOND } from "./voice.js";
@@ -17,6 +20,27 @@ export const SPEECH_LANG_TAG_PROMPT_SECTION = [
   "  - 英文句子或長片語用 [en]...[/en]，例如：[en]Nice to meet you![/en]（常見短縮寫如 API、Discord、RTX 4070 Ti 不必包）。",
   "- 不要使用其他標籤，也不要巢狀包覆。",
 ].join("\n");
+
+/**
+ * 注入給主模型的語音語氣標記指引（僅在 TTS Provider 宣告 speechEmotions 且清單非空時附於語音請求）。
+ * 只列出實際可用的情緒；同一份清單永遠產生同一段文字，可安全放在 system prompt 的固定段落。
+ * 清單為空時回傳 undefined（不附任何指引）。
+ */
+export function buildSpeechEmotionPromptSection(emotions: readonly string[]): string | undefined {
+  const names = emotions.map((name) => name.trim()).filter(Boolean);
+  if (names.length === 0) return undefined;
+  const tags = names.map((name) => `[tone:${name}]`).join("、");
+  const first = names[0]!;
+  return [
+    "【語音語氣標記規則（系統解析後自動隱藏，聽眾與字幕都看不到標籤）】",
+    "- 不加標記時用的是你的預設語氣。沒有明顯情緒的句子（一般聊天、回答問題、開玩笑、吐槽、鬥嘴）都不要加語氣標記；大多數回覆應該完全沒有語氣標記。",
+    `- 只有當某一句話的情緒明顯是下列其中一種時，才在那句話的最前面加上對應標記：${tags}。`,
+    `- 標記從它所在的那一句開始生效，持續到下一個語氣標記或回覆結束；情緒過了、要回到預設語氣時寫 [tone:${SPEECH_EMOTION_RESET_NAME}]。`,
+    `- 格式範例：[tone:${first}]第一句話。[tone:${SPEECH_EMOTION_RESET_NAME}]第二句話。`,
+    "- 語氣要符合那句話實際的內容，不要為了有變化而加，也不要整段回覆都用同一種強烈語氣（例如每句都生氣）。",
+    "- 只能使用上面列出的名稱，不要自創其他名稱；語氣標記可以和其他標記並用，放在那句話的最前面即可。",
+  ].join("\n");
+}
 
 export interface LanguagePitchMap {
   zh: number;
@@ -428,7 +452,8 @@ export function segmentMultilingualTts(
   maxCharsPerSegment: number = 90,
   options: SegmentMultilingualTtsOptions = {},
 ): MultilingualTtsSegment[] {
-  const normalized = rawText
+  // 語氣標記不屬於任何一段要念的文字：不論呼叫端有沒有先處理，這裡一律剝除
+  const normalized = stripSpeechEmotionTags(rawText)
     .replace(/\r\n?/g, "\n")
     .replace(/[ \t]+/g, " ")
     .trim();
@@ -506,9 +531,17 @@ export function segmentMultilingualTts(
 export interface TaggedSpokenSentence {
   /** 給 OBS 字幕與日誌顯示的乾淨純文字（不含任何語系標籤）。 */
   displayText: string;
-  /** 給多語 TTS 的含語系標籤文字（保留 [ja]/[en] 標記）。 */
+  /** 給多語 TTS 的含語系標籤文字（保留 [ja]/[en] 標記；不含語氣標記）。 */
   ttsInput: string;
+  /** 這一句要用的情緒（設定檔裡的原名）；預設語氣時沒有這個欄位。 */
+  emotion?: string;
 }
+
+/** 分句期間暫時代替語氣標記的私用區字元（不會出現在任何輸出）。 */
+const EMOTION_MARK_OPEN = "\u{E000}";
+const EMOTION_MARK_CLOSE = "\u{E001}";
+const EMOTION_MARK_RE = /\u{E000}(\d+)\u{E001}/gu;
+const EMOTION_MARK_CHARS_RE = /[\u{E000}\u{E001}]/gu;
 
 function cleanSpokenSpanText(text: string): string {
   return text
@@ -549,17 +582,36 @@ function serializeSpokenSpans(spans: ReadonlyArray<{ lang: TtsLanguage | null; t
 }
 
 /**
- * 將可能帶有 [ja]/[en] 語系標記的語音回覆切成自然短句：
+ * 將可能帶有 [ja]/[en] 語系標記與 [tone:名稱] 語氣標記的語音回覆切成自然短句：
  * - 每個短句同時產出乾淨的 displayText（供字幕顯示）與保留語系標記的 ttsInput（供 TTS 合成）
  * - 若斷句剛好發生在 [ja]...[/ja] 中間，切開後的每一句會自動補上成對標籤
+ * - 語氣標記一律剝除，不論 emotions 有沒有給。emotions 是可用的情緒名稱：
+ *   標記以「句」為單位生效——一句裡只要出現標記，整句就用那個情緒（一句有多個時取第一個），
+ *   並延續到後面的句子，直到下一個標記為止（延續的是該句最後一個標記）；
+ *   不認得的名稱、保留名稱（平常／預設…）與 [/tone] 都是回到預設語氣；
+ *   沒有右括號的殘缺標記只會被剝除，不套用情緒（剝除規則見 scanSpeechEmotionTags，與對話引擎的剝除結果相同）。
+ *   一句只會有一種情緒，所以不會為了換語氣把句子切成零碎片段。
  */
 export function splitTaggedSpeechSentences(
   taggedText: string,
   maxCharsPerSentence: number = 45,
+  emotions: readonly string[] = [],
 ): TaggedSpokenSentence[] {
-  const rawSpans = hasSpeechLanguageTags(taggedText)
-    ? parseSpeechLanguageTags(taggedText)
-    : [{ lang: null as TtsLanguage | null, text: taggedText }];
+  // 先把語氣標記換成不會被後續清理動到的暫時記號，等切好句子再判定每句的情緒
+  const scanned = scanSpeechEmotionTags(taggedText.replace(EMOTION_MARK_CHARS_RE, ""), emotions);
+  let marked = "";
+  let scanCursor = 0;
+  // 網址先在各區段內移除，避免網址的非空白比對把緊鄰的記號一起吃掉
+  const stripUrls = (chunk: string): string => chunk.replace(/https?:\/\/\S+/g, " ");
+  scanned.marks.forEach((mark, i) => {
+    marked += `${stripUrls(scanned.text.slice(scanCursor, mark.index))}${EMOTION_MARK_OPEN}${i}${EMOTION_MARK_CLOSE}`;
+    scanCursor = mark.index;
+  });
+  marked += scanned.marks.length > 0 ? stripUrls(scanned.text.slice(scanCursor)) : scanned.text;
+
+  const rawSpans = hasSpeechLanguageTags(marked)
+    ? parseSpeechLanguageTags(marked)
+    : [{ lang: null as TtsLanguage | null, text: marked }];
 
   const cleanedSpans = rawSpans
     .map((span) => ({ lang: span.lang, text: cleanSpokenSpanText(span.text) }))
@@ -590,19 +642,33 @@ export function splitTaggedSpeechSentences(
 
   // 若單句可見字數超過上限，再依子句標點（，,、；;）切分
   const results: TaggedSpokenSentence[] = [];
+  let carriedEmotion: string | null = null;
+  const pushResult = (spans: Array<{ lang: TtsLanguage | null; text: string }>, emotion: string | null): void => {
+    const serialized = serializeSpokenSpans(spans);
+    if (!serialized) return;
+    results.push(emotion ? { ...serialized, emotion } : serialized);
+  };
   for (const group of sentenceSpanGroups) {
+    // 取出這一句裡的語氣記號並移除：整句用第一個，往後延續最後一個
+    const marksInSentence: Array<string | null> = [];
+    for (const span of group) {
+      for (const match of span.text.matchAll(EMOTION_MARK_RE)) {
+        marksInSentence.push(scanned.marks[Number(match[1])]?.emotion ?? null);
+      }
+      span.text = span.text.replace(EMOTION_MARK_RE, "");
+    }
+    const sentenceEmotion: string | null = marksInSentence.length > 0 ? marksInSentence[0]! : carriedEmotion;
+    if (marksInSentence.length > 0) carriedEmotion = marksInSentence[marksInSentence.length - 1]!;
     const visibleLen = group.reduce((acc, s) => acc + s.text.trim().length, 0);
     if (visibleLen <= maxCharsPerSentence) {
-      const serialized = serializeSpokenSpans(group);
-      if (serialized) results.push(serialized);
+      pushResult(group, sentenceEmotion);
       continue;
     }
 
     let bucket: Array<{ lang: TtsLanguage | null; text: string }> = [];
     let bucketLen = 0;
     const flushBucket = (): void => {
-      const serialized = serializeSpokenSpans(bucket);
-      if (serialized) results.push(serialized);
+      pushResult(bucket, sentenceEmotion);
       bucket = [];
       bucketLen = 0;
     };
@@ -663,4 +729,74 @@ export function concatPcmSegmentsWithGap(segments: readonly Buffer[], gapMs: num
     }
   }
   return Buffer.concat(parts);
+}
+
+const PCM_FRAME_BYTES = 4;
+
+export interface TrimPcmSilenceOptions {
+  /** 是否修掉開頭／結尾的靜音（預設都修）。 */
+  head?: boolean;
+  tail?: boolean;
+  /** 低於這個均方根振幅（0～1）的音框視為靜音。 */
+  thresholdRms?: number;
+  /** 在有聲音的部分前後各保留多少毫秒，避免切到氣音與尾音。 */
+  keepMs?: number;
+}
+
+/**
+ * 修掉 48kHz stereo 16-bit LE PCM 開頭與結尾的靜音（以 10ms 音框的均方根振幅判定）。
+ * 整段都是靜音時原樣回傳（交給呼叫端決定要不要用）。不改動輸入的緩衝區。
+ */
+export function trimPcmSilence(pcm: Buffer, options: TrimPcmSilenceOptions = {}): Buffer {
+  const thresholdRms = options.thresholdRms ?? 0.005;
+  const keepMs = options.keepMs ?? 15;
+  const frameBytes = Math.floor(PCM_BYTES_PER_SECOND / 100) & ~3;
+  const total = pcm.length - (pcm.length % PCM_FRAME_BYTES);
+  if (total < frameBytes) return pcm;
+
+  const isActive = (start: number): boolean => {
+    const end = Math.min(total, start + frameBytes);
+    let sumSq = 0;
+    for (let i = start; i < end; i += 2) {
+      const v = pcm.readInt16LE(i) / 32768;
+      sumSq += v * v;
+    }
+    return Math.sqrt(sumSq / ((end - start) / 2)) >= thresholdRms;
+  };
+
+  let first = -1;
+  for (let pos = 0; pos < total; pos += frameBytes) {
+    if (isActive(pos)) {
+      first = pos;
+      break;
+    }
+  }
+  if (first < 0) return pcm;
+  let lastEnd = total;
+  for (let pos = first + Math.floor((total - 1 - first) / frameBytes) * frameBytes; pos >= first; pos -= frameBytes) {
+    if (isActive(pos)) {
+      lastEnd = Math.min(total, pos + frameBytes);
+      break;
+    }
+  }
+
+  const keepBytes = Math.max(0, Math.floor((keepMs / 1000) * PCM_BYTES_PER_SECOND) & ~3);
+  const start = options.head === false ? 0 : Math.max(0, first - keepBytes);
+  const end = options.tail === false ? pcm.length : Math.min(total, lastEnd + keepBytes);
+  if (start === 0 && end === pcm.length) return pcm;
+  return pcm.subarray(start, end);
+}
+
+/**
+ * 接合同一句話裡分開合成的各段（多語句子的分段合成路徑）：
+ * 每一段朝向接縫的那一側先修掉靜音（合成引擎補在段尾的固定空白、各段自己的頭尾靜音），
+ * 再以一個短間隔接起來；整句最前面與最後面的靜音保留（句與句之間的停頓不變）。
+ */
+export function concatPcmSegmentsTrimmed(segments: readonly Buffer[], gapMs: number = 40): Buffer {
+  const nonEmpty = segments.filter((buf) => buf.length >= 4);
+  if (nonEmpty.length <= 1) return concatPcmSegmentsWithGap(nonEmpty, gapMs);
+  const trimmed = nonEmpty.map((buf, i) =>
+    trimPcmSilence(buf, { head: i > 0, tail: i < nonEmpty.length - 1 }),
+  );
+  return concatPcmSegmentsWithGap(trimmed, gapMs);
 }

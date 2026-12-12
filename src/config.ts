@@ -1,7 +1,13 @@
+import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
+import {
+  SPEECH_EMOTION_DEFAULT_NAMES,
+  SPEECH_EMOTION_NAME_RE,
+  normalizeSpeechEmotionName,
+} from "./core/text.js";
 import { toQwen3AsrHotwords, toQwen3AsrLanguage } from "./voice/asr-model.js";
 
 /** 專案根目錄：src/ 與 dist/ 皆位於根目錄下一層，因此 tsx 與 build 後行為一致，且不依賴 cwd。 */
@@ -148,6 +154,140 @@ export type GsvLanguage = (typeof GSV_LANGUAGES)[number];
 export const GSV_VERSIONS = ["v1", "v2", "v3", "v4", "v2Pro", "v2ProPlus", "v5dev", "v5turbo"] as const;
 export type GsvVersion = (typeof GSV_VERSIONS)[number];
 
+/**
+ * 情緒參考音的音色來源：
+ * - self：情緒片段是唯一的參考音（語氣與音色都來自它）。
+ * - anchor：情緒片段只給語氣，音色只用預設參考音（鎖音色）。
+ * - blend：音色取情緒片段與預設參考音的平均（各半）。
+ */
+export const GSV_EMOTION_MODES = ["self", "anchor", "blend"] as const;
+export type GsvEmotionMode = (typeof GSV_EMOTION_MODES)[number];
+/** anchor／blend 要把語氣與音色拆開給，只有不經聲碼器的版本做得到。 */
+export const GSV_EMOTION_SPLIT_VERSIONS: readonly GsvVersion[] = ["v1", "v2", "v2Pro", "v2ProPlus"];
+export const GSV_MAX_EMOTIONS = 12;
+
+export interface GsvEmotionConfig {
+  /** 情緒名稱：主模型在 [tone:名稱] 標記裡寫的就是它。 */
+  name: string;
+  /** 情緒參考音訊（3～10 秒）與其逐字稿。 */
+  refAudioPath: string;
+  refTextPath: string;
+  mode: GsvEmotionMode;
+  /** 這個情緒專用的語速倍率；未設定時沿用 TTS_GSV_SPEED。 */
+  speed: number | undefined;
+}
+
+function isFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 解析 TTS_GSV_EMOTIONS：以分號（或換行）分隔多個情緒，每個情緒寫成
+ * 「名稱=參考音路徑[,text=逐字稿路徑][,mode=self|anchor|blend][,speed=倍率]」。
+ * 逐字稿預設是參考音同名的 .txt；mode 預設用 defaultMode；speed 預設沿用 TTS_GSV_SPEED。
+ * 格式錯誤、名稱重複（繁簡、全半形、大小寫視為相同）、檔案不存在都拋出指名是哪一個情緒的 ConfigError。空字串回傳空陣列。
+ * options.checkFiles 為 false 時不檢查檔案是否存在（語音功能停用時用，與其他必填項的處理一致）。
+ */
+export function parseGsvEmotions(
+  raw: string | undefined,
+  defaultMode: GsvEmotionMode = "self",
+  resolvePath: (value: string) => string = (value) => resolvePersonaPath(value),
+  options: { checkFiles?: boolean } = {},
+): GsvEmotionConfig[] {
+  const checkFiles = options.checkFiles !== false;
+  const entries = (raw ?? "")
+    .split(/[;\r\n]+/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const fail = (message: string): never => {
+    throw new ConfigError(`TTS_GSV_EMOTIONS ${message}`);
+  };
+  if (entries.length > GSV_MAX_EMOTIONS) fail(`最多只能設定 ${GSV_MAX_EMOTIONS} 個情緒`);
+
+  const reserved = new Set(SPEECH_EMOTION_DEFAULT_NAMES.map(normalizeSpeechEmotionName));
+  const seen = new Map<string, string>();
+  const emotions: GsvEmotionConfig[] = [];
+  for (const entry of entries) {
+    const eq = entry.indexOf("=");
+    if (eq <= 0) fail(`的「${entry}」格式錯誤：每個情緒要寫成 名稱=參考音路徑`);
+    const name = entry.slice(0, eq).trim();
+    const label = `的情緒「${name}」`;
+    if (!SPEECH_EMOTION_NAME_RE.test(name)) {
+      fail(`的情緒名稱「${name}」格式錯誤：只能用 1～16 個文字、數字、底線或連字號`);
+    }
+    const key = normalizeSpeechEmotionName(name);
+    if (reserved.has(key)) {
+      fail(`${label}是保留名稱（${SPEECH_EMOTION_DEFAULT_NAMES.join("、")} 代表預設語氣），請換一個名稱`);
+    }
+    const earlier = seen.get(key);
+    if (earlier !== undefined) {
+      fail(
+        earlier === name
+          ? `${label}重複設定`
+          : `${label}與「${earlier}」重複設定（繁簡、全半形、大小寫不同仍視為同一個名稱）`,
+      );
+    }
+    seen.set(key, name);
+
+    const [audioRaw = "", ...optionParts] = entry
+      .slice(eq + 1)
+      .split(",")
+      .map((part) => part.trim());
+    if (!audioRaw) fail(`${label}沒有寫參考音路徑`);
+    if (audioRaw.includes("=")) {
+      fail(`${label}的第一個欄位必須是參考音路徑（選項要寫在路徑後面；路徑不可含等號）`);
+    }
+    let textRaw: string | undefined;
+    let mode: GsvEmotionMode = defaultMode;
+    let speed: number | undefined;
+    for (const part of optionParts) {
+      if (!part) continue;
+      const optEq = part.indexOf("=");
+      const optKey = (optEq > 0 ? part.slice(0, optEq) : part).trim().toLowerCase();
+      const optValue = optEq > 0 ? part.slice(optEq + 1).trim() : "";
+      if (optEq <= 0 || !optValue) fail(`${label}的選項「${part}」格式錯誤：要寫成 選項=值`);
+      if (optKey === "text") {
+        textRaw = optValue;
+      } else if (optKey === "mode") {
+        const found = GSV_EMOTION_MODES.find((item) => item === optValue.toLowerCase());
+        if (!found) fail(`${label}的 mode 只支援 ${GSV_EMOTION_MODES.join("、")}`);
+        mode = found!;
+      } else if (optKey === "speed") {
+        const value = /^\d+(\.\d+)?$/.test(optValue) ? Number(optValue) : Number.NaN;
+        if (!(value >= 0.5 && value <= 2)) fail(`${label}的 speed 必須是介於 0.5 與 2 之間的數字`);
+        speed = value;
+      } else {
+        fail(`${label}有不認得的選項「${optKey}」（可用：text、mode、speed）`);
+      }
+    }
+
+    const refAudioPath = resolvePath(audioRaw);
+    const refTextPath = textRaw
+      ? resolvePath(textRaw)
+      : path.join(path.dirname(refAudioPath), `${path.basename(refAudioPath, path.extname(refAudioPath))}.txt`);
+    if (checkFiles && !isFile(refAudioPath)) fail(`${label}找不到參考音訊：${refAudioPath}`);
+    if (checkFiles && !isFile(refTextPath)) {
+      fail(
+        `${label}找不到逐字稿：${refTextPath}${textRaw ? "" : "（預設找參考音同名的 .txt，可用 text=路徑 另外指定）"}`,
+      );
+    }
+    emotions.push({ name, refAudioPath, refTextPath, mode, speed });
+  }
+  return emotions;
+}
+
+/**
+ * 一句話裡有多段語言（中日、中英混合）時的合成方式：
+ * - single：整句送 worker 一次，各段語言由我們指定，一次推論念完（失敗時自動退回 segments）。
+ * - segments：逐段分開合成，修掉每段頭尾的空白後接起來。
+ */
+export const GSV_MIXED_LANG_MODES = ["single", "segments"] as const;
+export type GsvMixedLangMode = (typeof GSV_MIXED_LANG_MODES)[number];
+
 export interface GptSovitsTtsConfig {
   /** GPT-SoVITS 專用 Python 直譯器。 */
   python: string;
@@ -164,6 +304,12 @@ export interface GptSovitsTtsConfig {
   seed: number;
   /** 語速倍率（1.0 為原速）。 */
   speed: number;
+  /** 可切換的情緒參考音（TTS_GSV_EMOTIONS）；空陣列表示只用預設參考音，行為與未支援情緒前相同。 */
+  emotions: GsvEmotionConfig[];
+  /** 多語句子的合成方式（TTS_GSV_MIXED_LANG）；單一語言的句子不受影響。 */
+  mixedLang: GsvMixedLangMode;
+  /** 中文輕聲「的」後候選停頓修正，未指定時啟用。 */
+  pauseRepair?: boolean;
   /** 輸出音量目標（有聲音框的 RMS，0～0.5）；0 表示不調整音量。 */
   targetRms: number;
   maxPending: number;
@@ -570,6 +716,26 @@ function loadVoiceConfig(env: Env): VoiceConfig {
       throw new ConfigError("TTS_GSV_DEVICE 只支援 cuda 或 cpu");
     }
 
+    const emotionModeRaw = env.TTS_GSV_EMOTION_MODE?.trim().toLowerCase() || "self";
+    const emotionMode = GSV_EMOTION_MODES.find((mode) => mode === emotionModeRaw);
+    if (!emotionMode) {
+      throw new ConfigError(`TTS_GSV_EMOTION_MODE 只支援 ${GSV_EMOTION_MODES.join("、")}`);
+    }
+    // 語音停用時只檢查寫法，不要求情緒參考音檔案已經存在（與上面的必填項相同）
+    const emotions = parseGsvEmotions(env.TTS_GSV_EMOTIONS, emotionMode, undefined, { checkFiles: enabled });
+    const splitEmotion = emotions.find((emotion) => emotion.mode !== "self");
+    if (splitEmotion && !GSV_EMOTION_SPLIT_VERSIONS.includes(version)) {
+      throw new ConfigError(
+        `TTS_GSV_EMOTIONS 的情緒「${splitEmotion.name}」用了 mode=${splitEmotion.mode}，但 ${version} 只支援 mode=self（anchor、blend 僅支援 ${GSV_EMOTION_SPLIT_VERSIONS.join("、")}）`,
+      );
+    }
+
+    const mixedLangRaw = env.TTS_GSV_MIXED_LANG?.trim().toLowerCase() || "single";
+    const mixedLang = GSV_MIXED_LANG_MODES.find((mode) => mode === mixedLangRaw);
+    if (!mixedLang) {
+      throw new ConfigError(`TTS_GSV_MIXED_LANG 只支援 ${GSV_MIXED_LANG_MODES.join("、")}`);
+    }
+
     if (pythonRaw && repoRaw && refAudioRaw && refTextRaw) {
       gptSovits = {
         python: resolvePersonaPath(pythonRaw),
@@ -582,6 +748,9 @@ function loadVoiceConfig(env: Env): VoiceConfig {
         device: gsvDeviceRaw,
         seed: readInt(env, "TTS_GSV_SEED", 42, 0, 2147483647),
         speed: readFloat(env, "TTS_GSV_SPEED", 1.0, 0.5, 2),
+        emotions,
+        mixedLang,
+        pauseRepair: readBool(env, "TTS_GSV_PAUSE_REPAIR", true),
         targetRms: readFloat(env, "TTS_GSV_TARGET_RMS", 0.1, 0, 0.5),
         maxPending: readInt(env, "TTS_GSV_MAX_PENDING", 6, 1, 32),
         startupTimeoutMs: readInt(env, "TTS_GSV_STARTUP_TIMEOUT_MS", 120000, 10000, 300000),

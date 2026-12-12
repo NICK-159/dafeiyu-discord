@@ -10,6 +10,7 @@ import {
   MESSAGE_OVERHEAD_TOKENS,
   estimateMessageTokens,
   estimateTokens,
+  stripSpeechEmotionTags,
   stripSpeechLanguageTags,
   truncateToTokens,
 } from "./text.js";
@@ -523,7 +524,8 @@ export class ChatEngine implements Replier {
       const safeText = cleanedEcho.trim() || "……";
       const formatted = this.formatReply ? this.formatReply(safeText) : safeText;
       context?.onFormattedReply?.(formatted);
-      const answer = stripSpeechLanguageTags(formatted).trim() || "……";
+      // 語系標記與語氣標記只給語音合成用（經 onFormattedReply 交出去）；回傳值、歷史與逐字稿一律是剝除後的文字。
+      const answer = stripSpeechEmotionTags(stripSpeechLanguageTags(formatted)).trim() || "……";
       // 用了過期脈絡的那一輪不留在短期歷史：提問發生在 reset／失效之前，回覆也可能引用已刪除的記憶。
       if (!staleContext) {
         for (const userMessage of built.historyUserMessages) {

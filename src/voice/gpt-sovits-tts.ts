@@ -1,7 +1,8 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { PROJECT_ROOT, type GptSovitsTtsConfig } from "../config.js";
+import { PROJECT_ROOT, type GptSovitsTtsConfig, type GsvEmotionConfig } from "../config.js";
+import { normalizeSpeechEmotionName } from "../core/text.js";
 import {
   NdjsonPythonWorker,
   SerialSynthQueue,
@@ -9,6 +10,7 @@ import {
   type PersistentWorkerClient,
 } from "./fish-rvc-tts.js";
 import {
+  concatPcmSegmentsTrimmed,
   concatPcmSegmentsWithGap,
   segmentMultilingualTts,
   type LanguagePitchMap,
@@ -184,11 +186,33 @@ export async function loadGsvReadingsFile(filePath: string): Promise<GsvReadings
   }
 }
 
-/** 組出 GPT-SoVITS worker 的命令列參數。workDir 用來放官方程式會改寫的設定檔副本，不寫進 repo。 */
+export const GSV_EMOTIONS_FILE_NAME = "emotions.json";
+
+/** 交給 worker 的情緒清單檔內容（放在 workDir；語速由每次請求帶入，不寫在這裡）。 */
+export function buildGsvEmotionsFile(emotions: readonly GsvEmotionConfig[]): {
+  version: 1;
+  emotions: Array<{ name: string; refAudio: string; refText: string; mode: string }>;
+} {
+  return {
+    version: 1,
+    emotions: emotions.map((emotion) => ({
+      name: emotion.name,
+      refAudio: emotion.refAudioPath,
+      refText: emotion.refTextPath,
+      mode: emotion.mode,
+    })),
+  };
+}
+
+/**
+ * 組出 GPT-SoVITS worker 的命令列參數。workDir 用來放官方程式會改寫的設定檔副本，不寫進 repo。
+ * emotionsFile 只在有設定情緒時給；沒給時參數與未支援情緒前完全相同。
+ */
 export function buildGptSovitsWorkerArgs(
   cfg: GptSovitsTtsConfig,
   readingsPath: string,
   workDir: string,
+  emotionsFile?: string,
 ): string[] {
   return [
     "--repo",
@@ -213,6 +237,8 @@ export function buildGptSovitsWorkerArgs(
     String(cfg.speed),
     "--target-rms",
     String(cfg.targetRms),
+    ...(cfg.pauseRepair === false ? ["--no-pause-repair"] : []),
+    ...(emotionsFile ? ["--emotions-file", emotionsFile] : []),
   ];
 }
 
@@ -229,14 +255,46 @@ export interface GptSovitsTtsProviderOptions {
   createWorker?: () => Promise<GptSovitsWorkerBundle>;
 }
 
+/** 多語句子一次推論時交給 worker 的一段文字與它的語言。 */
+export interface GsvSpan {
+  text: string;
+  lang: MultilingualTtsSegment["lang"];
+}
+
+/**
+ * 把分段結果整理成一次推論用的清單：相鄰同語言的段落併成一段（英文之間補空白），
+ * 所以清單超過一段就代表這一句真的有語言切換。
+ */
+export function buildGsvSpans(segments: readonly MultilingualTtsSegment[]): GsvSpan[] {
+  const spans: GsvSpan[] = [];
+  for (const seg of segments) {
+    const text = seg.ttsText.trim();
+    if (!text) continue;
+    const prev = spans[spans.length - 1];
+    if (prev && prev.lang === seg.lang) {
+      const needsSpace = seg.lang === "en" || (/[A-Za-z0-9]$/.test(prev.text) && /^[A-Za-z0-9]/.test(text));
+      prev.text = needsSpace ? `${prev.text} ${text}` : `${prev.text}${text}`;
+    } else {
+      spans.push({ text, lang: seg.lang });
+    }
+  }
+  return spans;
+}
+
 /** GPT-SoVITS 不經 RVC，沒有音高偏移；分段函式仍需要一組音高表。 */
 const NO_PITCH_SHIFT: LanguagePitchMap = { zh: 0, en: 0, ja: 0 };
-const SEGMENT_GAP_MS = 110;
+/** 多語句子分段合成時，修掉各段朝向接縫那一側的靜音後，段與段之間留的短間隔。 */
+const MIXED_SEGMENT_GAP_MS = 40;
+/** 單一語言的句子因長度上限被切成多段時的間隔（不修靜音，維持原本的行為）。 */
+const SAME_LANG_SEGMENT_GAP_MS = 110;
 
 /**
  * GPT-SoVITS 本機多語 TTS Provider（不經 RVC）：
  * - 常駐單一 Python worker（啟動一次、重複使用）
- * - 重用 segmentMultilingualTts 切出 zh／en／ja 段，逐段帶「明確語言」送 worker，不用官方的 auto 自動判斷
+ * - 重用 segmentMultilingualTts 切出 zh／en／ja 段，語言一律由這裡明確指定，不用官方的 auto 自動判斷
+ * - 多語句子（TTS_GSV_MIXED_LANG）：single＝整句帶分段清單送 worker 一次推論（失敗自動退回分段）；
+ *   segments＝逐段送 worker，修掉各段朝向接縫那一側的靜音後以短間隔相接。
+ *   單一語言的句子兩種設定都一樣（含超過長度上限被切成多段的：逐段送、110ms 間隔、不修靜音）
  * - 中文段原樣送出繁體：官方文字前端會自行轉簡體，讀音由 worker 內的讀音表調整，因此不做繁轉簡與語氣詞換字
  * - 佇列上限、排隊中與執行中的 AbortSignal 取消、逾時重建、關閉清理皆與 FishRvcTtsProvider 相同
  * - 輸出標準 48kHz / stereo / 16-bit LE PCM（音量正規化與防削波在 worker 內完成）
@@ -245,7 +303,12 @@ export class GptSovitsTtsProvider implements TtsProvider {
   readonly name = "gpt-sovits";
   readonly defaultVoice = "dafeiyu-gpt-sovits";
   readonly speechLangTags = true;
+  /** 可切換的情緒名稱（TTS_GSV_EMOTIONS）；沒設定時是空陣列，語音聊天就不會要求語氣標記。 */
+  readonly speechEmotions: readonly string[];
   readonly previewLabel = "大肥魚多語聲線（GPT-SoVITS）";
+
+  private readonly emotionsByKey: Map<string, GsvEmotionConfig>;
+  private readonly warnedEmotions = new Set<string>();
 
   private bundlePromise: Promise<GptSovitsWorkerBundle> | null = null;
   private bundle: GptSovitsWorkerBundle | null = null;
@@ -254,6 +317,21 @@ export class GptSovitsTtsProvider implements TtsProvider {
 
   constructor(private readonly options: GptSovitsTtsProviderOptions) {
     this.synthQueue = new SerialSynthQueue(options.config.maxPending);
+    const emotions = options.config.emotions ?? [];
+    this.speechEmotions = emotions.map((emotion) => emotion.name);
+    this.emotionsByKey = new Map(emotions.map((emotion) => [normalizeSpeechEmotionName(emotion.name), emotion]));
+  }
+
+  /** 把呼叫端給的情緒名稱對到設定；沒給或不認得時回傳 undefined（用預設語氣），不認得的名稱只警告一次。 */
+  private resolveEmotion(name: string | undefined): GsvEmotionConfig | undefined {
+    const key = normalizeSpeechEmotionName(name ?? "");
+    if (!key) return undefined;
+    const emotion = this.emotionsByKey.get(key);
+    if (!emotion && !this.warnedEmotions.has(key) && this.warnedEmotions.size < 32) {
+      this.warnedEmotions.add(key);
+      this.log(`不認得的情緒「${key.slice(0, 16)}」，改用預設語氣`);
+    }
+    return emotion;
   }
 
   private log(message: string): void {
@@ -284,11 +362,18 @@ export class GptSovitsTtsProvider implements TtsProvider {
     await loadGsvReadingsFile(readingsPath);
 
     const workDir = await mkdtemp(path.join(os.tmpdir(), "dafeiyu-gsv-"));
+    // 情緒清單寫成暫存檔交給 worker（路徑可能含空白或非 ASCII 字元，不走命令列）
+    let emotionsFile: string | undefined;
+    const emotions = [...this.emotionsByKey.values()];
+    if (emotions.length > 0) {
+      emotionsFile = path.join(workDir, GSV_EMOTIONS_FILE_NAME);
+      await writeFile(emotionsFile, JSON.stringify(buildGsvEmotionsFile(emotions)), "utf8");
+    }
     const worker = new NdjsonPythonWorker(
       "gpt-sovits",
       cfg.python,
       path.join(PROJECT_ROOT, "scripts", "tts", "gpt_sovits_worker.py"),
-      buildGptSovitsWorkerArgs(cfg, readingsPath, workDir),
+      buildGptSovitsWorkerArgs(cfg, readingsPath, workDir, emotionsFile),
       cfg.startupTimeoutMs,
       this.options.onLog,
       // 不在 GPT-SoVITS 目錄內產生 __pycache__
@@ -338,6 +423,9 @@ export class GptSovitsTtsProvider implements TtsProvider {
       simplifyChinese: false,
     });
     if (segments.length === 0) return Buffer.alloc(0);
+    const emotion = this.resolveEmotion(opts.emotion);
+    const spans = buildGsvSpans(segments);
+    const singleShot = spans.length > 1 && this.options.config.mixedLang === "single";
 
     return this.enqueue(async () => {
       if (signal?.aborted) throw makeAbortError();
@@ -347,40 +435,59 @@ export class GptSovitsTtsProvider implements TtsProvider {
 
       const workDir = await mkdtemp(path.join(os.tmpdir(), "dafeiyu-tts-job-"));
       try {
+        if (singleShot) {
+          try {
+            const pcm = await this.synthesizeSingleShot(bundle, workDir, spans, emotion, signal);
+            if (signal?.aborted) throw makeAbortError();
+            return concatPcmSegmentsWithGap([pcm], 0);
+          } catch (error) {
+            // 取消、逾時（worker 已重設）與關閉照常往外拋；其餘失敗退回逐段合成，這一句仍念得出來
+            const name = error instanceof Error ? error.name : "";
+            if (signal?.aborted || this.closed || name === "AbortError" || name === "TimeoutError") throw error;
+            this.log(
+              `一次念完失敗，這一句改用分段合成：${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
         const pcmParts: Buffer[] = [];
         for (let i = 0; i < segments.length; i++) {
           if (signal?.aborted) throw makeAbortError();
-          const pcm = await this.synthesizeSegment(bundle, workDir, i, segments[i]!, signal);
+          const pcm = await this.synthesizeSegment(bundle, workDir, i, segments[i]!, emotion, signal);
           if (signal?.aborted) throw makeAbortError();
           if (pcm.length > 0) pcmParts.push(pcm);
         }
         if (signal?.aborted) throw makeAbortError();
-        return concatPcmSegmentsWithGap(pcmParts, SEGMENT_GAP_MS);
+        // 只有真的有語言切換的句子才修接縫的靜音；單一語言被長度上限切開的多段照原本的方式相接
+        return spans.length > 1
+          ? concatPcmSegmentsTrimmed(pcmParts, MIXED_SEGMENT_GAP_MS)
+          : concatPcmSegmentsWithGap(pcmParts, SAME_LANG_SEGMENT_GAP_MS);
       } finally {
         await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
       }
     }, signal);
   }
 
-  private async synthesizeSegment(
+  /** 送一個合成請求給 worker 並讀回 PCM；label 是日誌行的開頭（哪一段、什麼語言）。 */
+  private async requestSynthesis(
     bundle: GptSovitsWorkerBundle,
-    workDir: string,
-    index: number,
-    seg: MultilingualTtsSegment,
+    outPcm: string,
+    label: string,
+    fields: Record<string, unknown>,
+    emotion: GsvEmotionConfig | undefined,
     signal?: AbortSignal,
   ): Promise<Buffer> {
     const cfg = this.options.config;
-    const outPcm = path.join(workDir, `seg_${index}_out.pcm`);
     const res = await bundle.worker.request(
       {
         cmd: "synthesize",
-        text: seg.ttsText,
-        // 一律明確指定語言：官方 auto 模式會把日文後緊接的中文語氣詞併進日文段而漏念
-        lang: seg.lang,
+        ...fields,
         seed: cfg.seed,
-        speed: cfg.speed,
+        // 語速不會從參考音帶過來，所以每種情緒可以有自己的倍率
+        speed: emotion?.speed ?? cfg.speed,
         targetRms: cfg.targetRms,
         outputPcm: outPcm,
+        // 預設語氣不帶 emotion 欄位（與未支援情緒前的請求相同）
+        ...(emotion ? { emotion: emotion.name } : {}),
       },
       this.options.timeoutMs,
       signal,
@@ -391,10 +498,60 @@ export class GptSovitsTtsProvider implements TtsProvider {
     if (pcm.length === 0) {
       throw new Error("GPT-SoVITS 未產出有效 PCM 音訊");
     }
+    // 正常不會發生（名稱已先對過設定）：worker 回報用的不是要求的情緒，代表它退回了預設語氣
+    if (emotion && typeof res.emotion === "string" && res.emotion !== emotion.name) {
+      this.log(`worker 沒有套用情緒「${emotion.name}」，這一段改用「${res.emotion}」語氣`);
+    }
+    // 有設定情緒時，日誌多一格標出實際用的語氣（worker 回報的為準）
+    const emotionLabel =
+      this.speechEmotions.length > 0 ? `[${res.emotion ?? emotion?.name ?? "預設"}]` : "";
+    const phoneNote = typeof res.phoneCount === "number" ? `｜音素=${res.phoneCount}` : "";
+    const switchNote =
+      typeof res.refSwitchMs === "number"
+        ? `｜換語氣=${res.refSwitchMs}ms${res.refCacheHit === false ? "（快取未命中）" : ""}`
+        : "";
     this.log(
-      `分段[${index + 1}][${seg.lang}] 合成=${res.elapsedSeconds ?? "?"}s｜音長=${res.audioSeconds ?? "?"}s｜顯存尖峰=${res.vramPeakMb ?? "?"} MB`,
+      `${label}${emotionLabel} 合成=${res.elapsedSeconds ?? "?"}s｜音長=${res.audioSeconds ?? "?"}s｜顯存尖峰=${res.vramPeakMb ?? "?"} MB${phoneNote}${switchNote}`,
     );
     return pcm;
+  }
+
+  /** 多語句子一次念完：整句只送 worker 一次，各段的語言由 spans 指定（不經官方的自動語言偵測）。 */
+  private async synthesizeSingleShot(
+    bundle: GptSovitsWorkerBundle,
+    workDir: string,
+    spans: GsvSpan[],
+    emotion: GsvEmotionConfig | undefined,
+    signal?: AbortSignal,
+  ): Promise<Buffer> {
+    return this.requestSynthesis(
+      bundle,
+      path.join(workDir, "mixed_out.pcm"),
+      `一次念完[${spans.map((span) => span.lang).join("+")}]`,
+      // text／lang 是整句文字與第一段的語言；worker 以 spans 為準
+      { text: spans.map((span) => span.text).join(""), lang: spans[0]!.lang, spans },
+      emotion,
+      signal,
+    );
+  }
+
+  private async synthesizeSegment(
+    bundle: GptSovitsWorkerBundle,
+    workDir: string,
+    index: number,
+    seg: MultilingualTtsSegment,
+    emotion: GsvEmotionConfig | undefined,
+    signal?: AbortSignal,
+  ): Promise<Buffer> {
+    return this.requestSynthesis(
+      bundle,
+      path.join(workDir, `seg_${index}_out.pcm`),
+      `分段[${index + 1}][${seg.lang}]`,
+      // 一律明確指定語言：官方 auto 模式會把日文後緊接的中文語氣詞併進日文段而漏念
+      { text: seg.ttsText, lang: seg.lang },
+      emotion,
+      signal,
+    );
   }
 
   async close(): Promise<void> {

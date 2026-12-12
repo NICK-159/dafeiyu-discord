@@ -1,12 +1,18 @@
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import type { TtsConfig } from "../config.js";
+import { stripSpeechEmotionTags } from "../core/text.js";
 import { FishRvcTtsProvider } from "./fish-rvc-tts.js";
 import { GptSovitsTtsProvider } from "./gpt-sovits-tts.js";
 
 export interface TtsSynthesizeOptions {
   voice?: string;
   signal?: AbortSignal;
+  /**
+   * 選填：這段文字要用的情緒名稱（須為該 Provider 的 speechEmotions 之一）。
+   * 不支援或不認得時，Provider 一律以預設語氣合成，不可因此失敗。
+   */
+  emotion?: string;
 }
 
 export interface TtsProvider {
@@ -17,6 +23,12 @@ export interface TtsProvider {
    * 為 true 時語音聊天會請主模型輸出語系標記，並改用保留標記的短句切分。
    */
   readonly speechLangTags?: boolean;
+  /**
+   * 選填：此 Provider 可切換的情緒名稱清單（不含預設語氣）。
+   * 非空時語音聊天會請主模型用 [tone:名稱] 標出每句的情緒，並把每句的情緒經 TtsSynthesizeOptions.emotion 傳入。
+   * 未宣告或為空陣列時不附任何語氣指引；模型誤輸出的語氣標記仍會被剝除，不會念出來。
+   */
+  readonly speechEmotions?: readonly string[];
   /** 選填：單一固定聲線的試聽名稱；有設定時 /voice 試聽（未指定聲線）只播這一個聲線。 */
   readonly previewLabel?: string;
   synthesizeToPcm48k(text: string, options?: TtsSynthesizeOptions): Promise<Buffer>;
@@ -58,7 +70,8 @@ export const TAIWAN_PREVIEW_VOICES: readonly PreviewVoiceInfo[] = [
 
 /** 清理 Markdown 與網址等不適合朗讀的符號，並切分為短句以利按句合成與中途打斷。 */
 export function splitSpeechSentences(raw: string, maxCharsPerSentence: number = 90): string[] {
-  const cleaned = raw
+  // 語氣標記只有支援情緒的 Provider 會用到；其他 Provider 不可把它念出來
+  const cleaned = stripSpeechEmotionTags(raw)
     .replace(/```[\s\S]*?```/g, "程式碼省略。")
     .replace(/https?:\/\/\S+/gi, "")
     .replace(/[`*_~#>[\]()]/g, " ")
