@@ -116,6 +116,8 @@ test("貼文預設一次讀取原文與十則留言，明確只看原文時不�
   })) registry.register(tool);
   const turn = registry.forTurn("https://www.threads.com/@user/post/abc");
   assert.match(turn.instructions, /朋友只分享連結/);
+  assert.match(turn.instructions, /近期群聊/);
+  assert.match(turn.instructions, /無關時只回應貼文本身/);
   assert.doesNotMatch(registry.forTurn("請摘要 https://www.threads.com/@user/post/abc").instructions, /朋友只分享連結/);
   const run = (action: string) => turn.execute({
     id: "1", name: "threads", arguments: JSON.stringify({ action, value: "abc" }),
@@ -126,6 +128,31 @@ test("貼文預設一次讀取原文與十則留言，明確只看原文時不�
   assert.match(result, /回#1/);
   assert.doesNotMatch(await run("original"), /回應/);
   assert.deepEqual(urls, ["http://localhost/threads/posts/abc/conversation", "http://localhost/threads/posts/abc"]);
+});
+
+test("單貼連結才標示舊問題為群聊背景，不改動原始歷史", async () => {
+  const tools = new ToolRegistry();
+  for (const tool of readerTools({ url: "http://localhost", key: "test" })) tools.register(tool);
+  tools.register(createCurrentTimeTool());
+  const historyEntries = [{ id: "100", role: "user" as const, content: "小明：明天來得及嗎？" }];
+  const seen: string[] = [];
+  const engine = new ChatEngine({
+    persona: "test", tools, contextTokens: 8192, maxOutputTokens: 512, historyMaxMessages: 6, queueMaxPending: 4,
+    completer: {
+      async complete() { throw Error("unexpected"); },
+      async completeWithTools(messages) {
+        seen.push(String(messages.find(m => String(m.content).includes("小明"))?.content));
+        return { type: "text", content: "好" };
+      },
+    },
+  });
+  const link = "https://www.threads.com/@user/post/abc";
+  for (const text of [link, "請摘要 " + link, "你好"]) {
+    await engine.reply(text, text, "NICK", { historyEntries, triggerId: "101" });
+  }
+  const original = "小明：明天來得及嗎？";
+  assert.deepEqual(seen, ["【先前群聊，僅供參考，不需回答】" + original, original, original]);
+  assert.equal(historyEntries[0]?.content, original);
 });
 
 test("官方搜尋模式也按需開放，拒絕未提供的操作", async () => {

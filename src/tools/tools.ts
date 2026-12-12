@@ -20,7 +20,7 @@ export interface AgentTool {
 export class ToolRegistry {
   private readonly tools = new Map<string, AgentTool>();
 
-  constructor(readonly instructions = "") {}
+  constructor(readonly instructions = "", readonly sharedLink = false) {}
 
   /** 向模型公開及執行時共用同一份本輪工具清單。 */
   forTurn(text: string): ToolRegistry {
@@ -29,8 +29,8 @@ export class ToolRegistry {
     const active = wantsThreads(text);
     const sharedLink = active && /^\s*<?https?:\/\/(?:www\.)?threads\.(?:com|net)\/(?:@[\w.]+\/post|t)\/[\w-]+\/?(?:[?#][^\s>]*)?>?\s*$/iu.test(text);
     const turn = new ToolRegistry(active ? threadsInstructions() + (sharedLink
-      ? "\n朋友只分享連結。讀完後只回一句簡短口語反應，限 30 字。不要重述任何資訊、引文或評論影音品質。"
-      : "") : "");
+      ? "\n朋友只分享連結。讀貼文後只對分享者回一句，限30字，不加人名。近期群聊只作背景，相關時優先聊這篇對剛才話題的意義，禁止逐人答題。無關時只回應貼文本身。勿複述、猜動機或假裝聽過看過。"
+      : "") : "", sharedLink);
     for (const tool of this.tools.values()) {
       if (!tool.name.startsWith("threads_")) turn.register(tool);
     }
