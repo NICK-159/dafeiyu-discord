@@ -17,6 +17,7 @@ import {
   truncateToTokens,
 } from "./text.js";
 import { directTurns, type TurnInfo, type TurnRunner, type PendingTools, type ModelTrace } from "./turn-runner.js";
+import { collectTimings, type Timing } from "../threads-timing.js";
 import type { ToolRegistry } from "../tools/tools.js";
 import type { ImageInput } from "./vision.js";
 
@@ -657,13 +658,13 @@ export class ChatEngine implements Replier {
     const input = Array.isArray(last) ? last.map(part => part.type === "text" ? part.text : "").join("") : last;
     const code = info.source === "text" ? tools?.postCode : undefined;
     let prepared = false;
-    const prepareInput = code && tools ? async () => {
+    const prepareInput = code && tools ? async (entries: Timing[] = []) => {
       if (prepared) return;
       stream?.signal.throwIfAborted();
       const args = JSON.stringify({ action: "post", value: code });
       const id = "prefetch_" + crypto.randomUUID();
       this.onToolCall?.("threads", args);
-      const data = await tools.execute({ id, name: "threads", arguments: args }, MAX_TOOL_RESULT_TOKENS_PER_ROUND);
+      const data = await collectTimings(entries, () => tools.execute({ id, name: "threads", arguments: args }, MAX_TOOL_RESULT_TOKENS_PER_ROUND));
       stream?.signal.throwIfAborted();
       // 將外部文字保留在工具角色，避免提升為系統指令。
       messages.push(

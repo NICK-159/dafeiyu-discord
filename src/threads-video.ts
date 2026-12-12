@@ -1,3 +1,4 @@
+import { timed } from "./threads-timing.js";
 import { spawn } from "node:child_process";
 import type { Page } from "playwright";
 
@@ -13,7 +14,7 @@ export function videoSource(raw: string) {
 
 // 只從指定公開貼文的結構化資料取影片，不接受呼叫端傳入媒體網址。
 export async function storyboard(page: Page, id: string) {
-  const urls = await page.evaluate(code => {
+  const urls = await timed("media-scan", () => page.evaluate(code => {
     function find(value: unknown): string[] {
       if (!value || typeof value !== "object") return [];
       const row = value as Record<string, unknown>;
@@ -34,9 +35,14 @@ export async function storyboard(page: Page, id: string) {
       } catch { /* 略過非貼文資料 */ }
     }
     return [];
-  }, id);
+  }, id));
   const url = urls.find(videoSource);
   if (!url) return;
+  const bytes = await timed("video-download", () => download(url));
+  if (bytes) return timed("frames", () => renderFrames(bytes));
+}
+
+async function download(url: string) {
   const res = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(6000) });
   if (!res.ok || !res.body || Number(res.headers.get("content-length")) > limit ||
       !/^video\/mp4\b/i.test(res.headers.get("content-type") ?? "")) {
@@ -55,7 +61,7 @@ export async function storyboard(page: Page, id: string) {
       chunks.push(Buffer.from(value));
     }
   } finally { await reader.cancel(); }
-  return renderFrames(Buffer.concat(chunks));
+  return Buffer.concat(chunks);
 }
 
 export async function renderFrames(data: Buffer) {

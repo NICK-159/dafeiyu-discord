@@ -1,3 +1,4 @@
+import { formatTiming } from "../../threads-trace.mjs";
 import { readFileSync, mkdirSync, existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -82,6 +83,6 @@ export const mastra = new Mastra({
   storage: sharedStorage,
   server: { host: "127.0.0.1", port: Number(process.env.DAFEIYU_STUDIO_PORT || 4111) },
   observability: new Observability({
-    configs: { local: { serviceName: "dafeiyu", exporters: [new MastraStorageExporter()], spanOutputProcessors: [new SensitiveDataFilter()] } },
+    configs: { local: { serviceName: "dafeiyu", exporters: [new MastraStorageExporter({ customSpanFormatter: formatTiming })], spanOutputProcessors: [new SensitiveDataFilter()] } },
   }),
 });

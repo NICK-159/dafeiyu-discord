@@ -1,3 +1,4 @@
+import { importReaderTimings, timed } from "../threads-timing.js";
 import { truncateToTokens } from "../core/text.js";
 import type { AgentTool } from "./tools.js";
 
@@ -54,11 +55,13 @@ export function readerTools(config: ReaderConfig, request: typeof fetch = fetch,
                 ? "users/" + val + (action === "posts" ? "/posts" : "")
                 : "trending";
         try {
-          const res = await request(config.url + "/threads/" + route, {
+          const started = performance.now();
+          const res = await timed("reader-http", () => request(config.url + "/threads/" + route, {
             headers: { Authorization: "Bearer " + config.key, ...(action === "post" ? { "X-Threads-Preview": "post" } : {}) },
             redirect: "error",
             signal: AbortSignal.timeout(action === "post" ? 46000 : 30000),
-          });
+          }));
+          importReaderTimings(res.headers.get("x-threads-timing"), started);
           if (res.ok) {
             const payload = (await res.json()) as { data?: unknown };
             if (Array.isArray(payload.data) && payload.data.length) {
@@ -67,7 +70,7 @@ export function readerTools(config: ReaderConfig, request: typeof fetch = fetch,
                 const jpeg = root.storyboard;
                 let media = root.mediaNote;
                 if (describe && typeof jpeg === "string" && jpeg.length < 600000 && jpeg.startsWith("/9j/")) {
-                  const summary = await describe(jpeg).catch(() => "");
+                  const summary = await timed("vision", () => describe(jpeg)).catch(() => "");
                   media = summary.trim()
                     ? "影片六格抽樣（無音訊，描述可能有誤）" + truncateToTokens(summary.trim(), 110)
                     : "畫面辨識失敗，僅依文字回答。";

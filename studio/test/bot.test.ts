@@ -19,6 +19,7 @@ const config = {
 
 const traceResponse = z.object({ spans: z.array(z.object({
   traceId: z.string(),
+  spanId: z.string().optional(), parentSpanId: z.string().nullish(), startedAt: z.unknown(),
   name: z.string(),
   spanType: z.string(),
   entityId: z.string().nullish(),
@@ -63,7 +64,14 @@ test("單一 Threads 分享先預讀一次，只發一次 Strata 請求並保留
   const events: string[] = [];
   for (const tool of readerTools({ url: "http://localhost", key: "test" }, async url => {
     events.push(String(url));
-    return Response.json({ data: [{ username: "author", text: "分享測試" }] });
+    await new Promise(resolve => setTimeout(resolve, 35));
+    return Response.json({ data: [{ username: "author", text: "分享測試" }] }, {
+      headers: { "X-Threads-Timing": JSON.stringify([
+        { stage: "parse", offset: 4, ms: 8, private: "SKIP_PRIVATE_TEXT" },
+        { stage: "SKIP_PRIVATE_NAME", offset: 3, ms: 4 },
+        { stage: "frames", offset: -1, ms: 10 },
+      ]) },
+    });
   })) registry.register(tool);
   const engine = new ChatEngine({ ...config, turns, tools: registry, completer: {
     async complete() { throw Error("unexpected"); },
@@ -79,6 +87,15 @@ test("單一 Threads 分享先預讀一次，只發一次 Strata 請求並保留
   assert.deepEqual(events, ["http://localhost/threads/posts/code/conversation", "model"]);
   const spans = await read(1);
   assert.ok(spans.some(s => s.spanType === "processor_run"));
+  const reader = spans.find(s => s.name === "threads.reader-http")!;
+  const parse = spans.find(s => s.name === "threads.parse")!;
+  assert.ok(reader && parse);
+  assert.ok(reader.spanId);
+  assert.equal(reader.parentSpanId, spans.find(s => s.name.includes("threads-prefetch"))?.spanId);
+  assert.equal(parse.parentSpanId, reader.spanId);
+  assert.equal(+new Date(parse.endedAt as string) - +new Date(parse.startedAt as string), 8);
+  assert.deepEqual(parse.output, { ms: 8 });
+  assert.ok(!spans.some(s => s.name === "threads.frames"));
 });
 
 function tools(onExecute = () => {}) {
