@@ -1,3 +1,4 @@
+import { workingFacts, type WorkingMemory } from "../memory/working.js";
 import {
   type ArchiveSnippet,
   type ChannelArchiveStore,
@@ -48,6 +49,7 @@ export function memoryTranscriptKey(scope: string, ownerId: string): string {
  * 唯讀工具則提供只做 SELECT 的實作。
  */
 export interface ReplyContextSources {
+  workingMemory?: WorkingMemory;
   memoryStore?: Pick<MemoryStore, "list" | "findPublicByMemberNames"> | null | undefined;
   archiveStore?: Pick<ChannelArchiveStore, "searchWithContext"> | null | undefined;
   diaryStore?: Pick<ChannelDiaryStore, "listRecent"> | null | undefined;
@@ -115,7 +117,7 @@ export interface TextReplyContext {
   /** 可直接展開傳給 Replier.reply() 的選項（只含本函式負責的欄位）。 */
   replyOptions: Pick<
     ReplyContext,
-    "historyOverride" | "formatMemory" | "formatArchive" | "extraSystemPrompt" | "turnContext" | "memoryKey"
+    "historyOverride" | "formatMemory" | "formatArchive" | "extraSystemPrompt" | "turnContext" | "memoryKey" | "isolateMemory"
   >;
 }
 
@@ -132,6 +134,15 @@ export async function buildTextReplyContext(
       personalFacts = sources.memoryStore.list(guildMemoryScope(guildId), authorId);
     } catch (error) {
       console.warn("[discord] 讀取個人記憶失敗：", error instanceof Error ? error.message : error);
+    }
+  }
+
+  if (sources.workingMemory && guildId) {
+    try {
+      const profile = await sources.workingMemory.view({ guildId, userId: authorId });
+      personalFacts = workingFacts(personalFacts, profile);
+    } catch {
+      console.warn("[memory] 無法讀取個人檔案，略過本輪 Working Memory");
     }
   }
 
@@ -224,6 +235,7 @@ export async function buildTextReplyContext(
     extraSystemPrompt,
     turnContext,
     replyOptions: {
+      ...(sources.workingMemory ? { isolateMemory: true } : {}),
       ...(historyOverride !== undefined ? { historyOverride } : {}),
       ...(personalFacts.length > 0
         ? { formatMemory: (maxTokens) => formatPersonalMemoryReference(personalFacts, maxTokens) }

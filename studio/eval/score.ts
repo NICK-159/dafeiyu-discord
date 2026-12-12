@@ -8,8 +8,8 @@ function diff(before:Set<string>, after:Set<string>) {
 export function percentile(times:number[], fraction:number) {
   return [...times].sort((a,b)=>a-b)[Math.ceil(times.length*fraction)-1] ?? null;
 }
-export function summarize(input:Example[], rows:Row[]) {
-  return (["A","B","C"] as const).map(method=>{
+export function summarize(input:Example[], rows:Row[], methods:Row["method"][]=["A","B","C"]) {
+  return methods.map(method=>{
     const group = rows.filter(r=>r.method===method);
     if (!input.length || group.length!==input.length || new Set(group.map(r=>r.id)).size!==input.length) throw new Error("incomplete");
     let exact=0, tp=0, writes=0, expected=0, falseWrites=0, idle=0, updateOk=0, updates=0;

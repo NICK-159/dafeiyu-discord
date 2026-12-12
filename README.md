@@ -67,7 +67,8 @@ cp .env.example .env
 | `BUDGET_HISTORY_PCT` | 近期頻道對話的空間比例 | `45` |
 | `DB_PATH` | SQLite 資料庫路徑（個人記憶與頻道歷史共用，以專案根目錄為基準） | `data/dafeiyu.sqlite` |
 | `MEMORY_ENABLED` | 是否啟用個人記憶（終端機與 Discord 共用） | `true` |
-| `AUTO_MEMORY_ENABLED` | 是否從頻道歷史與對話回覆背景自動整理個人記憶（需同時啟用 `MEMORY_ENABLED`） | `true` |
+| `MASTRA_WORKING_MEMORY_ENABLED` | 開啟 Discord 結構化個人記憶（需要 Mastra 與個人記憶）。[使用說明](studio/README.md#discord-個人記憶) | `true` |
+| `AUTO_MEMORY_ENABLED` | 是否背景整理個人記憶。Working Memory 只比對允許頻道中的新文字對話，舊版另有歷史回填（需同時啟用 `MEMORY_ENABLED`） | `true` |
 | `AUTO_MEMORY_CONCURRENCY` | 歷史記憶背景整理時同時處理的成員數（1～8；單槽本機模型建議維持 `1`，雲端或多併發服務可調至 `2`～`4`） | `1` |
 | `MEMORY_TTL_DAYS` | `0` 為永久保存；也可填入保存天數，更新同名項目重新起算 | `0` |
 | `MEMORY_MAX_FACTS_PER_USER` | 每位使用者在單一伺服器最多可保存的個人記憶筆數（1～500；超出對話預算時優先帶入手動與最新記憶） | `50` |

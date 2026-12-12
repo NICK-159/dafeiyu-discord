@@ -1,3 +1,4 @@
+import { openWorkingMemory, type WorkingMemory } from "./memory/working.js";
 import { createInterface } from "node:readline";
 import { ChatEngine, type PromptLayoutInfo, type TurnContextSection } from "./core/chat.js";
 import { runChatLoop } from "./cli.js";
@@ -29,6 +30,7 @@ import { toTraditionalTaiwan } from "./core/traditional.js";
 import { installConsoleTimestamps } from "./core/log-timestamp.js";
 
 /** LLM 專用連線池；放在模組層，讓啟動失敗的收尾也能關閉。 */
+let workingMemory: WorkingMemory | undefined;
 let botRuntime: import("./core/turn-runner.js").BotRuntime | undefined;
 let llmPool: KeepAliveFetch | undefined;
 
@@ -290,8 +292,20 @@ async function main(): Promise<void> {
           maxValueChars: config.memory.maxValueChars,
         })
       : null;
+  if (memoryStore && botRuntime && config.mastraWorkingMemory) {
+    try {
+      workingMemory = await openWorkingMemory(PROJECT_ROOT, {
+        client: auxCompleter, channels: discordConfig.memoryChannels, auto: config.memory.autoExtract,
+        ttlDays: config.memory.ttlDays, isIdle: () => engine.isIdle(),
+        changed: ({ guildId, userId }) => engine.invalidateTranscripts({ memoryKey: `guild:${guildId}:${userId}` }),
+      });
+      console.log("[memory] 已啟用 Discord 個人 Working Memory");
+    } catch {
+      throw new Error("無法開啟 Working Memory，請檢查 Studio 相依套件與個人檔案資料庫");
+    }
+  }
   const autoMemory =
-    memoryStore && config.memory.autoExtract
+    !workingMemory && memoryStore && config.memory.autoExtract
       ? new (await import("./memory/auto-memory.js")).AutoMemoryExtractor(auxCompleter, memoryStore, {
           runWhenIdle: (task) => engine.runWhenIdle(task),
           isIdle: () => engine.isIdle(),
@@ -381,6 +395,7 @@ async function main(): Promise<void> {
     }
     if (asr || tts) {
       voiceChat = new VoiceChatPipeline({
+        workingMemory, memoryChannels: discordConfig.memoryChannels,
         voice,
         replier: engine,
         asr,
@@ -561,6 +576,7 @@ async function main(): Promise<void> {
       historyMaxMessages: config.historyMaxMessages,
       promptCacheLayout: config.promptCacheLayout,
       memoryStore,
+      workingMemory,
       autoMemory,
       archiveStore,
       archiveMaxBackfill: config.archive.maxBackfill,
@@ -617,7 +633,7 @@ async function main(): Promise<void> {
     autoMemory?.stop();
     const ttsCleanup = ttsProvider?.close ? ttsProvider.close().catch(() => undefined) : Promise.resolve();
     const vtsCleanup = vts ? vts.shutdown().catch(() => vts.close()) : Promise.resolve();
-    Promise.allSettled([activityCleanup, ttsCleanup, vtsCleanup, client.destroy(), pool.close(), botRuntime?.close()])
+    Promise.allSettled([activityCleanup, ttsCleanup, vtsCleanup, client.destroy(), pool.close(), workingMemory?.close(), botRuntime?.close()])
       .finally(() => {
         db?.close();
         process.exit(0);
@@ -635,6 +651,7 @@ main().catch((error: unknown) => {
   }
   process.exitCode = 1;
   // 啟動失敗時關閉 LLM 連線池，避免殘留連線讓程序無法結束。
+  void workingMemory?.close().catch(() => undefined);
   void botRuntime?.close().catch(() => undefined);
   void llmPool?.close().catch(() => undefined);
 });

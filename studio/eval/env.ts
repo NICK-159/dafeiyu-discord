@@ -13,7 +13,10 @@ if (!/^(localhost|\[::1\]|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\
   throw new Error("僅允許本機或區網 Strata");
 }
 const localFetch: typeof fetch = (input, init) => fetch(input, { ...init, redirect: "error" });
-export const client = new ChatCompletionsClient(createAuxiliaryLlmConfig(config.llm, config.llm.auxReasoningEffort), localFetch);
+const auxiliaryConfig=createAuxiliaryLlmConfig(config.llm, config.llm.auxReasoningEffort);
+export const client = new ChatCompletionsClient(auxiliaryConfig, localFetch);
+export const cancellable = (signal:AbortSignal) => new ChatCompletionsClient(auxiliaryConfig, (input,init)=>
+  localFetch(input,{...init,signal:init?.signal?AbortSignal.any([signal,init.signal]):signal}));
 export const mainClient = new ChatCompletionsClient(config.llm, localFetch);
 export const database = resolve(root,env.DB_PATH?.trim() || "data/dafeiyu.sqlite");
 export const botId = env.DISCORD_CLIENT_ID?.trim() ?? "";

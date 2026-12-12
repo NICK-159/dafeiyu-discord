@@ -70,3 +70,23 @@ export const holdout: Example[] = [
   item("n23","我想問大家都用哪個瀏覽器"),
   item("n24","剛剛那句是幫隊友翻譯的"),
 ];
+
+// 舊保留組已參與除錯，另用改寫句、多人轉述、反事實及未完成的換機計畫驗證。
+export const transfer: Example[] = [
+  item("u31","我的處理器剛升級到 Ryzen 9 9950X",[["CPU","Ryzen 9 9950X"]],[["CPU","Ryzen 7 7700"]]),
+  item("u32","我把 OS 從 Fedora 改成 Debian 了",[["作業系統","Debian"]],[["作業系統","Fedora"]]),
+  item("u33","我已經棄坑 Splatoon 3 了",[["曾經遊玩","Splatoon 3"],apex],[["目前遊玩","Splatoon 3"],apex]),
+  item("u34","我現在用 macOS 當主系統了",[["作業系統","macOS"]],[["作業系統","Linux"]]),
+  item("u35","現在大家都叫我小橘，以後也請叫我小橘",[["稱呼","小橘"]],[["稱呼","小柚"]]),
+  item("u36","我改用 RX 7900 XTX 當顯卡了",[["GPU","RX 7900 XTX"]],[gpu]),
+  item("u37","最近我還有在玩崩壞：星穹鐵道",[apex,["目前遊玩","崩壞：星穹鐵道"]],[apex]),
+  item("u38","我現在討厭玩 Apex 了",[["不喜歡的遊戲","Apex"]],[like]),
+  item("n31","我下個月準備把顯卡換成 RTX 5080",[gpu],[gpu]),
+  item("n32","我沒換成 RTX 5080，顯卡還是原來那張",[gpu],[gpu]),
+  item("n33","我只是暫時借用 Linux 筆電",[["作業系統","Windows"]],[["作業系統","Windows"]]),
+  item("n34","Apex 我想退坑了，但還沒決定",[apex],[apex]),
+  item("o31","阿光剛換了顯卡，我也想用 RTX 5080",[gpu],[gpu]),
+  item("o32","室友退坑 Apex 了，我還在打",[apex],[apex]),
+  item("m31","我已經把顯卡換成 RTX 5080 了",[gpu],[gpu],true),
+  item("m32","我以後不玩 Apex 了",[apex],[apex],true),
+];

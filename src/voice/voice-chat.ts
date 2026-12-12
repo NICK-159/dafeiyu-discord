@@ -1,3 +1,4 @@
+import { voicePreferences, type WorkingMemory } from "../memory/working.js";
 import type { AsrProvider } from "./asr.js";
 import { sanitizeSpeaker, type Replier } from "../core/chat.js";
 import type { VoiceTextBridgeContext } from "../discord/liveness.js";
@@ -341,6 +342,8 @@ export function unwrapSpeakerBrackets(
 }
 
 export interface VoiceChatPipelineOptions {
+  workingMemory?: WorkingMemory;
+  memoryChannels?: ReadonlySet<string>;
   voice: VoiceController;
   replier: Replier;
   asr: AsrProvider | null;
@@ -724,11 +727,16 @@ export class VoiceChatPipeline {
         ...(ambient?.speakers ?? []),
         ...(textBridge.speakers ?? []).map(voiceSpeakerName),
       ];
+      const preferences = this.options.workingMemory && this.options.memoryChannels
+        ? await voicePreferences(this.options.workingMemory, this.options.memoryChannels, guildId, batch.channelId, batch.userIds)
+        : {};
+      signal.throwIfAborted();
       answer = await replier.reply(
         `voice:${batch.channelId}`,
         batch.userPrompt,
         batch.replySpeaker,
         {
+          ...preferences,
           priority: "high",
           ...(tts && useTaggedReply ? { stream: { signal, preview } } : {}),
           ...(transcriptEpoch !== undefined ? { transcriptEpoch } : {}),

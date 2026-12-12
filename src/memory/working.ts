@@ -1,0 +1,68 @@
+import { pathToFileURL } from "node:url";
+import { resolve } from "node:path";
+import { formatPersonalMemoryReference } from "../core/text.js";
+import type { ChatCompleter } from "../core/llm.js";
+import type { ReplyContext } from "../core/chat.js";
+import type { MemoryFact } from "./memory.js";
+
+export interface Member { guildId: string; userId: string }
+export interface Observation extends Member {
+  channelId: string;
+  session: string | undefined;
+  id: string;
+  at: number;
+  text: string;
+  answer: string;
+}
+export interface ProfileView {
+  facts: MemoryFact[];
+  pending: MemoryFact[];
+}
+export interface WorkingMemory {
+  hasField(key: string): boolean;
+  view(member: Member): Promise<ProfileView>;
+  manage(member: Member, op: "remember" | "forget" | "clear" | "dismiss" | "undo", key?: string, value?: string): Promise<string>;
+  observe(member: Member, channelId: string): string | undefined;
+  learn(event: Observation): Promise<void>;
+  close(): Promise<void>;
+}
+export interface WorkingOptions {
+  client: ChatCompleter;
+  channels: ReadonlySet<string>;
+  auto: boolean;
+  ttlDays: number;
+  isIdle(): boolean;
+  changed(member: Member): void;
+}
+
+export async function openWorkingMemory(root: string, options: WorkingOptions): Promise<WorkingMemory> {
+  const { openProfiles } = await import(pathToFileURL(resolve(root, "studio/bot-memory.ts")).href);
+  return openProfiles(root, options);
+}
+
+export function workingFacts(legacy: readonly MemoryFact[], profile: ProfileView): MemoryFact[] {
+  const keys = new Set(profile.facts.filter(f => f.source === "manual").map(f => f.key));
+  const retained = legacy.filter(f => !keys.has(f.key));
+  const existing = new Set(retained.map(f => f.key));
+  return [...profile.facts.filter(f => !existing.has(f.key)), ...retained];
+}
+
+// 語音只套用互動偏好。多人同時說話、未指定的頻道及讀取失敗時均不帶個人資料。
+export async function voicePreferences(
+  profiles: WorkingMemory, channels: ReadonlySet<string>, guildId: string, channelId: string, users: ReadonlySet<string>,
+): Promise<Pick<ReplyContext, "memoryKey" | "formatMemory" | "isolateMemory">> {
+  const context = { isolateMemory: true };
+  const [userId] = users;
+  if (!userId || users.size !== 1 || !channels.has(channelId)) return context;
+  try {
+    const { facts } = await profiles.view({ guildId, userId });
+    const preferences = facts.filter(f => ["語音偏好", "回答長度", "聊天風格", "偏好語言"].includes(f.key));
+    if (preferences.length) return {
+      ...context, memoryKey: `guild:${guildId}:${userId}`,
+      formatMemory: budget => formatPersonalMemoryReference(preferences, budget),
+    };
+  } catch {
+    console.warn("[memory] 無法載入語音互動偏好，略過本輪記憶");
+  }
+  return context;
+}

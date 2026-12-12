@@ -4,6 +4,9 @@
   "type": "module",
   "scripts": {
     "eval:bot": "node --import tsx eval/bot-turns.ts",
+    "eval:discord-memory": "node --disable-warning=ExperimentalWarning --import tsx eval/discord-memory.ts",
+    "eval:turns": "node --disable-warning=ExperimentalWarning --import tsx eval/turns.ts",
+    "lab:profile": "node --disable-warning=ExperimentalWarning --import tsx eval/preview.ts",
     "eval:timing": "node --disable-warning=ExperimentalWarning --import tsx eval/timing.ts",
     "eval:profile": "node --disable-warning=ExperimentalWarning --import tsx eval/run.ts",
     "test": "node --import tsx --test test/*.test.ts",

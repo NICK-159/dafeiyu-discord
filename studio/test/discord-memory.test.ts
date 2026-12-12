@@ -1,0 +1,148 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { LibSQLStore } from "@mastra/libsql";
+import { openProfiles } from "../bot-memory.ts";
+import { ChatEngine } from "../../src/core/chat.js";
+import { voicePreferences, type Member } from "../../src/memory/working.js";
+import { MemoryStore } from "../../src/memory/memory.js";
+import { buildTextReplyContext } from "../../src/discord/reply-context.js";
+import { handleSlashCommand } from "../../src/discord/discord.js";
+import { MessageFlags } from "discord.js";
+
+const guildId = "100000000000000001";
+const channelId = "200000000000000002";
+const a = { guildId, userId: "300000000000000003" };
+const b = { guildId, userId: "400000000000000004" };
+const c = { ...a, guildId: "500000000000000005" };
+const channels = new Set([channelId]);
+
+async function setup(t: TestContext, ttlDays = 0) {
+  const db = new LibSQLStore({ id: "profiles", url: ":memory:" });
+  let now = 10000;
+  const requests: string[] = [];
+  const changed: Member[] = [];
+  const profiles = await openProfiles(".", {
+    auto: true, ttlDays, channels, isIdle: () => true, changed: member => changed.push(member),
+    client: { async complete(messages) {
+      const data = JSON.parse(String(messages[1]!.content));
+      const text = data.本人本輪 ?? data.本人發言;
+      requests.push(text);
+      if (text.includes("5090")) return JSON.stringify([{ op:"ADD", field:"GPU", value:"5090", evidence:text }]);
+      if (text.includes("游泳")) return JSON.stringify([{ op:"ADD", field:"興趣", value:"游泳", evidence:text }]);
+      return "[]";
+    } },
+  }, db, () => ++now);
+  t.after(() => profiles.close());
+  const learn = async (who: Member, text: string, answer = "", channel = channelId, at = ++now) => {
+    const session = profiles.observe(who, channel);
+    await profiles.learn({ ...who, text, answer, session, channelId:channel, at, id:"1000000000000" + now });
+  };
+  return { profiles, learn, requests, changed, advance(ms: number) { now += ms; } };
+}
+
+test("同頻道換人、相同名稱與跨伺服器隔離，原本的個人資料不殘留在快取", async t => {
+  const { profiles } = await setup(t);
+  await profiles.manage(a, "remember", "稱呼", "甲專用稱呼");
+  await profiles.manage(b, "remember", "稱呼", "乙專用稱呼");
+  const calls: string[] = [];
+  const layouts: string[] = [];
+  const engine = new ChatEngine({ persona: "魚", contextTokens: 8000, maxOutputTokens: 500,
+    queueMaxPending: 3, historyMaxMessages: 6, onPromptLayout: info => layouts.push(info.mode),
+    completer: { async complete(messages) { calls.push(JSON.stringify(messages)); return "嗨"; } },
+  });
+  async function ask(member: Member) {
+    const ctx = await buildTextReplyContext({ workingMemory: profiles }, {
+      guildId: member.guildId, channelId, authorId: member.userId, speaker: "同名",
+      baseText: "你好", isMemoryChannel: true,
+    });
+    return engine.reply(channelId, "你好", "同名", ctx.replyOptions);
+  }
+  await ask(a);
+  await ask(a);
+  await ask(b);
+  await ask(c);
+  assert.deepEqual(layouts, ["rebuild","append","rebuild","rebuild"]);
+  assert.match(calls[0]!, /甲專用稱呼/);
+  assert.doesNotMatch(calls[2]!, /甲專用稱呼/);
+  assert.match(calls[2]!, /乙專用稱呼/);
+  assert.doesNotMatch(calls[3]!, /專用稱呼/);
+  await profiles.manage(a, "clear");
+  assert.deepEqual((await profiles.view(a)).facts, []);
+  assert.equal((await profiles.view(b)).facts.length, 1);
+});
+
+test("背景只處理允許頻道的本人自述，插話切斷短答，忘記後拒絕延遲事件", async t => {
+  const { profiles, learn, requests } = await setup(t);
+  await learn(a, "我的興趣是游泳", "", "600000000000000006");
+  assert.equal(requests.length, 0);
+  await learn(a, "我最近換顯卡了", "換哪張？");
+  profiles.observe(b, channelId);
+  await learn(a, "5090 啊");
+  assert.equal((await profiles.view(a)).facts.length, 0);
+  await learn(a, "我最近換顯卡了", "換哪張？");
+  await learn(a, "5090 啊");
+  assert.equal((await profiles.view(a)).facts[0]?.value, "5090");
+  await learn(a, "忘記 GPU");
+  assert.equal((await profiles.view(a)).facts.length, 1);
+  await profiles.manage(a,"forget","GPU");
+  assert.equal(await profiles.manage(a,"undo"), "unavailable");
+  await profiles.manage(a,"clear");
+  await learn(a,"我的興趣是游泳","",channelId, 1);
+  assert.deepEqual(await profiles.view(a), {facts:[],pending:[]});
+});
+
+test("本人再開口後才完成前一則回覆，不能把插話前的追問接到短答", async t => {
+  const { profiles } = await setup(t);
+  const first = profiles.observe(a, channelId);
+  profiles.observe(b, channelId);
+  const next = profiles.observe(a, channelId);
+  await profiles.learn({ ...a, channelId, session: first, id: "100000000000000001", at: 9998,
+    text: "我最近換顯卡了", answer: "換哪張？" });
+  await profiles.learn({ ...a, channelId, session: next, id: "100000000000000002", at: 9999,
+    text: "5090 啊", answer: "" });
+  assert.deepEqual(await profiles.view(a), { facts: [], pending: [] });
+});
+
+test("斜線指令使用私人回覆，固定欄位與舊資料一起列出且兩邊都能忘記", async t => {
+  const { profiles } = await setup(t);
+  const legacy = new MemoryStore(":memory:");
+  t.after(() => legacy.close());
+  const replies: string[] = [];
+  const command = async (commandName:string, key="", value="") => handleSlashCommand({
+    guildId, channelId, userId:a.userId, commandName,
+    getStringOption: name => name === "名稱" ? key : value,
+    deferReply: async o => assert.equal(o.flags, MessageFlags.Ephemeral),
+    editReply: async o => { replies.push(o.content); },
+    reply: async () => assert.fail("不應公開回覆"),
+  }, { mode:"blacklist", channels:new Set() }, {
+    reply: async () => "", resetChannel() {},
+  }, { workingMemory:profiles, memoryStore:legacy });
+  await command("remember", "飲料", "烏龍");
+  await command("remember", "GPU", "原本顯卡");
+  await command("remember", "GPU", "新顯卡");
+  await command("memories");
+  assert.match(replies.at(-1)!, /飲料=烏龍/);
+  assert.match(replies.at(-1)!, /GPU=新顯卡/);
+  assert.doesNotMatch(replies.at(-1)!, /原本顯卡/);
+  await command("forget","GPU");
+  await command("memories");
+  assert.equal(replies.at(-1), "飲料=烏龍");
+  await command("remember","稱呼","小明");
+  await command("forget-all");
+  await command("memories");
+  assert.match(replies.at(-1)!, /沒有儲存/);
+});
+
+test("語音只讀白名單內單人偏好，欄位過期後不再帶入", async t => {
+  const { profiles, advance } = await setup(t,1);
+  await profiles.manage(a, "remember", "語音偏好", "講慢一點");
+  await profiles.manage(a, "remember", "GPU", "不應揭露");
+  const get = (users:string[],room=channelId) => voicePreferences(profiles,channels,guildId,room,new Set(users));
+  const prompt = (await get([a.userId])).formatMemory!(600);
+  assert.match(prompt!, /講慢一點/);
+  assert.doesNotMatch(prompt!, /不應揭露/);
+  assert.equal((await get([a.userId,b.userId])).formatMemory,undefined);
+  assert.equal((await get([a.userId],"600000000000000006")).formatMemory,undefined);
+  advance(86400001);
+  assert.deepEqual((await profiles.view(a)).facts,[]);
+});
