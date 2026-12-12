@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "lab:profile": "node --disable-warning=ExperimentalWarning --import tsx eval/preview.ts",
     "eval:timing": "node --disable-warning=ExperimentalWarning --import tsx eval/timing.ts",
     "eval:profile": "node --disable-warning=ExperimentalWarning --import tsx eval/run.ts",
     "test": "node --import tsx --test test/*.test.ts",

@@ -7,7 +7,7 @@ import { AutoMemoryExtractor } from "../../src/memory/auto-memory.js";
 import { MemoryStore } from "../../src/memory/memory.js";
 import { toTraditionalTaiwan } from "../../src/core/traditional.js";
 import { profileSchema, apply, parseAction, type Profile } from "../src/profile/schema.js";
-import { cases, holdout, type Example } from "./cases.js";
+import { cases, holdout, transfer, type Example } from "./cases.js";
 import { client, config, directory } from "./env.js";
 import { extractC } from "./extract.js";
 import { summarize, type Row } from "./score.js";
@@ -86,5 +86,6 @@ async function run(input: Example[], history: boolean, name: string) {
 }
 const history = process.argv.includes("--history");
 const fresh = process.argv.includes("--holdout");
-const input = history ? (await import("./sample.js")).sample() : fresh ? holdout : cases;
-await run(input, history, history?"sample-summary":fresh?"holdout":"synthetic");
+const additional = process.argv.includes("--transfer");
+const input = additional ? transfer : history ? (await import("./sample.js")).sample() : fresh ? holdout : cases;
+await run(input, history, additional?"transfer":history?"sample-summary":fresh?"holdout":"synthetic");
