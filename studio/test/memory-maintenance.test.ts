@@ -12,6 +12,7 @@ import { MemoryStore } from "../../src/memory/memory.js";
 import { resetDiscordMemory } from "../../src/memory/db-reset.js";
 import { LibSQLStore } from "@mastra/libsql";
 import { openProfiles, openProfileStore, owner } from "../bot-memory.ts";
+import { replayProgressLog, processedMessages } from "../src/profile/replay.ts";
 import { replayArchive, verifyChannels } from "../memory-replay.ts";
 import { WorkingProfiles } from "../src/profile/working.ts";
 import type { ChatCompleter } from "../../src/core/llm.js";
@@ -252,4 +253,49 @@ test("模擬 Discord 頻道同步會自動整理歷史，缺少讀取權限的�
     },2000);
     assert.deepEqual((await profiles.view({guildId,userId})).facts.map(f=>f.value),["游泳"]);
   } finally { await profiles.close(); }
+});
+
+test("終端機進度會延續上輪，正確排除非候選、已完成與待重試訊息", async t => {
+  const { db, archive, message } = setup(t);
+  const lines: string[] = [];
+  const log = () => replayProgressLog(line => lines.push(line));
+  await replayArchive(db, channels, bot, undefined, log());
+  assert.match(lines.pop()!, /沒有符合條件.*剩餘 0 則/);
+  archive.upsertMany([message(1,"我的興趣是游泳"),message(2,"我的興趣是畫畫"),
+    message(3,"我的興趣是寫字"), message(4,"我的興趣是攝影",bot), message(5,"5090 啊")]);
+  processedMessages(db)(channel,id(1));
+  const store = await openProfileStore(".",new LibSQLStore({id:"progress",url:":memory:"}));
+  try {
+    const profiles = new WorkingProfiles(store,client,()=>2000,"discord");
+    const verified = {profiles,guilds,process:async (_member:unknown,turn:{id:string}) =>
+      turn.id===id(3) ? "failed" : "ignored"};
+    await replayArchive(db,channels,bot,verified,log());
+    assert.match(lines[0]!,/已處理 1 \/ 3 則（33\.3%）｜剩餘 2 則/);
+    assert.match(lines.at(-1)!,/已處理 2 \/ 3 則（66\.7%）｜剩餘 1 則（含 1 則待重試）/);
+    await replayArchive(db,channels,bot,undefined,log());
+    assert.match(lines.at(-1)!,/已處理 2 \/ 3 則.*剩餘 1 則/);
+    await replayArchive(db,channels,bot,{profiles,guilds,process:async()=>"stale"},log());
+    assert.match(lines.at(-1)!,/已處理 3 \/ 3 則（100\.0%）｜剩餘 0 則/);
+    assert.ok(lines.every(line=>!line.includes("游泳") && !line.includes(userId)));
+  } finally { await store.close(); }
+});
+
+test("終端機每 10 秒或 50 則更新，只用本輪完成量估時，未完成不顯示 100%", () => {
+  let time = 0;
+  const lines: string[] = [];
+  const update = replayProgressLog(line => lines.push(line), () => time);
+  const report = (done:number,final=false) => update({total:5000,done,failed:0,final});
+  report(4800);
+  time = 5000;
+  report(4809);
+  assert.equal(lines.length,1);
+  time = 10000;
+  report(4810);
+  assert.match(lines.at(-1)!,/剩餘 190 則｜預估還需 4 分鐘/);
+  report(4860);
+  assert.equal(lines.length,3);
+  report(4999);
+  assert.match(lines.at(-1)!,/99\.9%.*剩餘 1 則/);
+  report(5000,true);
+  assert.match(lines.at(-1)!,/100\.0%.*剩餘 0 則$/);
 });

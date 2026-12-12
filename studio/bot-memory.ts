@@ -8,7 +8,7 @@ import type { Member, WorkingMemory, WorkingOptions } from "../src/memory/workin
 import { fieldNames, isField, valueSchema } from "./src/profile/schema.ts";
 import { WorkingProfiles } from "./src/profile/working.ts";
 
-import { owner, valid, replayArchive, processedMessages } from "./src/profile/replay.ts";
+import { owner, valid, replayArchive, processedMessages, replayProgressLog } from "./src/profile/replay.ts";
 export { owner };
 
 export async function openProfileStore(root: string, store?: LibSQLStore) {
@@ -78,8 +78,8 @@ export async function openProfiles(
         }
         return "interrupted";
       },
-    }, count => console.log(`[memory] 已檢查歷史自述 ${count} 則`));
-    if (!closing) console.log(`[memory] 歷史整理完成｜新處理 ${result.processed} 則｜略過 ${result.stale} 則｜更新 ${result.saved} 次｜待重試 ${failed} 則`);
+    }, replayProgressLog());
+    if (!closing) console.log(`[memory] ${failed ? "本輪整理結束" : "歷史整理完成"}｜新處理 ${result.processed} 則｜略過 ${result.stale} 則｜更新 ${result.saved} 次｜待重試 ${failed} 則`);
   }
 
   return {

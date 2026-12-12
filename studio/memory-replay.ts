@@ -7,7 +7,7 @@ import { loadEnv, loadAppConfig, loadDiscordConfig, parseChannelIds, PROJECT_ROO
 import { ChatCompletionsClient, createAuxiliaryLlmConfig } from "../src/core/llm.js";
 import { openProfileStore } from "./bot-memory.ts";
 import { WorkingProfiles } from "./src/profile/working.ts";
-import { replayArchive } from "./src/profile/replay.ts";
+import { replayArchive, replayProgressLog } from "./src/profile/replay.ts";
 export { replayArchive };
 
 const snowflake = z.string().regex(/^[1-9]\d{16,19}$/);
@@ -47,8 +47,8 @@ async function run() {
         process.exitCode = 1;
         return;
       }
-      const stats = await replayArchive(db, memoryChannels, botId.data);
-      console.log(`離線預覽｜自述候選 ${stats.candidates} 則（含已處理訊息）。未連線、未寫入。`);
+      console.log("離線預覽，未連線、未寫入。");
+      await replayArchive(db, memoryChannels, botId.data, undefined, replayProgressLog());
       return;
     }
     const config = loadAppConfig();
@@ -66,7 +66,7 @@ async function run() {
     try {
       const profiles = new WorkingProfiles(store, client, Date.now, "discord", config.memory.ttlDays);
       const stats = await replayArchive(db, memoryChannels, botId, { profiles, guilds },
-        count => console.log(`已檢查 ${count} 則候選訊息`));
+        replayProgressLog());
       console.log(`新處理 ${stats.processed} 則｜略過舊訊息 ${stats.stale} 則｜更新檔案 ${stats.saved} 次`);
     } finally { await store.close(); }
   } finally { db.close(); }
