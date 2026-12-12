@@ -335,6 +335,7 @@ export interface TtsConfig {
 export interface VoiceConfig {
   enabled: boolean;
   silenceMs: number;
+  vadModel?: string;
   maxSegmentSec: number;
   wakeWords: string[];
   asr: AsrConfig;
@@ -547,7 +548,7 @@ function loadToolsConfig(env: Env): ToolsConfig {
 
 function loadVoiceConfig(env: Env): VoiceConfig {
   const enabled = readBool(env, "VOICE_ENABLED", false);
-  const silenceMs = readInt(env, "VOICE_SILENCE_MS", 1000, 300, 5000);
+  const silenceMs = readInt(env, "VOICE_SILENCE_MS", 1000, 200, 5000);
   const maxSegmentSec = readInt(env, "VOICE_MAX_SEGMENT_SEC", 30, 5, 120);
   const wakeWords = (env.VOICE_WAKE_WORDS ?? "")
     .split(/[,，\n]+/)
@@ -769,6 +770,9 @@ function loadVoiceConfig(env: Env): VoiceConfig {
   return {
     enabled,
     silenceMs,
+    vadModel: readBool(env, "VOICE_DYNAMIC_ENDPOINT", false)
+      ? env.VOICE_VAD_MODEL?.trim() || path.join(env.LOCALAPPDATA || "data/models", "Dafeiyu", "silero_vad.onnx")
+      : undefined,
     maxSegmentSec,
     wakeWords,
     asr: {

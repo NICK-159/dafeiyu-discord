@@ -6,6 +6,7 @@ let nextSpeechId = 0;
 
 export interface LiveSpeech {
   readonly id: number;
+  readonly interimText: string;
   write(chunk: Buffer): void;
   cancel(): void;
   finish(pcm: Buffer): Promise<string>;
@@ -33,7 +34,7 @@ export function createLiveSpeech(
   let resolve!: (value: string) => void;
   const result = new Promise<string>(accept => { resolve = accept; });
   let reason = "沒有定稿";
-  let interim = false;
+  let interim = "";
   let completed = false;
   let grace: NodeJS.Timeout | undefined;
   function settle(text = "", cause = "沒有定稿") {
@@ -111,7 +112,7 @@ export function createLiveSpeech(
         }
         const content = message.serverContent;
         if (content?.inputTranscription?.text) transcript += content.inputTranscription.text;
-        if (content?.interimInputTranscription?.text) interim = true;
+        if (typeof content?.interimInputTranscription?.text === "string") interim = content.interimInputTranscription.text;
         if (ended && (content?.generationComplete || content?.turnComplete)) completed = true;
         if (completed && transcript.trim()) settle(transcript);
         else if (completed && !grace) {
@@ -126,6 +127,7 @@ export function createLiveSpeech(
   let bytes = 0;
   return {
     id,
+    get interimText() { return interim; },
     write(chunk) {
       if (done) return;
       if (ff) { ff.stdin.write(chunk); return; }

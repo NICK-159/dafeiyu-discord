@@ -89,7 +89,8 @@ cp .env.example .env
 | `VISION_MAX_IMAGE_MB` | 單張圖片大小上限（MB，1～20） | `5` |
 | `VISION_DOWNLOAD_TIMEOUT_MS` | 下載 Discord 圖片附件的逾時（毫秒） | `15000` |
 | `VOICE_ENABLED` | 是否啟用 Discord 語音連線與收放音指令（支援 DAVE 加密） | `false` |
-| `VOICE_SILENCE_MS` | 語音停頓多久判定為一句話結束（毫秒，300～5000） | `1000` |
+| `VOICE_DYNAMIC_ENDPOINT` | 啟用 Silero 人聲偵測和暫稿句尾規則。`VOICE_SILENCE_MS` 為等待上限，建議 1000；設為 200 將無法延長等待。`VOICE_VAD_MODEL` 可指定 [Silero 模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx) 路徑，Windows 預設 `%LOCALAPPDATA%/Dafeiyu/silero_vad.onnx`。缺少模型時回到固定停頓。 | `false` |
+| `VOICE_SILENCE_MS` | 語音停頓多久判定為一句話結束（毫秒，200～5000） | `1000` |
 | `VOICE_MAX_SEGMENT_SEC` | 單段收音最長秒數（5～120，僅記憶體處理不存檔） | `30` |
 | `VOICE_WAKE_WORDS` | 語音喚醒詞，逗號分隔（留空為開口直聊，例如 `大肥魚,肥魚`） | 留空（直聊） |
 | `GEMINI_API_KEY` | 選用 `gemini-live` 時必填。每段發話會透過 FFmpeg SoXR 轉成 16 kHz 單聲道，串流傳送至 Google Gemini Transcribe Live 1，自動辨識語言。連線失敗或未取得定稿時改用本機 Qwen3-ASR，需備妥模型並設定 `ASR_QWEN3_MODEL_DIR`。 | 空 |

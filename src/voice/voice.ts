@@ -13,6 +13,7 @@ import {
   type VoiceConnection,
 } from "@discordjs/voice";
 import { PermissionFlagsBits, type VoiceBasedChannel, type VoiceState } from "discord.js";
+import { detectorPool, SpeechEndpoint } from "./endpoint.js";
 import prism from "prism-media";
 
 export const PCM_SAMPLE_RATE = 48000;
@@ -67,6 +68,7 @@ export interface VoiceHooks {
 
 export interface VoiceManagerOptions {
   silenceMs?: number;
+  vadModel?: string;
   maxSegmentSec?: number;
   hooks?: VoiceHooks;
 }
@@ -293,12 +295,21 @@ interface GuildVoiceSession {
 /** 正式 Bot 語音傳輸管理器（支援 DAVE E2EE，共用既有正式 Client，無 self-bot）。 */
 export class DiscordVoiceManager implements VoiceController {
   private readonly sessions = new Map<string, GuildVoiceSession>();
+  private readonly acquireVad?: ReturnType<typeof detectorPool>;
   private readonly silenceMs: number;
   private readonly maxSegmentSec: number;
   private readonly hooks: VoiceHooks;
 
   constructor(options: VoiceManagerOptions = {}) {
     this.silenceMs = options.silenceMs ?? 1000;
+    if (options.vadModel) {
+      try {
+        this.acquireVad = detectorPool(options.vadModel);
+        console.log("[voice] Silero VAD 動態切句已啟用");
+      } catch {
+        console.warn("[voice] Silero VAD 載入失敗，使用固定停頓");
+      }
+    }
     this.maxSegmentSec = options.maxSegmentSec ?? 30;
     this.hooks = options.hooks ?? {};
   }
@@ -434,11 +445,22 @@ export class DiscordVoiceManager implements VoiceController {
     });
     const collector = new PcmSegmentCollector(this.maxSegmentSec);
     let live = this.hooks.beginSpeech?.(session.guildId, session.channelId);
+    const vad = this.acquireVad?.();
+    let heard = !vad;
+    let lead: Buffer[] = [];
     let cleaned = false;
+    const endpoint = vad ? new SpeechEndpoint(this.silenceMs, () => live?.interimText ?? "", () => {
+      if (cleaned || decoder.writableEnded) return;
+      opusStream.unpipe(decoder);
+      opusStream.destroy();
+      decoder.end();
+    }) : undefined;
 
     const cleanup = (): void => {
       if (cleaned) return;
       cleaned = true;
+      endpoint?.stop();
+      vad?.release();
       live?.cancel();
       session.activeSpeakers.delete(userId);
       session.cleanupStreams.delete(cleanup);
@@ -451,7 +473,18 @@ export class DiscordVoiceManager implements VoiceController {
     opusStream.on("error", () => cleanup());
     decoder.on("error", () => cleanup());
     decoder.on("data", (chunk: Buffer) => {
-      live?.write(chunk);
+      const speaking = vad?.speech(chunk);
+      if (!heard && speaking) {
+        heard = true;
+        for (const frame of lead) live?.write(frame);
+        lead = [];
+      }
+      if (speaking) endpoint?.heard();
+      if (heard) live?.write(chunk);
+      else {
+        lead.push(chunk);
+        if (lead.length > 15) lead.shift();
+      }
       if (!collector.push(chunk)) {
         // 達到單段最長秒數上限，主動結束本次收音避免記憶體膨脹
         opusStream.destroy();
@@ -459,7 +492,7 @@ export class DiscordVoiceManager implements VoiceController {
       }
     });
     decoder.on("end", () => {
-      const pcm = collector.finalize();
+      const pcm = heard ? collector.finalize() : null;
       const durationMs = collector.durationMs;
       const speechId = live?.id;
       const liveTranscript = pcm && this.hooks.onSpeechSegment ? live?.finish(pcm) : undefined;

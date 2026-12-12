@@ -336,6 +336,7 @@ async function main(): Promise<void> {
   const voice = config.voice.enabled
     ? new (await import("./voice/voice.js")).DiscordVoiceManager({
         silenceMs: config.voice.silenceMs,
+        vadModel: config.voice.vadModel,
         maxSegmentSec: config.voice.maxSegmentSec,
       })
     : null;
