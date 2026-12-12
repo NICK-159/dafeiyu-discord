@@ -3,6 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "predev": "node zh-tw.mjs",
+    "zh": "node zh-tw.mjs",
+    "restore": "node zh-tw.mjs --restore",
     "dev": "mastra dev"
   },
   "dependencies": {
