@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "eval:timing": "node --disable-warning=ExperimentalWarning --import tsx eval/timing.ts",
+    "eval:profile": "node --disable-warning=ExperimentalWarning --import tsx eval/run.ts",
     "test": "node --import tsx --test test/*.test.ts",
     "predev": "node zh-tw.mjs",
     "zh": "node zh-tw.mjs",
