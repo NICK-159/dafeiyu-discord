@@ -59,6 +59,7 @@ export function threadsIntegration(
   });
   const path = resolve(checkout, "skills", "threads").replaceAll("\\", "/");
   return {
+    config,
     skills: () => (enabled.getStore() ? [path] : []),
     tools: (): Record<string, typeof tool> => (enabled.getStore() ? { threads: tool } : {}),
   };

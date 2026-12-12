@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { parse } from "dotenv";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { Mastra } from "@mastra/core";
+import { ensureLocalReader } from "../../../src/threads-start.js";
 import { FishAgent, threadsIntegration } from "../threads.js";
 import { createTool } from "@mastra/core/tools";
 import { LibSQLStore } from "@mastra/libsql";
@@ -58,6 +59,7 @@ const profiles = new PersonalMemory(new LibSQLStore({
 const settingsPath = resolve(checkout, ".env");
 const localEnv = existsSync(settingsPath) ? parse(readFileSync(settingsPath)) : {};
 const threads = threadsIntegration(checkout, { ...env, ...localEnv });
+await ensureLocalReader(checkout, threads?.config);
 const fish = new FishAgent({
   id: "dafeiyu",
   name: "大肥魚",

@@ -45,6 +45,7 @@ export function readerServer(key: string, read: (lookup: Lookup) => Promise<unkn
     const auth = Buffer.from(req.headers.authorization ?? "");
     if (auth.length !== expected.length || !timingSafeEqual(auth, expected))
       return reply(401, { error: "unauthorized" });
+    if (req.url === "/threads/health") return reply(200, { service: "threads-reader" });
     const lookup = parseLookup(req.url ?? "");
     if (!lookup) return reply(400, { error: "invalid_lookup" });
     if (busy) return reply(429, { error: "busy" });

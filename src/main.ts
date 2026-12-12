@@ -3,6 +3,7 @@ import { ChatEngine, type PromptLayoutInfo, type TurnContextSection } from "./co
 import { runChatLoop } from "./cli.js";
 import {
   ConfigError,
+  PROJECT_ROOT,
   loadAppConfig,
   loadDiscordConfig,
   loadEnv,
@@ -21,6 +22,7 @@ import {
   inferMoodFromLive2dDirectives,
   parseAndStripLivenessTags,
 } from "./discord/liveness.js";
+import { ensureLocalReader } from "./threads-start.js";
 import { createToolsFromConfig } from "./tools/tools.js";
 import { toTraditionalTaiwan } from "./core/traditional.js";
 import { installConsoleTimestamps } from "./core/log-timestamp.js";
@@ -36,6 +38,7 @@ async function main(): Promise<void> {
 
   const config = loadAppConfig();
   const persona = await loadPersona(config.personaPath);
+  await ensureLocalReader(PROJECT_ROOT, config.tools.reader);
   // 主對話與背景輔助任務共用同一個 LLM 連線池，閒置連線保持 LLM_KEEPALIVE_MS。
   const pool = createKeepAliveFetch(config.llm.keepAliveMs);
   llmPool = pool;

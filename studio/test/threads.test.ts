@@ -74,7 +74,7 @@ test("Mastra 依當輪訊息載入原生技能和工具，串流和一般對話�
     { role: "assistant", content: "ok" },
     { role: "user", content: "晚安" },
   ]);
-  const streamed = await agent.stream("Threads 上的新消息");
+  const streamed = await agent.stream("今天晚上有什麼脆熱門的");
   await streamed.text;
   assert.deepEqual(seen, [false, true, true, false, true]);
   assert.deepEqual(requests, ["http://127.0.0.1:8787/threads/search?q=test"]);

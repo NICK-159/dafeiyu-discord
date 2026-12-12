@@ -69,6 +69,7 @@ export function readerTools(config: ReaderConfig, request: typeof fetch = fetch)
         } catch {
           /* 避免外部錯誤進入模型 */
         }
+        if (action === "trending") return "目前讀不到 Threads 熱門榜。請直接說明無法確認排名，可請對方指定關鍵字搜尋。";
         return "目前無法取得 Threads 公開資料，勿編造或宣稱沒有留言。";
       },
     };

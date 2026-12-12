@@ -9,6 +9,8 @@ import { threadsInstructions, wantsThreads } from "../src/tools/threads-skill.js
 test("本輪明確提及 Threads 平台才啟用", () => {
   for (const s of [
     "看一下脆",
+    "今天晚上有什麼脆熱門的",
+    "今天晚上有甚麼脆熱門的",
     "脆上在吵什麼",
     "幫我查 thead",
     "thread 上的貼文",
