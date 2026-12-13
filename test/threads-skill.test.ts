@@ -117,6 +117,8 @@ test("貼文預設一次讀取原文與十則留言，明確只看原文時不�
   const turn = registry.forTurn("https://www.threads.com/@user/post/abc");
   assert.match(turn.instructions, /朋友只分享連結/);
   assert.match(turn.instructions, /近期群聊/);
+  assert.doesNotMatch(turn.instructions, /限30字|只對分享者回一句/);
+  assert.match(turn.instructions, /大肥魚自己的口氣/);
   assert.match(turn.instructions, /無關時只回應貼文本身/);
   assert.doesNotMatch(registry.forTurn("請摘要 https://www.threads.com/@user/post/abc").instructions, /朋友只分享連結/);
   const run = (action: string) => turn.execute({
