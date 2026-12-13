@@ -712,11 +712,11 @@ export class ChatEngine implements Replier {
       prepareInput,
       info, question,
       finalize: (raw, trace) => {
-        // 僅移除本輪 Threads 工具回答開頭的虛構引用，保留模型原始 Trace 與使用者指定的字面值。
+        // 僅清理本輪 Threads 回答開頭已知的誤用標記，保留原始 Trace、連結與使用者指定的字面值。
         const usedThreads = prepared || messages.slice(initialMessages.length).some(m =>
           m.role === "assistant" && "tool_calls" in m && m.tool_calls.some(c => c.function.name === "threads"));
-        const clean = info.source === "text" && usedThreads && !/\[curl_\d+\]/i.test(question)
-          ? raw.replace(/^(?:\s*\[curl_\d+\])+\s*/i, "") : raw;
+        const clean = info.source === "text" && usedThreads && !/\[(?:curl_\d+|wonder)\]/i.test(question)
+          ? raw.replace(/^(?:\s*\[(?:curl_\d+|wonder)\](?!\(|\[|:))+\s*/i, "") : raw;
         return finalize(clean, trace);
       },
       instructions: messages[0]?.role === "system" ? messages[0].content : this.persona,

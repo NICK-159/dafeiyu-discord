@@ -61,12 +61,13 @@ test("Threads 熱門工具執行後過濾開頭的虛構引用，保留一般括
   const tools = new ToolRegistry();
   for (const tool of readerTools({ key: "test", url: "http://localhost" },
     async () => Response.json({ data: [{ text: "熱門話題" }] }))) tools.register(tool);
+  let output = "[curl_1]現在[熱門]話題";
   const engine = new ChatEngine({
     persona: "測試", contextTokens: 8000, maxOutputTokens: 300, historyMaxMessages: 8, queueMaxPending: 10,
     tools, completer: {
       async complete() { throw Error("unexpected"); },
       async completeWithTools(messages) {
-        if (messages.at(-1)?.role === "tool") return { type: "text", content: "[curl_1]現在[熱門]話題" };
+        if (messages.at(-1)?.role === "tool") return { type: "text", content: output };
         return { type: "tool_calls", content: null, toolCalls: [
           { id: "call_1", name: "threads", arguments: '{"action":"trending"}' },
         ] };
@@ -74,6 +75,11 @@ test("Threads 熱門工具執行後過濾開頭的虛構引用，保留一般括
     },
   });
   assert.equal(await engine.reply("test", "脆上有什麼熱門的", "Nick"), "現在[熱門]話題");
+  output = "[wonder] 這水流也太快了吧";
+  assert.equal(await engine.reply("river", "脆上有什麼熱門的", "Nick"), "這水流也太快了吧");
+  assert.equal(await engine.reply("literal", "脆上有人提到 [wonder] 嗎", "Nick"), output);
+  output = "[wonder](https://example.org)";
+  assert.equal(await engine.reply("link", "脆上有什麼熱門的", "Nick"), output);
 });
 
 test("循環、斷鏈及只看原文不引入其他貼文", async () => {
