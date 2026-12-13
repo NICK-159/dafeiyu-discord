@@ -57,7 +57,8 @@ cp .env.example .env
 | `PERSONA_PATH` | 人設檔，相對路徑以專案根目錄為基準 | `personas/dafeiyu.md` |
 | `HISTORY_MAX_MESSAGES` | 每頻道帶入的近期訊息數（整批重建 prompt 時的則數；延續期間只會更多） | `16` |
 | `MASTRA_TRACE_CONTENT` | 開啟時，Bot 會在本機追蹤庫保留遮罩後的提問、回覆、模型輸入、工具參數和結果。設為 `false` 僅保留步驟和用量。切換設定不會改寫既有追蹤 | `true` |
-| `MASTRA_BOT_ENABLED` | Discord 主對話使用 Mastra Workflow 與 Agent。另執行 `npm --prefix studio ci` 安裝套件，在同一份專案啟動 [Studio](studio/README.md) 可查看文字與語音推論的步驟及快取用量。初始化失敗會警告並沿用原流程 | `true` |
+| `MASTRA_BOT_ENABLED` | Discord 主對話使用 Mastra Workflow 與 Agent。請先執行 `npm --prefix studio ci`，初始化失敗會警告並沿用原流程 | `true` |
+| `MASTRA_STUDIO_AUTOSTART` | Windows 的 Discord Bot 啟用 Mastra 時會一併啟動本機 [Studio](studio/README.md)，就緒後會在終端機顯示管理介面及執行追蹤網址 | `true` |
 | `PROMPT_CACHE_LAYOUT` | 是否採用利於模型服務對話快取的「逐字稿追加」版面：同一頻道每輪沿用上一輪實際送出的內容，只往後追加新的部分（詳見下方「模型輸入組成」）。`false` 完全回到舊順序（每輪重組整份 prompt，變動內容在最前面，模型服務每輪都要重讀整段） | `true` |
 | `QUEUE_MAX_PENDING` | 等待回覆的請求上限（含處理中） | `8` |
 | `CONVERT_TO_TRADITIONAL` | 自動將模型回覆的簡體字與慣用語轉為台灣繁體（跳過程式碼區塊） | `true` |
@@ -307,7 +308,7 @@ Discord 文字對話的模型歷史會將同一帳號連續發出的訊息以換
 
 在 Studio 的 `threads-prefetch` 追蹤展開 `threads.reader-http`，可查看瀏覽器啟動與工作階段、每次轉址、等待回應、HTML 讀取、解析及影片抽幀的耗時。分享碼轉址與模型視覺辨識列在 Reader 請求外。子項已包含在父項內，請勿重複加總。Reader 內的時間條以本機送出請求為相對起點，跨機部署時位置可能有網路延遲。計時只傳遞固定階段名稱與毫秒數，無法取得細項時仍可正常讀文。
 
-分享連結 `/share/...` 會先向 Threads 解析一次轉址，只接受同站貼文。開啟 `VISION_ENABLED=true` 時，預設的 `post` 查詢會嘗試分析公開貼文的單支 MP4 影片。Reader 需能從 PATH 執行 FFmpeg，Docker 映像已設定安裝。影片上限 24 MiB、90 秒，六格等時抽樣只涵蓋畫面，不含音訊，可能漏掉短暫動作。辨識使用既有視覺模型，工具只回傳文字描述。無法取得影片時仍可閱讀原文與可見留言。
+分享連結 `/share/...` 會先向 Threads 解析一次轉址，只接受同站貼文。開啟 `VISION_ENABLED=true` 時，預設的 `post` 查詢會嘗試分析公開貼文的單支 MP4 影片。Reader 需能從 PATH 執行 FFmpeg，Docker 映像已設定安裝。影片上限 24 MiB、180 秒，六格等時抽樣只涵蓋畫面，不含音訊，可能漏掉短暫動作。單篇連結預讀會把六格拼圖和附圖一起交給主模型。圖文混合輪播最多抽取一支影片，純文字工具則回傳畫面描述。無法取得影片時仍可閱讀原文與可見留言。
 
 此服務以原生 HTTP 和 Playwright 閱讀網頁，提供專案內部的 JSON API。官方 Threads API 的存取權杖可留空。熱門查詢使用專屬帳號，只回傳趨勢區的話題與搜尋連結。其他模型查詢使用獨立的公開瀏覽工作階段，無法取得專屬帳號的個人化動態、登入狀態或帳密。私人動態請勿轉貼至 Discord。
 

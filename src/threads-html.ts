@@ -1,5 +1,5 @@
 import { timed } from "./threads-timing.js";
-import { renderVideoUrls } from "./threads-video.js";
+import { renderVideoUrls, videoUrls } from "./threads-video.js";
 import { idPattern, userPattern } from "./tools/threads-reader.js";
 
 import { downloadAlbum, type PhotoMedia } from "./threads-images.js";
@@ -13,7 +13,7 @@ type Media = PhotoMedia & {
   user?: { username?: string };
   caption?: { text?: string };
   taken_at?: number;
-  text_post_app_info?: { reply_to_post_id?: string; direct_reply_count?: number; self_thread?: { posts?: { edges?: { node?: Media }[] } } };
+  text_post_app_info?: { linked_inline_media?: Media; reply_to_post_id?: string; direct_reply_count?: number; self_thread?: { posts?: { edges?: { node?: Media }[] } } };
 };
 
 class Posts extends Map<string, Media> {
@@ -124,9 +124,8 @@ export async function readPublicPost(author: string, code: string, preview: bool
           if (m.code !== code) return;
           root = m;
           if (preview && !onlyRoot) album ??= downloadAlbum(m, request);
-          if (!preview || frames || !Array.isArray(m.video_versions)) return;
-          const urls = m.video_versions.filter(v => typeof v?.url === "string")
-            .sort((a, b) => (a.width ?? 0) - (b.width ?? 0)).map(v => v.url!);
+          if (!preview || onlyRoot || frames) return;
+          const urls = videoUrls(m);
           if (urls.length) frames = render(urls).catch(() => undefined);
         });
         pending = pending.slice(end + 9);

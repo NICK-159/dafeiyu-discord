@@ -36,6 +36,10 @@ export function createRedactor(env = process.env) {
       }
       return text(value);
     }
+    if (value?.type === "image" && value.image != null) return { type: "image", image: "[附件]" };
+    if (value?.type === "file" && /^image\//i.test(value.mediaType) && value.data != null) {
+      return { type: "file", mediaType: value.mediaType, data: "[附件]" };
+    }
     if (Array.isArray(value)) return value.map(v => clean(v, depth + 1));
     if (value && typeof value === "object") return Object.fromEntries(Object.entries(value)
       .map(([k,v]) => [text(k), credential.test(k) ? hidden : clean(v, depth + 1)]));
@@ -45,10 +49,11 @@ export function createRedactor(env = process.env) {
 }
 
 // 一輪一份，僅收集送往 Strata 的訊息與工具定義，不讀 HTTP headers、模型連線設定或思考鏈。
-export function captureTurn(plan, clean) {
+export function captureTurn(plan, clean, preview) {
   const question = clean(plan.question);
   const steps = [];
   const tools = new Map();
+  const previews = new WeakMap();
   let answer;
   return {
     beginStep() {
@@ -57,7 +62,10 @@ export function captureTurn(plan, clean) {
       const index = steps.length;
       return {
         request(messages, definitions) {
-          attempts.push({ input: clean({ messages, tools: definitions ?? [] }) });
+          const input = clean({ messages, tools: definitions ?? [] });
+          const items = preview?.(messages);
+          if (items?.length) previews.set(input, items);
+          attempts.push({ input });
         },
         response(result) {
           const output = clean({ text: result.content, toolCalls: result.toolCalls });
@@ -76,7 +84,7 @@ export function captureTurn(plan, clean) {
     },
     finish(text) { answer = clean(text); },
     attach(span, saved) {
-      let input, output;
+      let input, output, items;
       const first = steps[0]?.[0];
       const last = steps.at(-1)?.at(-1);
       switch (span.type) {
@@ -97,6 +105,7 @@ export function captureTurn(plan, clean) {
         case SpanType.MODEL_INFERENCE: {
           const attempts = steps[span.attributes?.stepIndex];
           const request = attempts?.at(-1);
+          items = previews.get(request?.input);
           input = attempts?.length > 1 ? { ...request.input, previous: attempts.slice(0,-1) } : request?.input;
           output = request?.output;
           break;
@@ -108,7 +117,11 @@ export function captureTurn(plan, clean) {
           break;
         }
       }
-      if (input) saved.input = input;
+      if (input) {
+        saved.input = input;
+        items ??= previews.get(input);
+        if (items) saved.metadata = { dafeiyuPreviews: items };
+      }
       if (output) saved.output = { ...saved.output, ...output };
       if (span.errorInfo) saved.output = { ...saved.output, status: "執行中斷" };
     },

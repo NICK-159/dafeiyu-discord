@@ -159,6 +159,8 @@ export function parseAndStripLivenessTags(raw: string): ParsedLivenessReply {
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 
+  // 模型偶爾把整句包進補話標籤。只送一次正文，不排程第二則或消耗補話冷卻。
+  if (!text && followup) return { text: followup, reactionEmoji, mood, followup: undefined };
   return { text, reactionEmoji, mood, followup };
 }
 
@@ -494,7 +496,7 @@ function buildControlLines(
   }
   if (opts.allowFollowup) {
     controls.push(
-      "偶發補話（極少用）：絕大多數時候不要用；只有剛回完還想偷補一句小補充或關心時，才在整段最後加 `[followup:簡短一句]`。",
+      "偶發補話（極少用）必須先有完整正文。只有一句時直接寫正文，禁止只輸出補話標籤。確實需要再補充或關心時，才在正文最後加 `[followup:簡短一句]`。",
     );
   }
   if (controls.length === 0) return [];

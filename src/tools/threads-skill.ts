@@ -104,7 +104,7 @@ export function threadsTool(available: readonly AgentTool[], currentText = "", r
         },
       },
     },
-    async execute(args) {
+    async execute(args, options) {
       let author: string | undefined;
       const refresh = /最新|重新|刷新|更新留言|再查一次|refresh/i.test(currentText);
       if (handlers.has("post") && typeof args.value === "string" &&
@@ -139,7 +139,7 @@ export function threadsTool(available: readonly AgentTool[], currentText = "", r
         const links = currentText.matchAll(/(?:^|[^\w./-])https?:\/\/(?:www\.)?threads\.(?:com|net)\/@([\w.]{1,30})\/post\/([\w-]{1,48})(?=[/?#\s>)，。]|$)/giu);
         for (const link of links) if (link[2] === args.value) { author = link[1]; break; }
       }
-      return tool.execute(field ? { [field]: args.value } : {}, { author, refresh });
+      return tool.execute(field ? { [field]: args.value } : {}, { author, refresh, receiveAlbum: options?.receiveAlbum });
     },
   };
 }

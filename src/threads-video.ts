@@ -12,31 +12,43 @@ export function videoSource(raw: string) {
   } catch { return false; }
 }
 
+type VideoItem = { video_versions?: { url?: string; width?: number }[] };
+type VideoMedia = VideoItem & { carousel_media?: unknown[]; text_post_app_info?: { linked_inline_media?: VideoItem } };
+
+// 每篇取第一部可讀的影片，解析度只在同一部影片的版本內排序。
+export function videoUrls(root: VideoMedia) {
+  const carousel = Array.isArray(root.carousel_media) ? root.carousel_media : [];
+  const urls: string[] = [];
+  for (const item of [root, root.text_post_app_info?.linked_inline_media, ...carousel]) {
+    const versions = (item as VideoItem | undefined)?.video_versions;
+    if (!Array.isArray(versions)) continue;
+    urls.push(...versions.filter(v => typeof v?.url === "string" && videoSource(v.url))
+      .sort((a, b) => (a.width ?? 0) - (b.width ?? 0)).map(v => v.url!));
+  }
+  return urls;
+}
+
 // 只從指定公開貼文的結構化資料取影片，不接受呼叫端傳入媒體網址。
 export async function storyboard(page: Page, id: string) {
-  const urls = await timed("media-scan", () => page.evaluate(code => {
-    function find(value: unknown): string[] {
-      if (!value || typeof value !== "object") return [];
-      const row = value as Record<string, unknown>;
-      if (row.code === code && Array.isArray(row.video_versions)) {
-        return row.video_versions.filter(v => typeof v?.url === "string")
-          .sort((a,b) => a.width - b.width).map(v => v.url as string);
-      }
+  const media = await timed("media-scan", () => page.evaluate(code => {
+    function find(value: unknown): VideoMedia | undefined {
+      if (!value || typeof value !== "object") return;
+      const row = value as VideoMedia & { code?: string };
+      if (row.code === code && (row.video_versions?.length || row.carousel_media?.length ||
+          row.text_post_app_info?.linked_inline_media?.video_versions?.length)) return row;
       for (const child of Object.values(row)) {
         const result = find(child);
-        if (result.length) return result;
+        if (result) return result;
       }
-      return [];
     }
     for (const script of Array.from(document.querySelectorAll('script[type="application/json"]'))) {
       try {
         const result = find(JSON.parse(script.textContent ?? ""));
-        if (result.length) return result;
+        if (result) return result;
       } catch { /* 略過非貼文資料 */ }
     }
-    return [];
   }, id));
-  return renderVideoUrls(urls);
+  if (media) return renderVideoUrls(videoUrls(media));
 }
 
 export async function renderVideoUrls(urls: string[]) {
@@ -75,7 +87,7 @@ export async function renderFrames(data: Buffer) {
   const wide = data[offset + 4] === 1;
   const scale = data.readUInt32BE(offset + (wide ? 24 : 16));
   const duration = (wide ? Number(data.readBigUInt64BE(offset + 28)) : data.readUInt32BE(offset + 20)) / scale;
-  if (!(duration > 0 && duration <= 90)) return;
+  if (!(duration > 0 && duration <= 180)) return;
   return new Promise<string | undefined>((resolve) => {
     const filter = "fps=" + (6 / duration) +
       ",scale=320:240:force_original_aspect_ratio=decrease,pad=320:240:(ow-iw)/2:(oh-ih)/2,tile=3x2";

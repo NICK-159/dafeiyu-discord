@@ -1,6 +1,8 @@
 import { detectImageMimeFromBytes, readBoundedBytes } from "./core/vision.js";
 import { timed } from "./threads-timing.js";
 
+export const MAX_THREADS_PHOTOS = 16;
+
 type Candidate = { url: string; width: number; height: number };
 export type PhotoMedia = {
   media_type?: number;
@@ -8,7 +10,7 @@ export type PhotoMedia = {
   carousel_media?: PhotoMedia[];
 };
 export type Photo = { index: number; dataUrl: string };
-export type Album = { total: number; photos: Photo[] };
+export type Album = { total: number; photos: Photo[]; storyboardUrl?: string };
 
 function select(media: PhotoMedia, target: number) {
   const list = media.image_versions2?.candidates;
@@ -26,7 +28,7 @@ export function downloadAlbum(root: PhotoMedia, request = fetch): Promise<Album 
   return timed("image-download", async () => {
     const signal = AbortSignal.timeout(3000);
     const photos: Photo[] = [];
-    const queue = images.slice(0, 12).map((item, i) => ({
+    const queue = images.slice(0, MAX_THREADS_PHOTOS).map((item, i) => ({
       index: i + 1, url: select(item, images.length > 4 ? 320 : 640),
     }));
     async function worker() {

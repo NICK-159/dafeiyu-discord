@@ -1,3 +1,8 @@
+import type { ProcessLLMRequestArgs } from "@mastra/core/processors";
+import { SpanType } from "@mastra/core/observability";
+import { registerApiRoute } from "@mastra/core/server";
+import { cleanPreviews, readPreview, previewWriter } from "../../trace-preview.mjs";
+import { createRedactor } from "../../trace-content.mjs";
 import { formatTiming } from "../../threads-trace.mjs";
 import { readFileSync, mkdirSync, existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
@@ -64,6 +69,22 @@ const sharedStorage = (localEnv.MASTRA_BOT_ENABLED ?? env.MASTRA_BOT_ENABLED)?.t
   ? storage : await studioStorage(storage, openTraces(checkout));
 const threads = threadsIntegration(checkout, { ...env, ...localEnv });
 await ensureLocalReader(checkout, threads?.config);
+const showPreviews = !/^(false|0|no|off)$/i.test((localEnv.MASTRA_TRACE_CONTENT ?? env.MASTRA_TRACE_CONTENT ?? "").trim());
+const preview = previewWriter(checkout);
+// Studio 匯出 inference 前已把圖片改寫為 [file]。在本輪請求備妥後，只暫存預覽識別碼。
+const pending = new Map<string, ReturnType<typeof preview>>();
+const previewProcessor = {
+  id: "trace-previews",
+  processLLMRequest({ prompt, tracing, stepNumber }: ProcessLLMRequestArgs) {
+    const trace = tracing?.currentSpan?.traceId;
+    if (!trace) return;
+    const items = preview(prompt);
+    if (!items.length) return;
+    const key = trace + "/" + stepNumber;
+    pending.set(key, items);
+    setTimeout(() => pending.delete(key), 300_000).unref();
+  },
+};
 const fish = new FishAgent({
   id: "dafeiyu",
   name: "大肥魚",
@@ -73,16 +94,44 @@ const fish = new FishAgent({
   tools: () => ({ clock, ...threads?.tools() }),
   defaultOptions: threads?.defaultOptions,
   skills: threads?.skills ?? [],
-  inputProcessors: [profileProcessor(profiles), ...(threads?.inputProcessors ?? [])],
+  inputProcessors: [profileProcessor(profiles), ...(threads?.inputProcessors ?? []), ...(showPreviews ? [previewProcessor] : [])],
   memory: new Memory({ storage, options: { lastMessages: 16, semanticRecall: false } }),
+});
+
+const port = Number(process.env.DAFEIYU_STUDIO_PORT || 4111);
+const redact = createRedactor({ ...env, ...localEnv });
+void cleanPreviews(checkout);
+setInterval(() => void cleanPreviews(checkout), 60 * 60_000).unref();
+const previewRoute = registerApiRoute("/dafeiyu/previews/:id", {
+  method: "GET",
+  handler: async c => {
+    const host = c.req.header("host");
+    if (!showPreviews || (host !== "127.0.0.1:" + port && host !== "localhost:" + port) ||
+        c.req.header("sec-fetch-site") !== "same-origin") return c.notFound();
+    const image = await readPreview(checkout, c.req.param("id"));
+    if (!image) return c.notFound();
+    return new Response(new Uint8Array(image), { headers: {
+      "Content-Type": "image/jpeg", "Cache-Control": "private, no-store",
+      "Cross-Origin-Resource-Policy": "same-origin", "X-Content-Type-Options": "nosniff",
+    } });
+  },
 });
 
 export const mastra = new Mastra({
   agents: { dafeiyu: fish },
   tools: { clock },
   storage: sharedStorage,
-  server: { host: "127.0.0.1", port: Number(process.env.DAFEIYU_STUDIO_PORT || 4111) },
+  server: { host: "127.0.0.1", port, apiRoutes: [previewRoute] },
   observability: new Observability({
-    configs: { local: { serviceName: "dafeiyu", exporters: [new MastraStorageExporter({ customSpanFormatter: formatTiming })], spanOutputProcessors: [new SensitiveDataFilter()] } },
+    configs: { local: { serviceName: "dafeiyu", exporters: [new MastraStorageExporter({ customSpanFormatter: span => {
+      const formatted = formatTiming(span);
+      if (!span.endTime) return formatted;
+      const model = [SpanType.MODEL_STEP, SpanType.MODEL_INFERENCE, SpanType.MODEL_GENERATION] as SpanType[];
+      const index = span.attributes && "stepIndex" in span.attributes ? span.attributes.stepIndex : 0;
+      const items = model.includes(span.type) ? pending.get(span.traceId + "/" + (index ?? 0)) : undefined;
+      return { ...formatted, input: redact(formatted.input), output: redact(formatted.output), ...(items?.length ? {
+        metadata: { ...formatted.metadata, dafeiyuPreviews: items },
+      } : {}) };
+    } })], spanOutputProcessors: [new SensitiveDataFilter()] } },
   }),
 });

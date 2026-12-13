@@ -80,3 +80,44 @@ test("原生讀取拒絕任意路徑及轉址，不把摘要頁誤認為完整�
     request: async () => new Response("<title>test</title>", { headers: { "Content-Type": "text/html" } }),
   }), []);
 });
+
+test("原文直接嵌入的影片可抽格，不取留言影片，也不在純文字模式下載", async () => {
+  const clip = "https://a.fbcdn.net/inline.mp4";
+  const html = '<script type="application/json">' + JSON.stringify([
+    { pk: "1", code: "root", user: { username: "a" }, caption: { text: "甜點" },
+      media_type: 19, video_versions: null, text_post_app_info: { direct_reply_count: 1,
+        linked_inline_media: { media_type: 2, video_versions: [{ url: clip }] } } },
+    { pk: "2", code: "reply", user: { username: "b" }, caption: { text: "留言" },
+      video_versions: [{ url: "https://a.fbcdn.net/other.mp4" }], text_post_app_info: { reply_to_post_id: "1" } },
+  ]) + "</script>";
+  for (const preview of [true, false]) {
+    const calls: string[][] = [];
+    const rows = await readPublicPost("a", "root", preview, {
+      request: async () => new Response(html, { headers: { "Content-Type": "text/html" } }),
+      render: async urls => { calls.push(urls); return "jpeg"; },
+    });
+    assert.deepEqual(calls, preview ? [[clip]] : []);
+    assert.equal("storyboard" in rows[0]!, preview);
+    assert.equal(rows[1]?.text, "留言");
+  }
+});
+
+test("混合輪播同時取得原圖和第一部影片，優先順序不受後續影片解析度影響", async () => {
+  const first = "https://v.fbcdn.net/first.mp4";
+  const second = "https://v.fbcdn.net/second.mp4";
+  const post = { pk: "1", code: "mixed", user: { username: "a" }, caption: { text: "測試" }, media_type: 8,
+    text_post_app_info: { direct_reply_count: 0 },
+    carousel_media: [
+      { media_type: 1, image_versions2: { candidates: [{ width: 640, height: 640, url: "https://a.fbcdn.net/photo" }] } },
+      { media_type: 2, video_versions: [{ url: first, width: 908 }] },
+      { media_type: 2, video_versions: [{ url: second, width: 320 }] },
+    ] };
+  const rows = await readPublicPost("a", "mixed", true, {
+    request: async url => String(url).endsWith("/photo")
+      ? new Response(new Uint8Array([255,216,255,0,0,0,0,0,0,0,0,0]))
+      : new Response('<script type="application/json">' + JSON.stringify(post) + "</script>", { headers: { "Content-Type": "text/html" } }),
+    render: async urls => { assert.equal(urls[0], first); return "frames"; },
+  });
+  assert.ok("album" in rows[0]!);
+  assert.ok("storyboard" in rows[0]!);
+});
