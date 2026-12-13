@@ -6,6 +6,8 @@ const minute = 60_000;
 const ttl = 120 * minute;
 type Options = {
   enabled?: string;
+  /** Bot 已在本次啟動時查詢，跟隨啟動的 Studio 只接手共用排程。 */
+  followBot?: boolean;
   request?: typeof fetch;
   random?: () => number;
   log?: (message: string) => void;
@@ -51,7 +53,7 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
     "id INTEGER PRIMARY KEY, topics TEXT NOT NULL, fetched INTEGER NOT NULL, due INTEGER NOT NULL, lease INTEGER NOT NULL);" +
     "INSERT OR IGNORE INTO trends VALUES (1, '[]', 0, 0, 0)");
   const read = db.prepare("SELECT * FROM trends WHERE id=1");
-  const claim = db.prepare("UPDATE trends SET lease=? WHERE id=1 AND due<=? AND lease<=?");
+  const claim = db.prepare("UPDATE trends SET lease=?, due=0 WHERE id=1 AND (due<=? OR ?=1) AND lease<=?");
   const commit = db.prepare("UPDATE trends SET topics=?, fetched=?, due=?, lease=0 WHERE id=1 AND lease=?");
   const retry = db.prepare("UPDATE trends SET due=?, lease=0 WHERE id=1 AND lease=?");
   const stop = new AbortController();
@@ -59,13 +61,15 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
   let snapshot: string | undefined;
   let expires = 0;
   let owned = 0;
+  let startup = !options.followBot;
   const nextTime = (due: number) => new Date(due).toLocaleTimeString("zh-TW", {
     timeZone: "Asia/Taipei", hour12: false,
   });
 
   function schedule(ms: number) {
     if (stop.signal.aborted) return;
-    timer = setTimeout(tick, Math.max(100, Math.min(ms, 75 * minute)));
+    // 另一程序獨立重啟時也會刷新。定期同步本機 SQLite，只有到期或啟動才發 HTTP。
+    timer = setTimeout(tick, Math.max(1, Math.min(ms, 30_000)));
     timer.unref();
   }
   function use(names: string[], fetched: number) {
@@ -80,14 +84,18 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
       if (fetched && fetched + ttl !== expires && fetched + ttl > now) {
         const cached = topicNames(JSON.parse(String(row.topics)));
         use(cached, fetched);
-        if (cached.length && dueAt > now) {
+        if (cached.length && dueAt > now && !startup) {
           log("[threads] 沿用熱門話題快取｜" + cached.length + " 個｜下次預計 " + nextTime(dueAt) + "（台北時間）");
         }
       }
-      if (dueAt > now) return schedule(dueAt - now);
+      if (!startup && dueAt > now) return schedule(dueAt - now);
       const lease = now + minute;
-      if (!claim.run(lease, now, now).changes) return schedule(3000);
+      const onLaunch = startup;
+      const acquired = claim.run(lease, now, Number(onLaunch), now).changes;
+      startup = false;
+      if (!acquired) return schedule(3000);
       owned = lease;
+      if (onLaunch) log("[threads] 啟動查詢熱門話題" + (snapshot && now < expires ? "｜更新前暫用上次快取" : ""));
       let names: string[] = [];
       let busy = false;
       try {

@@ -87,6 +87,7 @@ const previewProcessor = {
   },
 };
 const trends = startTrends(checkout, threads?.config, {
+  followBot: process.env.DAFEIYU_STUDIO_FROM_BOT === "1",
   enabled: localEnv.THREADS_TRENDS_ENABLED ?? env.THREADS_TRENDS_ENABLED,
 });
 const baseInstructions = readFileSync(resolve(root, env.PERSONA_PATH || "personas/dafeiyu.md"), "utf8") +

@@ -21,7 +21,7 @@ export function startStudio(root: string) {
       "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(root, "studio", "start-studio.ps1"),
       "-OwnerPid", String(process.pid),
     ], {
-      cwd: root, windowsHide: true, stdio: ["ignore", "inherit", "inherit"], env: studioEnvironment(process.env),
+      cwd: root, windowsHide: true, stdio: ["ignore", "inherit", "inherit"], env: { ...studioEnvironment(process.env), DAFEIYU_STUDIO_FROM_BOT: "1" },
     });
     child.on("error", warn);
     child.on("exit", code => { if (code) warn(); });
