@@ -1,4 +1,5 @@
 import { timingSpan, formatTiming } from "./threads-trace.mjs";
+import { previewWriter } from "./trace-preview.mjs";
 import { captureTurn, createRedactor } from "./trace-content.mjs";
 import { openTraces } from "./trace-storage.mjs";
 import { Mastra } from "@mastra/core";
@@ -47,7 +48,7 @@ const input = z.object({
 });
 const output = z.object({ completed: z.boolean() });
 
-function workflow(id, pending, captures, clean) {
+function workflow(id, pending, captures, clean, preview) {
   const round = createStep({
     id: "model-and-tools",
     inputSchema: input,
@@ -58,7 +59,7 @@ function workflow(id, pending, captures, clean) {
       if (!turn || turn.done) throw new Error("找不到進行中的對話");
       try {
         const traceId = tracingContext?.currentSpan?.traceId;
-        const capture = clean && traceId ? captureTurn(turn.plan, clean) : undefined;
+        const capture = clean && traceId ? captureTurn(turn.plan, clean, preview) : undefined;
         if (capture) {
           turn.traceId = traceId;
           captures.set(traceId, capture);
@@ -87,6 +88,7 @@ function workflow(id, pending, captures, clean) {
 export async function createBotRuntime(root, storage = openTraces(root), traceContent = false) {
   const captures = new Map();
   const clean = traceContent ? createRedactor() : undefined;
+  const preview = traceContent ? previewWriter(root) : undefined;
   const pending = new Map();
   const observability = new Observability({
     configs: { local: { serviceName: "dafeiyu-discord",
@@ -100,8 +102,8 @@ export async function createBotRuntime(root, storage = openTraces(root), traceCo
       storage, observability, logger: false,
       agents: { discord: discordAgent() },
       workflows: {
-        text: workflow("discord-text", pending, captures, clean),
-        voice: workflow("discord-voice", pending, captures, clean),
+        text: workflow("discord-text", pending, captures, clean, preview),
+        voice: workflow("discord-voice", pending, captures, clean, preview),
       },
     });
   } catch (error) {

@@ -14,6 +14,12 @@ Windows 啟動大肥魚 Bot 後，預設會一起啟動 Studio。等終端機顯
 
 預設 `MASTRA_TRACE_CONTENT=true`。Workflow 顯示提問與整理後的回覆，Agent 顯示本輪輸入與模型回覆。每一步 inference 顯示實際送到 Strata 的訊息、工具定義及模型輸出。工具步驟可查看參數與回傳結果。輸入可能包含私人記憶、RAG 片段與近期聊天。程式會遮蔽已知金鑰、常見憑證與識別碼，將內嵌圖片換成格式和大小。遮罩無法辨識所有私人內容，請妥善保管本機資料。設定 `MASTRA_TRACE_CONTENT=false` 並重新啟動 Bot 之後，新追蹤只記錄步驟和統計。既有追蹤不變。
 
+### 查看圖片與影片拼圖
+
+在執行追蹤選取 `inference`，切換到 Input。點選「輸入預覽」的縮圖可放大，按 Esc 關閉。影片顯示傳給模型的六格拼圖，無音訊。舊紀錄或只有文字描述的請求沒有預覽。
+
+啟用追蹤內容時，Bot 和 Studio 使用 FFmpeg 在背景產生 JPEG 預覽，另存於本機 `data/studio/trace-previews`。預覽保留 24 小時，啟動 Studio、每小時和產生預覽時清理過期檔案，快取上限約 128 MiB。圖中文字和人物仍可辨識，請保護此目錄。若不希望保留預覽，設定 `MASTRA_TRACE_CONTENT=false` 並重啟 Bot 和 Studio。
+
 Trace 存在本機 `data/studio/traces.db`，其中也會包含 Studio 自己的測試追蹤，請勿分享資料庫。既有 Studio 追蹤留在原庫，不自動搬移。需要回看原庫或關閉整合，可在專案 `.env` 設定 `MASTRA_BOT_ENABLED=false` 再重新啟動兩個程序。若 Bot 缺少套件或追蹤庫無法初始化，會回到原流程，已開始的推論或工具不會因切換流程重送。
 
 ## 本機測試室

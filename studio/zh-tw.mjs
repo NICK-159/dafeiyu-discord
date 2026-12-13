@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, readdirSync, writeFileSync, copyFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { traceGallery } from "./trace-gallery.mjs";
 import { join } from "node:path";
 
 
@@ -209,7 +210,12 @@ for (const folder of ["node_modules/mastra/dist/studio", ".mastra/output/studio"
       .replaceAll(':`Send`', ':"傳送"')
       .replaceAll('children:`Model: `', 'children:"模型："');
     if (!count) { console.warn("未找到可翻譯的顯示屬性，沿用原版。"); continue; }
-    const patched = "/* dafeiyu-zh-TW */\n" + result;
+    const input = /children:\[(\(0,(\w+)\.jsx\)\(\w+,\{label:(?:"輸入"|\x60Input\x60),raw:(\w+)\.input,hasPreview:)/g;
+    const matches = [...result.matchAll(input)];
+    if (matches.length !== 1) console.warn("未找到唯一的 Trace Input 元件，略過圖片預覽。");
+    const ui = matches.length === 1 ? result.replace(input, (_, child, runtime, span) =>
+      "children:[(" + traceGallery.toString() + ")(" + runtime + ".jsx," + span + ")," + child) : result;
+    const patched = "/* dafeiyu-zh-TW */\n" + ui;
     if (current !== patched) writeFileSync(file, patched);
     console.log("Studio 繁中介面：" + count + " 個顯示文字位置");
   }
