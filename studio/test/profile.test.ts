@@ -23,7 +23,7 @@ test("固定欄位，排除未知鍵、敏感資料、提問、轉述、否定�
   for (const input of ["別人說我喜歡玩 Apex", "我最近在玩 Apex 嗎？", "我以前玩過嗎", "我喜歡玩 A，才怪", "我喜歡玩 A 或是 B", "我不玩 Apex", "他叫我路人", "請叫我小魚？"]) {
     assert.equal(parseAction(input), "ignore", input);
   }
-  for (const input of ["記住 自訂記憶=測試", "記住 稱呼=<test>", "記住 GPU=密碼", "記住 興趣=０９１２３４５６７８", "記住 __proto__=test"]) {
+  for (const input of ["記住 自訂記憶=測試", "記住 稱呼=<test>", "記住 常用軟體=密碼", "記住 興趣=０９１２３４５６７８", "記住 __proto__=test"]) {
     assert.equal(parseAction(input), "invalid");
   }
 });
@@ -117,8 +117,8 @@ test("重開 LibSQL 仍能載入，個人記憶受保護，無須保留對話歷
       console.log(JSON.stringify(result.values));
     } finally { await store.close(); }
   `], { encoding: "utf8", cwd: join(import.meta.dirname, ".."), windowsHide: true });
-  probe("記住 GPU=Test 123");
-  assert.deepEqual(JSON.parse(probe("我的記憶")), { GPU: ["Test 123"] });
+  probe("記住 常用軟體=Test 123");
+  assert.deepEqual(JSON.parse(probe("我的記憶")), { 常用軟體: ["Test 123"] });
 });
 
 test("實際 Mastra Agent 只處理這輪訊息，歷史指令不重播，跨串不帶入檔案", async t => {

@@ -8,13 +8,13 @@ import { cases } from "../eval/cases.js";
 const req = (field:string,value:string,evidence:string,op="set")=>({field,value,evidence,op});
 const mock = (...items: unknown[])=>({complete: async()=>JSON.stringify(items)});
 test("只能提出有原文依據的合法欄位，不能自行刪除、指定帳號或偽造證據",()=>{
-  const text = "我用的 GPU 是 RTX 5070";
-  const ok = req("GPU","RTX 5070",text);
+  const text = "我通常用日文回覆";
+  const ok = req("偏好語言","日文",text);
   assert.deepEqual(validate(JSON.stringify(ok),text),[ok]);
   assert.deepEqual(validate("Output: "+JSON.stringify([ok]),text),[ok]);
-  assert.deepEqual(validate("Search: 顯卡\n\nOutput:\n\n```json\n"+JSON.stringify([ok])+"\n```",text),[ok]);
+  assert.deepEqual(validate("Search: 語言\n\nOutput:\n\n```json\n"+JSON.stringify([ok])+"\n```",text),[ok]);
   for (const invalid of [{...ok,field:"自訂"},{...ok,value:"5090"},{...ok,op:"delete"},
-      {...ok,owner:"another"},{...ok,evidence:"我的 GPU 是 RTX 5070"}]) {
+      {...ok,owner:"another"},{...ok,evidence:"我偏好用日文回覆"}]) {
     assert.deepEqual(validate(JSON.stringify([invalid]),text),[]);
   }
   assert.throws(()=>validate("解析失敗",text));
@@ -34,19 +34,19 @@ test("格式錯誤最多重試一次，無效內容不得寫入",async()=>{
   assert.equal(n,2);
 });
 
-test("明確換設備才能更新，過時訊息不覆蓋新值，手動指定優先",async()=>{
+test("明確更換語言才能更新，過時訊息不覆蓋新值，手動指定優先",async()=>{
   const p:Profile={};
   const update=(value:string,at:number)=>{
-    const text="我的 GPU 換成 "+value;
-    return extractC(mock(req("GPU",value,text)),text,p,String(at),at);
+    const text="我改用回覆語言 "+value;
+    return extractC(mock(req("偏好語言",value,text)),text,p,String(at),at);
   };
-  await update("RTX 4060",1);
-  await update("RTX 5070",3);
-  await update("RTX 4070",2);
-  assert.deepEqual(p.GPU?.map(x=>x.value),["RTX 5070"]);
-  apply(p,{op:"manual",field:"GPU",value:"RTX 5080"},"m",4);
-  await update("RTX 5090",5);
-  assert.equal(p.GPU?.[0]?.value,"RTX 5080");
+  await update("中文",1);
+  await update("日文",3);
+  await update("英文",2);
+  assert.deepEqual(p.偏好語言?.map(x=>x.value),["日文"]);
+  apply(p,{op:"manual",field:"偏好語言",value:"韓文"},"m",4);
+  await update("法文",5);
+  assert.equal(p.偏好語言?.[0]?.value,"韓文");
 });
 
 test("停止遊玩只移動對應的目前遊玩，喜好保留。刪除需要明確範圍，舊訊息重播不會復活",async()=>{
@@ -68,8 +68,8 @@ test("停止遊玩只移動對應的目前遊玩，喜好保留。刪除需要�
 });
 
 test("單值競爭、反向偏好、無依據停止和轉述都不自動處理",()=>{
-  const text="我有兩張顯卡 4090 跟 5080";
-  assert.deepEqual(validate(JSON.stringify([req("GPU","4090",text),req("GPU","5080",text)]),text),[]);
+  const text="我用英文跟韓文回覆";
+  assert.deepEqual(validate(JSON.stringify([req("偏好語言","英文",text),req("偏好語言","韓文",text)]),text),[]);
   const like="我喜歡玩也不喜歡玩 Apex";
   assert.deepEqual(validate(JSON.stringify([req("喜愛遊戲","Apex",like),req("不喜歡的遊戲","Apex",like)]),like),[]);
   for(const s of ["我在玩 Apex","我弟不玩 Apex 了","如果我退坑 Apex","我不玩 Apex 了嗎？"]) {
@@ -81,7 +81,7 @@ test("評分區分全部不寫、更新不完整、拒絕覆蓋、誤歸屬與�
   const input=cases.filter(e=>["u01","m01","o01","n01"].includes(e.id));
   const rows: Row[]=(["A","B","C"] as const).flatMap(method=>input.map(e=>({
     id:e.id,method,ms:1,calls:0,failed:method==="C" && e.id==="n01",
-    actual: method==="B"?e.expected:method==="C" && e.id!=="n01"?[["GPU","RTX 5090"],...e.before]:e.before,
+    actual: method==="B"?e.expected:method==="C" && e.id!=="n01"?[["偏好語言","法文"],...e.before]:e.before,
   })));
   const [a,b,c]=summarize(input,rows);
   assert.equal(a?.recall,"0/2");

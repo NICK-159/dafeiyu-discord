@@ -51,30 +51,33 @@ test("即時本人短答只複核 Bot 的單一提問，不採用推測、敏感
   const {profiles,requests,advance}=await setup(t);
   let n=0;
   const ask=async(text:string,answer:string,delay=10,only=true)=>{
-    const at=200001+n++;
+    const at=200001+(n++)*20;
     await profiles.learn({...a,channelId,session:profiles.observe(a,channelId),id:String(700000000000000000n+BigInt(n)),
       question:{at:at-delay,text},at,text:answer,answer:"",confirmationOnly:only});
   };
-  const gpu="你現在用的顯卡是 RTX 5090 嗎？";
+  const question="你常用 Krita 嗎？";
   await ask("我猜你喜歡玩 APEX！","對啊");
-  await ask("你朋友的顯卡是 RTX 5090 嗎？","對啊");
+  await ask("你現在用的顯卡是 RTX 5090 嗎？","對啊");
+  await ask("你的作業系統是 Windows 嗎？","是");
+  await ask("你常用 Windows 11 嗎？","對啊");
+  await ask("你朋友常用 Krita 嗎？","對啊");
   await ask("你喜歡玩 APEX 還是 LoL 嗎？","是");
   await ask("你喜歡玩什麼？","是的");
   await ask("你喜歡玩 APEX 嗎？你喜歡吃麵嗎？","對");
   await ask("你常用密碼管理器嗎？","是啊");
-  await ask(gpu,"不是");
-  await ask(gpu,"對啊才怪",10,false);
-  await ask(gpu,"對啊？",10,false);
-  await ask(gpu,"好像吧");
-  await ask(gpu,"對啊",120001);
+  await ask(question,"不是");
+  await ask(question,"對啊才怪",10,false);
+  await ask(question,"對啊？",10,false);
+  await ask(question,"好像吧");
+  await ask(question,"對啊",120001);
   assert.deepEqual(await profiles.view(a),{facts:[],pending:[]});
   assert.equal(requests.length,0);
-  await ask(gpu,"對啊。");
+  await ask(question,"對啊。");
   await ask("你現在還在玩 APEX 嗎？","沒錯",10,false);
   await ask("你也喜歡吃拉麵嗎？","是的");
   await ask("你常用 Nano 嗎？","對");
   assert.deepEqual(requests,["複核","複核","複核","複核"]);
-  assert.deepEqual((await profiles.view(a)).facts.map(f=>f.value).sort(),["APEX","RTX 5090","拉麵"]);
+  assert.deepEqual((await profiles.view(a)).facts.map(f=>f.value).sort(),["APEX","Krita","拉麵"]);
   assert.deepEqual((await profiles.view(b)).facts,[]);
   advance(30*86400000+200000);
   assert.equal((await profiles.view(a)).facts.some(f=>f.value==="APEX"),false);
@@ -83,13 +86,13 @@ test("即時本人短答只複核 Bot 的單一提問，不採用推測、敏感
 test("確認不能覆寫手動記憶，忘記之前的問題不能用事後短答復原",async t=>{
   const {profiles,requests,advance}=await setup(t);
   const ask=async(at:number)=>profiles.learn({...a,channelId,session:profiles.observe(a,channelId),
-    id:String(700000000000000000n+BigInt(at)),question:{at,text:"你現在用的顯卡是 RTX 5090 嗎？"},
+    id:String(700000000000000000n+BigInt(at)),question:{at,text:"你常用 Krita 嗎？"},
     at:at+100,text:"對啊",answer:""});
-  await profiles.manage(a,"remember","GPU","RTX 4090");
+  await profiles.manage(a,"remember","常用軟體","Krita");
   await ask(10002);
-  assert.equal((await profiles.view(a)).facts[0]?.value,"RTX 4090");
+  assert.equal((await profiles.view(a)).facts[0]?.value,"Krita");
   advance(30);
-  await profiles.manage(a,"forget","GPU");
+  await profiles.manage(a,"forget","常用軟體");
   await ask(10003);
   assert.deepEqual(await profiles.view(a),{facts:[],pending:[]});
   assert.deepEqual(requests,[]);
@@ -160,16 +163,16 @@ test("背景只處理允許頻道的本人自述，插話切斷短答，忘記�
   const { profiles, learn, requests } = await setup(t);
   await learn(a, "我的興趣是游泳", "", "600000000000000006");
   assert.equal(requests.length, 0);
-  await learn(a, "我最近換顯卡了", "換哪張？");
+  await learn(a, "我最近換回覆語言了", "改成哪種語言？");
   profiles.observe(b, channelId);
-  await learn(a, "5090 啊");
+  await learn(a, "日文 啊");
   assert.equal((await profiles.view(a)).facts.length, 0);
-  await learn(a, "我最近換顯卡了", "換哪張？");
-  await learn(a, "5090 啊");
-  assert.equal((await profiles.view(a)).facts[0]?.value, "5090");
-  await learn(a, "忘記 GPU");
+  await learn(a, "我最近換回覆語言了", "改成哪種語言？");
+  await learn(a, "日文 啊");
+  assert.equal((await profiles.view(a)).facts[0]?.value, "日文");
+  await learn(a, "忘記 偏好語言");
   assert.equal((await profiles.view(a)).facts.length, 1);
-  await profiles.manage(a,"forget","GPU");
+  await profiles.manage(a,"forget","偏好語言");
   assert.equal(await profiles.manage(a,"undo"), "unavailable");
   await profiles.manage(a,"clear");
   await learn(a,"我的興趣是游泳","",channelId, 1);
@@ -182,9 +185,9 @@ test("本人再開口後才完成前一則回覆，不能把插話前的追問�
   profiles.observe(b, channelId);
   const next = profiles.observe(a, channelId);
   await profiles.learn({ ...a, channelId, session: first, id: "100000000000000001", at: 9998,
-    text: "我最近換顯卡了", answer: "換哪張？" });
+    text: "我最近換回覆語言了", answer: "改成哪種語言？" });
   await profiles.learn({ ...a, channelId, session: next, id: "100000000000000002", at: 9999,
-    text: "5090 啊", answer: "" });
+    text: "日文 啊", answer: "" });
   assert.deepEqual(await profiles.view(a), { facts: [], pending: [] });
 });
 
@@ -203,13 +206,13 @@ test("斜線指令使用私人回覆，固定欄位與舊資料一起列出且�
     reply: async () => "", resetChannel() {},
   }, { workingMemory:profiles, memoryStore:legacy });
   await command("remember", "飲料", "烏龍");
-  await command("remember", "GPU", "原本顯卡");
-  await command("remember", "GPU", "新顯卡");
+  await command("remember", "偏好語言", "英文");
+  await command("remember", "偏好語言", "日文");
   await command("memories");
   assert.match(replies.at(-1)!, /飲料=烏龍/);
-  assert.match(replies.at(-1)!, /GPU=新顯卡/);
-  assert.doesNotMatch(replies.at(-1)!, /原本顯卡/);
-  await command("forget","GPU");
+  assert.match(replies.at(-1)!, /偏好語言=日文/);
+  assert.doesNotMatch(replies.at(-1)!, /英文/);
+  await command("forget","偏好語言");
   await command("memories");
   assert.equal(replies.at(-1), "飲料=烏龍");
   await command("remember","稱呼","小明");
@@ -221,7 +224,7 @@ test("斜線指令使用私人回覆，固定欄位與舊資料一起列出且�
 test("語音只讀白名單內單人偏好，欄位過期後不再帶入", async t => {
   const { profiles, advance } = await setup(t,1);
   await profiles.manage(a, "remember", "語音偏好", "講慢一點");
-  await profiles.manage(a, "remember", "GPU", "不應揭露");
+  await profiles.manage(a, "remember", "興趣", "不應揭露");
   const get = (users:string[],room=channelId) => voicePreferences(profiles,channels,guildId,room,new Set(users));
   const prompt = (await get([a.userId])).formatMemory!(600);
   assert.match(prompt!, /講慢一點/);

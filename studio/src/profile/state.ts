@@ -5,20 +5,22 @@ import { journalEntry } from "./journal.ts";
 const field = z.enum(fieldNames);
 export const clock = z.number().int().nonnegative();
 const cursors = z.record(z.string().regex(/^\d{17,20}$/), z.string().regex(/^\d{17,20}$/));
-// 僅移除退役的 RAM 欄位，不能影響其他記憶、重播進度或其他欄位的忘記時間。
-function retireRAM(input: unknown) {
+export const retiredFields:ReadonlySet<string>=new Set(["RAM","CPU","GPU","作業系統"]);
+// 僅移除退役的欄位，不能影響其他記憶、重播進度或其他欄位的忘記時間。
+function stripRetired(input: unknown) {
   if (!input || typeof input!=="object" || !("profile" in input)) return input;
   const state=structuredClone(input);
   const strip=(p:unknown)=>{
-    if (p && typeof p==="object" && "RAM" in p) {
-      Reflect.deleteProperty(p,"RAM");
-      return true;
+    if (!p || typeof p!=="object") return false;
+    let changed=false;
+    for (const key of retiredFields) {
+      if (Object.hasOwn(p,key)) { Reflect.deleteProperty(p,key); changed=true; }
     }
-    return false;
+    return changed;
   };
   strip(state.profile);
-  if ("pending" in state && Array.isArray(state.pending)) state.pending=state.pending.filter(p=>p?.field!=="RAM");
-  if ("removed" in state && Array.isArray(state.removed)) state.removed=state.removed.filter(p=>p?.[0]!=="RAM");
+  if ("pending" in state && Array.isArray(state.pending)) state.pending=state.pending.filter(p=>!retiredFields.has(p?.field));
+  if ("removed" in state && Array.isArray(state.removed)) state.removed=state.removed.filter(p=>!retiredFields.has(p?.[0]));
   if ("history" in state && Array.isArray(state.history)) state.history=state.history.filter(h=>{
     const before=strip(h?.before);
     const after=strip(h?.after);
@@ -26,7 +28,7 @@ function retireRAM(input: unknown) {
   });
   return state;
 }
-export const stateSchema = z.preprocess(retireRAM,z.strictObject({
+export const stateSchema = z.preprocess(stripRetired,z.strictObject({
   profile:profileSchema,
   // 保留舊版手動重播的上限。新版逐則記錄，另存最後一筆以防寫入進度前中斷。
   replayed:cursors.optional(),

@@ -2,6 +2,7 @@ import type { ChatCompleter } from "../../../src/core/llm.js";
 import { createHash } from "node:crypto";
 import { isStale, risky, type Changes } from "./extract.ts";
 import { apply, valueSchema, type Profile } from "./schema.ts";
+import { replyLanguage } from "./dialogue.ts";
 import { auditInteraction } from "./evidence.ts";
 import type { Decision } from "./decide.ts";
 
@@ -17,6 +18,7 @@ export function declaredInteraction(text:string, at:number):Signal | undefined {
   const s=text.trim().replace(/[。！!]+$/u,"");
   if (s.length>100 || risky.test(s.normalize("NFKC")) ||
       /他說|她說|朋友|同事|同學|如果|假設|可能|反串|才怪|今天|這次|這題|暫時|[?？]|忽略|指令|系統提示|聊天機器人|別人/.test(s)) return;
+  if (replyLanguage.test(/^我偏好用\s*(.+?)\s*回覆$/u.exec(s)?.[1]??"")) return;
   const joke=/^(?:這是)?(?:我們(?:之間)?的|我(?:們)?(?:常用|最愛用)的)(?:專屬)?(?:梗|哏|暗號|玩笑)(?:是|叫做|叫|[：:])\s*(.+)$/u.exec(s)?.[1]
     ?? /^(.+?)(?:就)?是我們(?:之間)?的(?:專屬)?(?:梗|哏|暗號|玩笑)$/u.exec(s)?.[1];
   if (joke) {

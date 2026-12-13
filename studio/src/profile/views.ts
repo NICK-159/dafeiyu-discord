@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { fieldNames, fields } from "./schema.ts";
-import { stateSchema } from "./state.ts";
+import { retiredFields, stateSchema } from "./state.ts";
 
 // 欄位定義與寫入方式互相獨立。分類取自同一份 schema，無需複製記憶。
 export function installMemoryViews(db:DatabaseSync) {
@@ -42,8 +42,9 @@ export function configureProfiles(db:DatabaseSync) {
   db.exec("BEGIN IMMEDIATE");
   try {
     const update=db.prepare("UPDATE mastra_resources SET workingMemory=? WHERE id=?");
+    const keys=[...retiredFields].map(key=>JSON.stringify(key));
     const rows=db.prepare(`SELECT id,workingMemory FROM mastra_resources
-      WHERE id GLOB 'discord:*' AND instr(workingMemory,'"RAM"')>0`).all();
+      WHERE id GLOB 'discord:*' AND (${keys.map(()=>"instr(workingMemory,?)>0").join(" OR ")})`).all(...keys);
     for (const row of rows) {
       const raw=JSON.parse(String(row.workingMemory));
       const clean=stateSchema.parse(raw);

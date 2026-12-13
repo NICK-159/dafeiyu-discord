@@ -6,18 +6,19 @@ import type { Field } from "../src/profile/schema.js";
 type Case={id:string; turns:string[]; expected:Partial<Record<Field,string[]>>};
 // 每組用獨立測試身分。比較實際讀回的完整檔案，包括不能寫入的反例。
 const cases:Case[]=[
-  {id:"gpu",turns:["我最近換顯卡了","/bot 換哪張？","5090 啊"],expected:{GPU:["5090"]}},
-  {id:"cpu",turns:["我換處理器了","/bot 換哪一顆？","Ryzen 7 9700X"],expected:{CPU:["Ryzen 7 9700X"]}},
+  {id:"language",turns:["我最近換回覆語言了","/bot 哪種語言？","日文啊"],expected:{偏好語言:["日文"]}},
+  {id:"gpu",turns:["我的 GPU 是 RTX 5090"],expected:{}},
+  {id:"cpu",turns:["我換處理器了","/bot 換哪一顆？","Ryzen 7 9700X"],expected:{}},
   {id:"ram",turns:["我換記憶體了","/bot 換成多少？","64GB"],expected:{}},
-  {id:"os",turns:["我換作業系統了","/bot 改用哪一套？","Debian"],expected:{作業系統:["Debian"]}},
-  {id:"locked",turns:["記住 GPU=RTX 3080","我換顯卡了","/bot 哪一張？","RTX 4080"],expected:{GPU:["RTX 3080"]}},
+  {id:"os",turns:["我換作業系統了","/bot 改用哪一套？","Debian"],expected:{}},
+  {id:"locked",turns:["記住 偏好語言=中文","我換回覆語言了","/bot 哪一種？","日文"],expected:{偏好語言:["中文"]}},
   {id:"other",turns:["我換顯卡了","/bot 換哪張？","/other 4090","5090"],expected:{}},
   {id:"assistant",turns:["/bot 你是不是換成 5090？","5090"],expected:{}},
   {id:"wrong-topic",turns:["我換顯卡了","/bot 你 CPU 用哪一顆？","9700"],expected:{}},
   {id:"ambiguous",turns:["我想換顯卡了","/bot 哪一張？","5080"],expected:{}},
   {id:"no-topic",turns:["4090 啊"],expected:{}},
   {id:"remove",turns:["我現在養貓","我現在沒有養貓了","還原上一筆"],expected:{飼養寵物:["貓"]}},
-  {id:"forget",turns:["記住 GPU=RTX 3070","忘記 GPU","還原上一筆"],expected:{}},
+  {id:"forget",turns:["記住 偏好語言=英文","忘記 偏好語言","還原上一筆"],expected:{}},
 ];
 async function run() {
   const storage=new LibSQLStore({id:"turn-eval",url:":memory:"});

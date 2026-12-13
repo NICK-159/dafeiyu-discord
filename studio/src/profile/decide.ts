@@ -3,7 +3,7 @@ import type { ChatCompleter } from "../../../src/core/llm.js";
 import { apply, fields, parseAction, valueSchema, type Field, type Profile } from "./schema.ts";
 import { instructions, skip, supported, isStale, validate, type Changes } from "./extract.ts";
 import { contextFor, directUpdate, needsReview, type Review } from "./update.ts";
-import { followup, incomplete, shortAnswer, type Message } from "./dialogue.ts";
+import { followup, incomplete, replyLanguage, shortAnswer, type Message } from "./dialogue.ts";
 import { decideMemory, usable } from "./evidence.ts";
 import type { Confirmation } from "./confirmation.ts";
 
@@ -19,7 +19,7 @@ const system=[
   "只判斷本人本輪。舊資料與前文只用來理解省略主詞和變化，不能重複擷取，不能把助理的話當事實。value 和 evidence 都要逐字來自本人本輪。每筆只有一個精簡的值，保留原文大小寫，不補品牌型號。不要保留語助詞。",
   "新增或多值追加 ADD。本人已經改變單值 UPDATE，僅輸出新值。從目前遊玩轉為曾經遊玩 MOVE，field 填目前遊玩。明確停止某項習慣或不再飼養才可 REMOVE，逐項指定已知值。相同 KEEP。不確定 PENDING。閒聊、推測、氣話、一次性行為、轉述及他人的資料 IGNORE 或 []。",
   "先對照舊資料，再從本輪找出明確要求及狀態。複合句最後要求的新暱稱是 UPDATE。若以前喜歡某遊戲但現在明確討厭，用 ADD 寫入不喜歡的遊戲。研究某主題是最近關注。",
-  "改用主系統是作業系統變更，指定以後如何叫我是稱呼。討厭某遊戲填不喜歡的遊戲，不能由抱怨或退坑推定討厭。只根據本人前文已說明的主題理解簡短答覆。切勿刪除整個欄位。",
+  "不擷取硬體規格與作業系統。指定以後如何叫我是稱呼。討厭某遊戲填不喜歡的遊戲，不能由抱怨或退坑推定討厭。只根據本人前文已說明的主題理解簡短答覆。切勿刪除整個欄位。",
 ].join("\n");
 const same=(a:string,b:string)=>a.normalize("NFKC").trim().toLowerCase()===b.normalize("NFKC").trim().toLowerCase();
 const nonFact=/反串|隨口|氣話|氣死|賭爛|爛透|開玩笑|超雷|一場|試玩|幫.*翻譯|失言|我猜|剛輸|朋友的|室友的|他們的|同事的|別人說/;
@@ -61,20 +61,9 @@ function requestedName(text:string) {
   if (/別|不要|說|請教|去|做|幫|來|一下|叫我吃|叫我買|叫我玩/.test(text)) return;
   return /(?:^|[，,。])(?:以後|今後|之後|請)(?:也)?(?:請)?(?:叫我|喊我|稱呼我)\s*([\p{L}\p{N}_-]{1,16}?)(?:就好|吧)?[。！!]?$/u.exec(text)?.[1];
 }
-function replaceAllowed(field:Field,text:string,value:string) {
-  if (field==="稱呼") return requestedName(text)===value;
-  return field==="作業系統" && /主系統|主要系統|主要作業系統/.test(text) && /我(?:目前|現在|已經)/.test(text);
-}
-const systems=/^(?:Windows(?: [0-9]+)?|macOS|Linux|Ubuntu|Fedora|Debian|Arch Linux|FreeBSD|Android|iOS|ChromeOS|Mint|openSUSE|Manjaro|Pop!_OS|Kubuntu|Zorin OS)$/i;
 function verifiedShort(field:Field,text:string,value:string) {
-  if (!same(text.replace(/(?:啊|啦|喔|吧|呀|了)?[!！。]?$/,"").trim(),value)) return false;
-  return equipmentValue(field,value);
-}
-function equipmentValue(field:Field,value:string) {
-  if (field==="GPU") return /^(?:(?:NVIDIA|AMD)\s+)?(?:RTX|GTX|RX|Arc)?\s*[A-Z]?\d{3,4}(?:\s*(?:Ti|SUPER|XT|XTX|S)){0,2}$/i.test(value);
-  if (field==="CPU") return /^(?:(?:AMD|Intel)\s+)?(?:(?:Core\s+)?i[3579]-|Ryzen\s+[3579]\s+)?\d{4,5}(?:X3D|X|KF|K|F|HX|H)?$/i.test(value);
-  if (field==="作業系統") return systems.test(value);
-  return false;
+  return field==="偏好語言" && same(text.replace(/(?:啊|啦|喔|呀|了)?[!！。]?$/,"").trim(),value) &&
+    replyLanguage.test(value);
 }
 
 export async function decide(client:ChatCompleter,text:string,profile:Profile,id:string,at:number,
@@ -84,22 +73,18 @@ export async function decide(client:ChatCompleter,text:string,profile:Profile,id
   if (automatic?.confirmed) {
     const {question,field,value}=automatic.confirmed;
     if (question.at<=Math.max(-1,...changes.values()) || isStale(profile,changes,field,question.at) ||
-        (fields[field].limit===1 && profile[field]?.some(e=>e.source==="manual")) ||
-        (["CPU","GPU","作業系統"].includes(field) && !equipmentValue(field,value))) return ignored;
+        profile[field]?.some(e=>e.source==="manual" && same(e.value,value))) return ignored;
     return decideMemory(client,text,profile,id,at,changes,review,[],automatic.ttlDays,undefined,automatic.confirmed);
   }
   const answer=shortAnswer(text)?followup(recent):undefined;
   if (shortAnswer(text) && !answer && /^(?:RTX|GTX|RX)?\s*\d{3,5}(?:\s*Ti)?[啊喔啦。!！]?$/i.test(text)) return ignored;
-  if (!automatic && !answer && shortAnswer(text) && !/玩|養|研究|主系統|興趣|用的|作業系統|顯卡|CPU|GPU/i.test(text)) return ignored;
+  if (!automatic && !answer && shortAnswer(text) && !/玩|養|研究|興趣|用的|語言|回覆|回答/i.test(text)) return ignored;
   const direct=directUpdate(text,profile);
   const rows:{field:Field;op:z.infer<typeof record>["op"];value:string;evidence:string}[]=[];
   const name=requestedName(text);
   const dislike=/^我(?:現在|已經|最近)?(?:很|開始|超)?(?:討厭|不喜歡)玩?\s*(.+?)\s*了?[。！!]?$/.exec(text)?.[1];
   const short=text.replace(/(?:啊|啦|喔|呀|了)?[!！。]?$/,"").trim();
-  const primary=/^我(?:現在|目前|已經)(?:改用|用|改成|換成|採用)\s*(.+?)\s*(?:當|作為|做為)(?:主系統|主要作業系統|主要系統)(?:了)?[。！!]?$/.exec(text)?.[1];
   if (direct) rows.push(direct);
-  else if (primary && systems.test(primary))
-    rows.push({field:"作業系統",op:"set",value:primary,evidence:text});
   else if (name && !possibly.test(text) && profile.稱呼?.length && valueSchema.safeParse(name).success)
     rows.push({field:"稱呼",op:"UPDATE",value:name,evidence:text});
   else if (dislike && profile.喜愛遊戲?.some(e=>same(e.value,dislike)))
@@ -122,7 +107,7 @@ export async function decide(client:ChatCompleter,text:string,profile:Profile,id
     }
   }
   if (!rows.length && automatic) {
-    // 本人剛提到的設備型號可以直接核對，機器人的追問不能作為證據。
+    // 本人剛指定的回覆語言可以直接核對，機器人的追問不能作為證據。
     if (answer && verifiedShort(answer.field,text,short) && valueSchema.safeParse(short).success) {
       rows.push({field:answer.field,op:"set",value:short,evidence:text});
     } else {
@@ -140,7 +125,7 @@ export async function decide(client:ChatCompleter,text:string,profile:Profile,id
       {role:"user",content:JSON.stringify(input)},
     ]);
     rows.push(...decode(raw));
-    // 模型沒有提出變更時，完整短答本身是可驗證的型號或容量，才接回上一輪。
+    // 模型沒有提出變更時，完整短答本身是可驗證的語言名稱，才接回上一輪。
     if (!rows.length && answer && verifiedShort(answer.field,text,short) && valueSchema.safeParse(short).success)
       rows.push({field:answer.field,op:"set",value:short,evidence:text});
   }
@@ -203,7 +188,7 @@ export async function decide(client:ChatCompleter,text:string,profile:Profile,id
     if (current && !stopped) {keep();continue;}
     const item={field,value,evidence,op:stopped?"stop" as const:"set" as const};
     if (!validate(JSON.stringify([item]),text).length) continue;
-    if (!answer && needsReview(item,profile,text) && !replaceAllowed(field,text,value)) {
+    if (!answer && needsReview(item,profile,text) && !(field==="稱呼" && requestedName(text)===value)) {
       hold("unclear");continue;
     }
     if (field==="飼養寵物" && !/我(?:家|現在|有)?(?:養|有養)/.test(text)) continue;

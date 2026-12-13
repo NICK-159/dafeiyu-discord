@@ -33,10 +33,10 @@ const client: ChatCompleter = {
     const input = JSON.parse(String(messages[1]!.content));
     if (input.candidates) return JSON.stringify({accept:[0]});
     const text = Array.isArray(input) ? input.at(-1).text : input.本人本輪 ?? input.本人發言;
-    const gpu = text.match(/RTX \d{4}/)?.[0];
-    const value = gpu ?? (text.includes("游泳") ? "游泳" : "畫畫");
-    if (Array.isArray(input)) return JSON.stringify([{line:input.length-1,field:gpu?"GPU":"興趣",value}]);
-    return JSON.stringify([{field:gpu ? "GPU" : "興趣",op:"ADD",value,evidence:text}]);
+    const language = text.match(/英文|日文|中文/)?.[0];
+    const value = language ?? (text.includes("游泳") ? "游泳" : "畫畫");
+    if (Array.isArray(input)) return JSON.stringify([{line:input.length-1,field:language?"偏好語言":"興趣",value}]);
+    return JSON.stringify([{field:language ? "偏好語言" : "興趣",op:"ADD",value,evidence:text}]);
   },
 };
 
@@ -56,29 +56,29 @@ function setup(t: TestContext) {
   return { root, dbPath, db, file, archive, message };
 }
 
-test("兩個檢視表分開標示固定、自訂與手動、自動，移除 RAM 不影響原文、其餘狀態或舊進度",async t=>{
+test("兩個檢視表分開標示固定、自訂與手動、自動，移除設備欄位不影響原文、其餘狀態或舊進度",async t=>{
   const {root,db,archive,message}=setup(t);
   const legacy=new MemoryStore(db);
   legacy.set("guild:"+guildId,userId,"喜歡的歌手","A",{source:"manual",ownerName:"同名"});
   archive.upsertMany([message(1,"我的興趣是游泳"),message(2,"我電腦16G")]);
   const store=await openProfileStore(root,db);
   try {
-    assert.equal(isField("RAM"),false);
+    for (const name of ["RAM","GPU","CPU","作業系統"]) assert.equal(isField(name),false);
     const item={value:"16G",source:"statement",messageId:id(2),updatedAt:1002,expiresAt:null};
-    const raw={profile:{RAM:[item],興趣:[{...item,messageId:id(1),value:"游泳"}],
+    const raw={profile:{RAM:[item],GPU:[item],CPU:[item],作業系統:[item],興趣:[{...item,messageId:id(1),value:"游泳"}],
         稱呼:[{...item,messageId:"manual",source:"manual",value:"魚友"}],
         常用軟體:[{...item,value:"過期",expiresAt:1003}]},
       history:[{at:1002,reason:"自動",actions:["ADD"],before:{},after:{RAM:[item]}}],
-      pending:[{field:"RAM",value:"32G",reason:"unclear",at:1002}],removed:[["RAM",12],["GPU",13]],
+      pending:[{field:"RAM",value:"32G",reason:"unclear",at:1002}],removed:[["RAM",12],["GPU",10],["作業系統",9],["CPU",5],["偏好語言",13]],
       lastReplay:{[channel]:id(2)}};
     db.prepare("INSERT INTO mastra_resources VALUES(?,?,'{}','2025','2025')").run("discord:"+"a".repeat(64),JSON.stringify(raw));
     configureProfiles(db);
     configureProfiles(db);
     const state=JSON.parse(String(db.prepare("SELECT workingMemory FROM mastra_resources").get()!.workingMemory));
-    assert.equal(state.profile.RAM,undefined);
+    for (const name of ["RAM","GPU","CPU","作業系統"]) assert.equal(state.profile[name],undefined);
     assert.deepEqual(state.pending,[]);
     assert.deepEqual(state.history,[]);
-    assert.deepEqual(state.removed,[["GPU",13]]);
+    assert.deepEqual(state.removed,[["偏好語言",13]]);
     assert.deepEqual(state.lastReplay,raw.lastReplay);
     assert.equal(archive.count(channel),2);
     const rows=db.prepare("SELECT * FROM working_memory_facts").all();
@@ -86,7 +86,7 @@ test("兩個檢視表分開標示固定、自訂與手動、自動，移除 RAM 
       ["興趣/固定/自動","稱呼/固定/手動","喜歡的歌手/動態自訂/手動"].sort());
     assert.equal(rows.find(r=>r.欄位==="興趣")?.原始發言,"我的興趣是游泳");
     assert.equal(db.prepare("SELECT 分類 FROM working_memory_fields WHERE 欄位='聊天風格'").get()?.分類,"互動偏好");
-    assert.equal(db.prepare("SELECT * FROM working_memory_fields WHERE 欄位='RAM'").get(),undefined);
+    assert.equal(db.prepare("SELECT * FROM working_memory_fields WHERE 欄位 IN ('RAM','GPU','CPU','作業系統')").get(),undefined);
   } finally {await store.close();}
 });
 
@@ -136,7 +136,7 @@ test("同一天洗頻、換人、跨頻道、敏感訊息和單次抱怨不算�
     h.add("ch:A","密碼是不可記錄的 XD",day*i,i,id(i),false);
   }
   assert.deepEqual([...h.results(9*day)],[]);
-  for(const text of ["不要廢話","今天跟我說話直接一點","我朋友的口頭禪是測試","我們的梗是密碼123"]) {
+  for(const text of ["我偏好用日文回覆","不要廢話","今天跟我說話直接一點","我朋友的口頭禪是測試","我們的梗是密碼123"]) {
     assert.equal(declaredInteraction(text,day),undefined);
   }
 });
@@ -153,9 +153,9 @@ test("預覽不寫入，重設後保留共用資料庫的手動值、忘記時�
     const profiles = new WorkingProfiles(store,client,()=>2000,"discord");
     await replayArchive(db,channels,bot,{ profiles, guilds });
     await profiles.turn(account,{ id:id(2), at:1002, text:"記住 興趣=閱讀" });
-    await profiles.turn(account,{ id:id(3), at:1003, text:"我的 GPU 是 RTX 4080" });
-    await profiles.turn(account,{ id:id(4), at:1004, text:"我的 GPU 是 RTX 5090" });
-    await profiles.turn(account,{ id:id(5), at:1005, text:"忘記 CPU" });
+    await profiles.turn(account,{ id:id(3), at:1003, text:"我常用的回覆語言是英文" });
+    await profiles.turn(account,{ id:id(4), at:1004, text:"我常用的回覆語言是日文" });
+    await profiles.turn(account,{ id:id(5), at:1005, text:"忘記 飲食偏好" });
     const state = await profiles.read(account);
     assert.equal(state.pending.length,1);
     assert.equal(state.profile.興趣?.length,2);
@@ -180,12 +180,12 @@ test("預覽不寫入，重設後保留共用資料庫的手動值、忘記時�
     const profiles = new WorkingProfiles(reopened,client,()=>2000,"discord");
     const state = await profiles.read(account);
     assert.deepEqual(state.profile.興趣?.map(e=>e.value),["閱讀"]);
-    assert.equal(state.profile.GPU,undefined);
+    assert.equal(state.profile.偏好語言,undefined);
     assert.equal(state.history.length,0);
     assert.equal(state.pending.length,0);
     assert.equal(state.replayed,undefined);
     assert.equal(state.lastReplay,undefined);
-    assert.ok(state.removed.some(([field,at])=>field==="CPU" && at===1005));
+    assert.ok(state.removed.some(([field,at])=>field==="飲食偏好" && at===1005));
     assert.equal((await profiles.turn(account,{ id:id(7),at:1007,text:"還原上一筆" })).status,"unavailable");
     const lab = new WorkingProfiles(reopened,client,()=>2000);
     assert.equal((await lab.read(account)).profile.興趣?.[0]?.value,"游泳");
@@ -211,7 +211,7 @@ test("重播按原發言順序，排除 Bot、敏感內容、指令與其他頻�
   const { root, db, archive, message } = setup(t);
   archive.upsertMany([message(8,"我的興趣是畫畫"),message(7,"我的興趣是游泳"),
     message(6,"我的興趣是游泳",bot),message(5,"我的密碼是非常秘密"),message(4,"忘記 興趣"),
-    message(3,"我的興趣是畫畫",userId,second),message(2,"記住 GPU=錯誤"),message(1,"5090 啊")]);
+    message(3,"我的興趣是畫畫",userId,second),message(2,"記住 偏好語言=錯誤"),message(1,"5090 啊")]);
   assert.equal((await replayArchive(db,channels,bot)).candidates,2);
   const store = await openProfileStore(root, db);
   let calls = 0;
@@ -240,7 +240,7 @@ test("重播按原發言順序，排除 Bot、敏感內容、指令與其他頻�
 
 test("倒序補讀只複核同頻道且由原作者確認的 Bot 問題，記憶來源和進度均指向本人的短答",async t=>{
   const {root,db,archive,message}=setup(t);
-  const q="你現在用的顯卡是 RTX 5090 嗎？";
+  const q="你常用 Krita 嗎？";
   const ask=(n:number,replyTo=1)=>({...message(n,q,bot),replyToId:id(replyTo)});
   archive.upsertMany([
     message(1,"聊聊電腦吧"),ask(2),{...message(3,"對啊"),replyToId:id(2)},
@@ -262,13 +262,13 @@ test("倒序補讀只複核同頻道且由原作者確認的 Bot 問題，記憶
     const run=()=>replayArchive(db,channels,bot,{profiles,guilds});
     assert.equal((await replayArchive(db,channels,bot)).candidates,1);
     assert.deepEqual(await run(),{candidates:1,processed:1,stale:0,saved:1});
-    const item=(await profiles.read(account)).profile.GPU?.[0];
-    assert.equal(item?.value,"RTX 5090");
+    const item=(await profiles.read(account)).profile.常用軟體?.[0];
+    assert.equal(item?.value,"Krita");
     assert.equal(item?.messageId,id(3));
     assert.equal(item?.updatedAt,1003);
     assert.equal((await run()).stale,1);
     assert.deepEqual(requests,[{chat:[{speaker:"Bot",text:q},{speaker:"A",text:"對啊"}],
-      candidates:[{id:0,field:"GPU",value:"RTX 5090"}]}]);
+      candidates:[{id:0,field:"常用軟體",value:"Krita"}]}]);
     assert.deepEqual(db.prepare("SELECT message_id FROM working_memory_processed").all().map(m=>m.message_id),[id(3)]);
   } finally {await store.close();}
 });
@@ -306,10 +306,10 @@ test("自動整理僅限成功同步的允許頻道，略過已在即時處理�
     assert.deepEqual((await profiles.view({guildId,userId})).facts.map(f=>f.value),["游泳"]);
     await profiles.replay(sync,bot,1010);
     assert.equal(calls,4);
-    archive.upsertMany([message(3,"我的 GPU 是 RTX 4070")]);
+    archive.upsertMany([message(3,"我的回覆語言是中文")]);
     await profiles.replay(sync,bot,2000);
     assert.equal(calls,8);
-    assert.ok((await profiles.view({guildId,userId})).facts.some(f=>f.value==="RTX 4070"));
+    assert.ok((await profiles.view({guildId,userId})).facts.some(f=>f.value==="中文"));
     assert.equal((await profiles.view(member)).facts.length,2);
     await profiles.replay(sync,bot,2000);
     assert.equal(calls,8);
@@ -382,7 +382,7 @@ test("模擬 Discord 同步保留 Bot 的回覆關係，未標記 Bot 的本人�
   const profiles=await openProfiles(root,{
     channels,auto:true,ttlDays:0,database:db,replayEnabled:true,client,isIdle:()=>true,changed:()=>{},
   },()=>2000);
-  const entries = ["來聊聊電腦吧","你的顯卡是 RTX 5090，對嗎？","對啊"].map((content,i)=>({
+  const entries = ["來聊聊繪圖吧","你常用 Krita，對嗎？","對啊"].map((content,i)=>({
     id:id(i+1),channelId:channel,createdTimestamp:1000+i,content,system:false,webhookId:null,
     author:{id:i===1?bot:userId,bot:i===1,displayName:"測試"},
     reference:i===1?{channelId:channel,messageId:id(1)}:null,
@@ -401,7 +401,7 @@ test("模擬 Discord 同步保留 Bot 的回覆關係，未標記 Bot 的本人�
   try {
     await syncMemoryChannels(discord,bot,{memoryChannels:channels,workingMemory:profiles,archiveStore:archive},2000);
     assert.equal(archive.count(channel),3);
-    assert.deepEqual((await profiles.view({guildId,userId})).facts.map(f=>f.value),["RTX 5090"]);
+    assert.deepEqual((await profiles.view({guildId,userId})).facts.map(f=>f.value),["Krita"]);
   } finally { await profiles.close(); }
 });
 
@@ -459,7 +459,7 @@ async function seedLegacy(root:string, file:string) {
     const profiles = new WorkingProfiles(store,client,()=>2000,"discord");
     await profiles.turn(account,{id:id(1),at:1001,text:"我的興趣是游泳"});
     await profiles.turn(account,{id:id(2),at:1002,text:"記住 稱呼=小明"});
-    await profiles.turn(account,{id:id(3),at:1003,text:"忘記 CPU"});
+    await profiles.turn(account,{id:id(3),at:1003,text:"忘記 飲食偏好"});
     await profiles.turn(owner({guildId,userId:second}),{id:id(4),at:1004,text:"我的興趣是畫畫"});
     old.exec("UPDATE mastra_resources SET metadata=jsonb('{}')");
     return old.prepare("SELECT * FROM mastra_resources ORDER BY id").all();
@@ -483,7 +483,7 @@ test("移轉只加入資源表，保留原始 JSONB、時間、手動值及忘�
     const state=await profiles.read(account);
     assert.equal(state.profile.稱呼?.[0]?.value,"小明");
     assert.equal(state.profile.興趣?.[0]?.value,"游泳");
-    assert.deepEqual(state.removed,[["CPU",1003]]);
+    assert.deepEqual(state.removed,[["飲食偏好",1003]]);
     assert.equal(db.prepare("SELECT count(*) n FROM working_memory_processed").get()?.n,1);
   } finally {await store.close();}
   assert.equal(archive.count(channel),1);
@@ -500,7 +500,7 @@ test("移轉只加入資源表，保留原始 JSONB、時間、手動值及忘�
     const state=await profiles.read(account);
     assert.equal(state.profile.稱呼?.[0]?.value,"小明");
     assert.equal(state.profile.興趣,undefined);
-    assert.deepEqual(state.removed,[["CPU",1003]]);
+    assert.deepEqual(state.removed,[["飲食偏好",1003]]);
     assert.equal(existsSync(file),false);
   } finally {await reopened.close();next.close();}
 });

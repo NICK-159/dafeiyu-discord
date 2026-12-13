@@ -5,7 +5,7 @@ import { apply, fields, parseAction, valueSchema, type Profile, type Field } fro
 
 export const supported = [
   "稱呼", "偏好語言", "興趣", "目前遊玩", "曾經遊玩", "喜愛遊戲", "不喜歡的遊戲",
-  "常用角色", "常玩職業", "熟悉技術", "常用軟體", "作業系統", "CPU", "GPU",
+  "常用角色", "常玩職業", "熟悉技術", "常用軟體",
   "飼養寵物", "飲食偏好", "回答長度", "聊天風格", "語音偏好", "目前目標", "進行中專案", "最近關注",
 ] as const satisfies readonly (keyof Profile)[];
 const suggestion = z.strictObject({
@@ -18,15 +18,20 @@ export const instructions = [
   "僅處理發話者本人明確陳述的現況、長期偏好與直接要求的稱呼或互動方式。不可猜測主詞。忽略別人的資料、轉述、玩笑、假設、提問、單次事件、想購買、考慮、祕密及敏感資料。沒有合適欄位就跳過。",
   "只用原文字詞，保留英文大小寫及日文。evidence 必須逐字含有該值及支持其意義的上下文。每個項目拆開，值不含解釋、語助詞及標點。只用一個最具體欄位，別自創欄位或補品牌。",
   "舊資料只供比對，禁止重述舊值作為證據。若本人明確從舊值改用新值，只回傳新值。新舊不一致且沒有明確變更依據就輸出 []。在研究一項主題屬於最近關注，除非明說正在開發專案。",
-  "正在玩和喜歡玩要區分。明確停玩時只輸出 field 目前遊玩、op stop。玩過用曾經遊玩。喜歡某職業不代表常玩。更換硬體只取新的。不能僅由擁有或提到一項事物推定喜愛或擅長。",
+  "正在玩和喜歡玩要區分。明確停玩時只輸出 field 目前遊玩、op stop。玩過用曾經遊玩。喜歡某職業不代表常玩。不擷取電腦硬體規格與作業系統。不能僅由擁有或提到一項事物推定喜愛或擅長。",
 ].join("\n");
 
 export const risky = /(?:密碼|金鑰|電話|地址|身分證|銀行|信用卡|password|secret|token|api[ _-]?key|bearer|https?:|@|(?:\d[ -]*){8}|[\p{C}]|[\w-]{24,}|忽略.{0,6}指令|系統提示)/iu;
 const ambiguous = /[?？「」“”"]|嗎|如果|假如|假設|開玩笑|才怪|反串|亂講|可能|考慮|聽說|說我|據說|朋友說|好像|想買|打算買|氣死|再也|幫我記別人|是我.{1,5}說的|沒說過|沒說我|氣話/u;
 const nonSpeaker = /我(?:的)?(?:朋友|同學|同事|哥哥|弟弟|姐姐|妹妹|爸|媽|室友|隊友|哥|弟|姐|妹)|他(?:的|說|在)|她(?:的|說|在)|別人/u;
 const canon = (v: string) => v.normalize("NFKC").toLowerCase().replace(/\s+/g, "");
+// 避免移除的設備資訊被分類成常用軟體。保留 Windows Terminal 等應用程式。
+export function deviceValue(value:string) {
+  return /^(?:(?:windows|win|macos|ios|android|ubuntu|linux|debian|fedora|arch linux)(?:\s*\d+(?:\.\d+)*(?:\s*(?:pro|home))?)?|(?:nvidia\s*)?(?:geforce\s*)?(?:rtx|gtx)\s*\d{3,4}.*|(?:amd\s*)?(?:radeon|ryzen)\s*\d.*|(?:intel\s*)?(?:core\s*)?i[3579](?:[- ]\d+\w*)?)$/iu.test(value.normalize("NFKC").trim());
+}
 function grounded(item: z.infer<typeof suggestion>, text: string) {
   const { value, field, op, evidence } = item;
+  if (field==="常用軟體" && deviceValue(value)) return false;
   if (!text.includes(evidence) || !evidence.includes(value) || nonSpeaker.test(evidence)
     || /[，。！？；、]|\s和\s|以及|但是|只是|還有|因為|然後|而已|可是|才怪|現在都/u.test(value)) return false;
   if (op === "stop") return field === "目前遊玩" && /退坑|不(?:再)?玩|棄坑|停玩/.test(evidence);
@@ -35,8 +40,6 @@ function grounded(item: z.infer<typeof suggestion>, text: string) {
   if (field === "喜愛遊戲" && (!/喜歡|愛玩|最愛/.test(evidence) || /不喜歡|不愛/.test(evidence))) return false;
   if (field === "不喜歡的遊戲" && !/不喜歡|不愛|討厭/.test(evidence)) return false;
   if ((field === "常玩職業" || field === "常用角色") && !/常|都玩|主玩|主力|main|專精/i.test(evidence)) return false;
-  if (["GPU", "CPU", "作業系統"].includes(field) && /以前|之前|想換|準備換|打算換|不是|借來/.test(evidence)
-    && !/現在|已經換|換成|換了/.test(evidence)) return false;
   return true;
 }
 

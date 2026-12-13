@@ -11,12 +11,12 @@ function model(candidates:unknown[],accept=[0],pending:number[]=[]):ChatComplete
     return JSON.stringify(Array.isArray(request)?candidates:{accept,pending});
   }};
 }
-const gpu={line:0,field:"GPU",value:"RTX 4070"};
+const preference={line:0,field:"偏好語言",value:"日文"};
 const app={line:0,field:"常用軟體",value:"Vim"};
 const initial=(manual=false)=>{
   const p:Profile={};
   const op=manual?"manual":"statement";
-  apply(p,{op,field:"GPU",value:"RTX 4060"},"m1",10);
+  apply(p,{op,field:"偏好語言",value:"中文"},"m1",10);
   apply(p,{op,field:"常用軟體",value:"Vim"},"m2",20);
   apply(p,{op,field:"常用軟體",value:"Emacs"},"m3",20);
   apply(p,{op,field:"目前遊玩",value:"風之谷"},"m4",20);
@@ -24,35 +24,35 @@ const initial=(manual=false)=>{
 };
 
 test("倒裝自述與跨插話證據限定同一人，資料期限從說話當時起算",async()=>{
-  const chat=[line("講到這個，我筆電的顯卡"),line("RTX 4080","B"),line("RTX 4070","A",2000)];
-  const r=await evaluateD(chat,model([{...gpu,line:2,context:[0]}, {...gpu,line:1,value:"RTX 4080",context:[0]}]),0);
-  assert.equal(r.profiles.get("A")?.GPU?.[0]?.value,"RTX 4070");
-  assert.equal(r.profiles.get("A")?.GPU?.[0]?.expiresAt,2000+365*86400000);
+  const chat=[line("講到這個，我平常用的編輯器"),line("Atom","B"),line("Vim","A",2000)];
+  const r=await evaluateD(chat,model([{...app,line:2,context:[0]}, {...app,line:1,value:"Atom",context:[0]}]),0);
+  assert.equal(r.profiles.get("A")?.常用軟體?.[0]?.value,"Vim");
+  assert.equal(r.profiles.get("A")?.常用軟體?.[0]?.expiresAt,2000+365*86400000);
   assert.equal(r.profiles.has("B"),false);
-  const capped=await evaluateD([line("其實我顯卡RTX 4070")],model([]),3);
-  assert.equal(capped.profiles.get("A")?.GPU?.[0]?.expiresAt,1000+3*86400000);
+  const capped=await evaluateD([line("我常用 Vim")],model([]),3);
+  assert.equal(capped.profiles.get("A")?.常用軟體?.[0]?.expiresAt,1000+3*86400000);
 });
 
 test("不能把他人、問題、未出現的值或暫緩項寫入",async()=>{
-  for(const text of ["我同事的顯卡RTX 4070","我顯卡RTX 4070夠嗎？","你顯卡RTX 4070","我顯卡很快"]) {
-    const r=await evaluateD([line(text)],model([gpu]),0);
+  for(const text of ["我同事的回覆語言是日文","我用日文回答好嗎？","你偏好日文","我偏好英文"]) {
+    const r=await evaluateD([line(text)],model([preference]),0);
     assert.equal(r.profiles.size,0);
   }
-  const wait=await evaluateD([line("我的顯卡RTX 4070")],model([gpu],[],[0]),0);
+  const wait=await evaluateD([line("我偏好用日文回覆")],model([preference],[],[0]),0);
   assert.deepEqual(wait.decisions,["pending"]);
   assert.equal(wait.profiles.size,0);
-  await assert.rejects(evaluateD([line("我的顯卡RTX 4070")],model([gpu],[0],[0]),0));
-  await assert.rejects(evaluateD([line("我的顯卡RTX 4070")],model([gpu],[1]),0));
+  await assert.rejects(evaluateD([line("我偏好用日文回覆")],model([preference],[0],[0]),0));
+  await assert.rejects(evaluateD([line("我偏好用日文回覆")],model([preference],[1]),0));
 });
 
 test("更換單值不覆寫手動值或較新資料，停用僅移除指定軟體，停玩移至歷史",async()=>{
   const before=initial();
-  const updated=await evaluateD([line("我的GPU換成RTX 4070")],model([gpu]),0,before);
-  assert.equal(updated.profiles.get("A")?.GPU?.[0]?.value,"RTX 4070");
-  assert.equal(before.get("A")?.GPU?.[0]?.value,"RTX 4060");
-  const old=await evaluateD([line("我的GPU換成RTX 4070","A",5)],model([gpu]),0,before);
+  const updated=await evaluateD([line("我偏好用日文回覆")],model([preference]),0,before);
+  assert.equal(updated.profiles.get("A")?.偏好語言?.[0]?.value,"日文");
+  assert.equal(before.get("A")?.偏好語言?.[0]?.value,"中文");
+  const old=await evaluateD([line("我偏好用日文回覆","A",5)],model([preference]),0,before);
   assert.deepEqual(old.profiles,before);
-  const manual=await evaluateD([line("我的GPU換成RTX 4070")],model([gpu]),0,initial(true));
+  const manual=await evaluateD([line("我偏好用日文回覆")],model([preference]),0,initial(true));
   assert.deepEqual(manual.profiles,initial(true));
   const stopped=await evaluateD([line("我不再用Vim了"),line("我不玩風之谷了","A",2000)],
     model([app],[0,1]),0,before);
@@ -64,10 +64,10 @@ test("更換單值不覆寫手動值或較新資料，停用僅移除指定軟�
   assert.deepEqual(protectedStop.profiles,initial(true));
 });
 
-test("一次使用與單句衝突不可直接記成習慣或設備",async()=>{
+test("一次使用與單句衝突不可直接記成習慣或語言偏好",async()=>{
   const r=await evaluateD([line("我剛開Vim看檔案")],model([app]),0);
   assert.equal(r.profiles.size,0);
-  const conflict=await evaluateD([line("我的顯卡RTX 4070或RTX 4080")],model([gpu,{...gpu,value:"RTX 4080"}],[0,1]),0);
+  const conflict=await evaluateD([line("我喜歡用日文或英文回覆")],model([preference,{...preference,value:"英文"}],[0,1]),0);
   assert.deepEqual(conflict.decisions,["pending","pending"]);
   assert.equal(conflict.profiles.size,0);
 });
@@ -82,14 +82,14 @@ test("只接受單一 JSON 區塊，格式錯誤最多再試一次",async()=>{
   let calls=0;
   const responses=[
     "無法判斷",
-    "\x60\x60\x60json\n"+JSON.stringify([gpu])+"\n\x60\x60\x60\n補充說明",
+    "\x60\x60\x60json\n"+JSON.stringify([preference])+"\n\x60\x60\x60\n補充說明",
     '{"accept":[0],"pending":[]}',
   ];
-  const r=await evaluateD([line("我的顯卡裝了RTX 4070")],{async complete(){return responses[calls++]!;}},0);
+  const r=await evaluateD([line("我一般想用日文回答")],{async complete(){return responses[calls++]!;}},0);
   assert.equal(calls,3);
-  assert.equal(r.profiles.get("A")?.GPU?.[0]?.value,"RTX 4070");
+  assert.equal(r.profiles.get("A")?.偏好語言?.[0]?.value,"日文");
   calls=0;
-  await assert.rejects(evaluateD([line("我有顯卡")],{async complete(){
+  await assert.rejects(evaluateD([line("我偏好日文")],{async complete(){
     calls++;
     return "\x60\x60\x60json\n[]\n\x60\x60\x60\n\x60\x60\x60json\n[]\n\x60\x60\x60";
   }},0));
@@ -97,10 +97,10 @@ test("只接受單一 JSON 區塊，格式錯誤最多再試一次",async()=>{
 });
 
 test("提及本人不等於本人持有，跨越過長停頓的片語不合併",async()=>{
-  const mention=await evaluateD([line("顯卡RTX 4070別跟我說不夠")],model([gpu]),0);
+  const mention=await evaluateD([line("日文回覆別跟我說不夠")],model([preference]),0);
   assert.equal(mention.profiles.size,0);
-  const pause=await evaluateD([line("我的顯卡"),line("RTX 4070","A",121001)],
-    model([{...gpu,line:1,context:[0]}]),0);
+  const pause=await evaluateD([line("我的回覆語言"),line("日文","A",121001)],
+    model([{...preference,line:1,context:[0]}]),0);
   assert.equal(pause.profiles.size,0);
 });
 
@@ -158,7 +158,7 @@ test("沒有可用線索的聊天不推論，不能從別人的內容借用話�
 });
 
 test("精確的單句自述僅請求一次複核，拒絕或暫緩不得寫入",async()=>{
-  for (const text of ["我的顯卡RTX 4070","我不喝咖啡","我常用 Blender"]) {
+  for (const text of ["我不喝咖啡","我常用 Blender"]) {
     for (const status of ["accept","pending","ignore"]) {
       let calls=0;
       const result=await evaluateD([line(text)],{async complete(messages) {
@@ -175,18 +175,18 @@ test("精確的單句自述僅請求一次複核，拒絕或暫緩不得寫入",
 });
 
 test("多句說明保留本人前後文，只提議有證據的欄位",async()=>{
-  const chat=[line("我的工作站用的系統"),line("我是用另一個","B"),line("Linux")];
+  const chat=[line("我常用的繪圖軟體"),line("我是用另一個","B"),line("Krita")];
   const result=await evaluateD(chat,{async complete(messages){
     const request=JSON.parse(String(messages[1]!.content));
     if (Array.isArray(request)) {
       assert.equal(request.length,3);
-      return JSON.stringify([{line:2,field:"作業系統",value:"Linux",context:[0]},
-        {line:2,field:"稱呼",value:"Linux",context:[0]}]);
+      return JSON.stringify([{line:2,field:"常用軟體",value:"Krita",context:[0]},
+        {line:2,field:"稱呼",value:"Krita",context:[0]}]);
     }
     assert.equal(request.candidates.length,1);
     return JSON.stringify({accept:[0],pending:[]});
   }},0);
-  assert.equal(result.profiles.get("A")?.作業系統?.[0]?.value,"Linux");
+  assert.equal(result.profiles.get("A")?.常用軟體?.[0]?.value,"Krita");
 });
 
 test("多人同時提供同一種資料時，整段共用一次複核並保留各自的值",async()=>{
@@ -204,9 +204,9 @@ test("多人同時提供同一種資料時，整段共用一次複核並保留�
   assert.equal(r.profiles.get("B")?.常用軟體?.[0]?.value,"Audacity");
 });
 
-test("同一人的兩則話分別報型號和歸屬時，不能省去多句判斷",async()=>{
+test("同一人的兩則話分別報軟體和歸屬時，不能省去多句判斷",async()=>{
   let calls=0;
-  const r=await evaluateD([line("我的顯卡RTX 4070"),line("這是借來的顯卡")],{
+  const r=await evaluateD([line("我常用 Krita"),line("這是借來的電腦")],{
     async complete(messages) {
       const input=JSON.parse(String(messages[1]!.content));
       calls++;
@@ -225,11 +225,21 @@ test("常用軟體只使用本人實際使用的名稱，評價另一項產品�
   assert.deepEqual(r.profiles.get("A")?.常用軟體?.map(x=>x.value),["IntelliJ IDEA"]);
 });
 
-test("移除記憶體欄位，不把電腦容量當成其他設備",async()=>{
-  for(const text of ["我的電腦有32GB顯存","我的筆電硬碟還剩32GB","我的桌機有32GB外接磁碟","我電腦16G","我的RAM是32GB"]) {
+test("硬體規格及作業系統不建立個人記憶",async()=>{
+  for(const text of ["我的 GPU 是 RTX 4090","我的 CPU 是 Ryzen 7","我的作業系統是 Windows 11",
+    "我的電腦有32GB顯存","我的筆電硬碟還剩32GB","我的桌機有32GB外接磁碟","我電腦16G","我的RAM是32GB"]) {
     const result=await evaluateD([line(text)],{async complete(){assert.fail("不需推論");}},0);
     assert.equal(result.profiles.size,0);
   }
+});
+
+test("不用常用軟體保存設備資訊，保留真正的應用程式",async()=>{
+  for (const value of ["Windows 11","macOS","RTX 5090","Ryzen 7"]) {
+    const r=await evaluateD([line("我常用 "+value)],model([{...app,value}]),0);
+    assert.equal(r.profiles.size,0);
+  }
+  const r=await evaluateD([line("我常用 Windows Terminal")],model([{...app,value:"Windows Terminal"}]),0);
+  assert.equal(r.profiles.get("A")?.常用軟體?.[0]?.value,"Windows Terminal");
 });
 
 test("倒裝飲食限制只保留完整範圍，不能把店名轉成偏好",async()=>{

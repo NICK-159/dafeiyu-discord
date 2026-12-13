@@ -1,12 +1,9 @@
 import type { BotQuestion } from "../../../src/memory/working.js";
-import { risky } from "./extract.ts";
+import { deviceValue, risky } from "./extract.ts";
 import { valueSchema } from "./schema.ts";
 
 // 只允許確認一項現況。問句不能發出指令、移除舊值或寫入其他欄位。
 const questions = [
-  ["GPU", /^(?:的|用的)?(?:顯卡|顯示卡|GPU)\s*(?:現在|目前)?(?:用的是|是用|是)\s*(.+)$/iu],
-  ["CPU", /^(?:的|用的)?(?:處理器|CPU)\s*(?:用的是|是用|是)\s*(.+)$/iu],
-  ["作業系統", /^(?:的|用的)?(?:作業系統|主系統|OS)\s*(?:是|用的是)\s*(.+)$/iu],
   ["目前遊玩", /^(?:還|都)?在玩\s*(.+)$/u],
   ["喜愛遊戲", /^(?:也|最)?喜歡玩\s*(.+)$/u],
   ["飲食偏好", /^(?:也|最)?喜歡(?:吃|喝)\s*(.+)$/u],
@@ -28,6 +25,7 @@ export function confirmation(question: BotQuestion | undefined, answer: string, 
   for (const [field, pattern] of questions) {
     const value = pattern.exec(body)?.[1]?.trim();
     if (!value) continue;
+    if (field==="常用軟體" && deviceValue(value)) return;
     if (!valueSchema.safeParse(value).success || !/^[\p{L}\p{N}][\p{L}\p{N} ._+-]{0,39}$/u.test(value) ||
         /什麼|甚麼|哪|多少|幾|誰|怎麼|還是|或|跟|以及|和|加上|不|沒|才怪|嗎|玩笑|假設|想買|朋友|別人|指令|忽略|\b(?:or|and)\b/iu.test(value)) return;
     return {field, value, question};

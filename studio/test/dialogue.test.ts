@@ -25,37 +25,37 @@ async function harness(t:test.TestContext,answer:(text:string)=>string) {
   return {lab,say,prompts};
 }
 
-test("接續本人前文硬體短答，只有一個模型請求，其他成員與機器人不能代答",async t=>{
-  const {say,prompts}=await harness(t,s=>row("ADD","GPU","5090",s));
-  await say("我最近換顯卡了");
-  await say("換哪張？","A","assistant");
-  assert.deepEqual((await say("5090 啊","B")).profile,{});
-  const mine=await say("5090 啊");
-  assert.equal(mine.profile.GPU?.[0]?.value,"5090");
-  assert.deepEqual(mine.decisions,[{field:"GPU",op:"ADD"}]);
+test("接續本人前文回覆語言短答，只有一個模型請求，其他成員與機器人不能代答",async t=>{
+  const {say,prompts}=await harness(t,s=>row("ADD","偏好語言","日文",s));
+  await say("我最近換回覆語言了");
+  await say("改成哪種語言？","A","assistant");
+  assert.deepEqual((await say("日文 啊","B")).profile,{});
+  const mine=await say("日文 啊");
+  assert.equal(mine.profile.偏好語言?.[0]?.value,"日文");
+  assert.deepEqual(mine.decisions,[{field:"偏好語言",op:"ADD"}]);
   assert.equal(prompts.length,1);
-  assert.deepEqual(JSON.parse(prompts[0]!).前文,[["本人","我最近換顯卡了"],["大肥魚","換哪張？"]]);
-  await say("你買了哪張顯卡？","C","assistant");
-  assert.deepEqual((await say("5090 啊","C")).profile,{});
-  await say("我最近換顯卡了","D");
+  assert.deepEqual(JSON.parse(prompts[0]!).前文,[["本人","我最近換回覆語言了"],["大肥魚","改成哪種語言？"]]);
+  await say("你用哪種回覆語言？","C","assistant");
+  assert.deepEqual((await say("日文 啊","C")).profile,{});
+  await say("我最近換回覆語言了","D");
   await say("這是別人的插話","D","other");
-  assert.deepEqual((await say("5090 啊","D")).profile,{});
-  await say("我換顯卡了","E");
-  assert.deepEqual((await say("5090 啊","E","self",120001)).profile,{});
-  await say("我想換顯卡了","F");
-  assert.deepEqual((await say("5090 啊","F")).profile,{});
+  assert.deepEqual((await say("日文 啊","D")).profile,{});
+  await say("我換回覆語言了","E");
+  assert.deepEqual((await say("日文 啊","E","self",120001)).profile,{});
+  await say("我想換回覆語言了嗎？","F");
+  assert.deepEqual((await say("日文 啊","F")).profile,{});
   assert.equal(prompts.length,1);
 });
 
 test("資料必須取自本人當輪，錯欄、偽造證據、敏感內容和其它人的發言不寫入",async t=>{
-  const {say,prompts}=await harness(t,s=>s==="5090 啊"?row("ADD","CPU","5090",s):row("UPDATE","GPU","4090","我的顯卡是 4090"));
-  await say("我換顯卡了");
-  await say("換 4090 還是哪張？","A","assistant");
-  assert.deepEqual((await say("5090 啊")).profile,{});
+  const {say,prompts}=await harness(t,s=>s==="日文 啊"?row("ADD","稱呼","日文",s):row("UPDATE","偏好語言","英文","我的回覆語言是英文"));
+  await say("我換回覆語言了");
+  await say("改用英文還是哪種語言？","A","assistant");
+  assert.deepEqual((await say("日文 啊")).profile,{});
   await say("有人剛剛說話","A","other");
   await say("記住 稱呼=測試稱呼");
   await say("我的密碼是範例");
-  assert.equal((await say("我是用新的顯卡")).profile.GPU,undefined);
+  assert.equal((await say("我是用新的回覆語言")).profile.偏好語言,undefined);
   assert.doesNotMatch(prompts.join(""),/測試稱呼|範例|有人剛剛/);
 });
 

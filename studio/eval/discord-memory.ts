@@ -56,20 +56,20 @@ async function run() {
     views.set(question,{expected,excluded});
   }
   try {
-    await say("我最近換顯卡了","換哪張？");
-    await say("RTX 4070");
-    check((await profiles.view(a)).facts.some(f=>f.key==="GPU" && f.value==="RTX 4070"),"多輪自述");
-    await ask(a,["RTX 4070"],[]);
-    await say("我把顯卡從 RTX 4070 換成 RTX 5090 了");
-    check((await profiles.view(a)).facts.some(f=>f.value==="RTX 5090"),"更新");
-    await ask(a,["RTX 5090"],["RTX 4070"]);
-    await ask(b,[],["RTX 4070","RTX 5090"]);
-    await ask(c,[],["RTX 4070","RTX 5090"]);
+    await say("我最近換回覆語言了","改成哪種語言？");
+    await say("英文");
+    check((await profiles.view(a)).facts.some(f=>f.key==="偏好語言" && f.value==="英文"),"多輪自述");
+    await ask(a,["英文"],[]);
+    await say("我現在改用日文回覆");
+    check((await profiles.view(a)).facts.some(f=>f.key==="偏好語言" && f.value==="日文"),"更新");
+    await ask(a,["日文"],["英文"]);
+    await ask(b,[],["英文","日文"]);
+    await ask(c,[],["英文","日文"]);
     check(await profiles.manage(a,"undo")==="restored","還原");
-    check((await profiles.view(a)).facts.some(f=>f.value==="RTX 4070"),"還原後讀回");
-    check(await profiles.manage(a,"forget","GPU")==="forgotten","忘記");
+    check((await profiles.view(a)).facts.some(f=>f.value==="英文"),"還原後讀回");
+    check(await profiles.manage(a,"forget","偏好語言")==="forgotten","忘記");
     check(await profiles.manage(a,"undo")==="unavailable","刪除不可還原");
-    await ask(a,[],["RTX 4070","RTX 5090"]);
+    await ask(a,[],["英文","日文"]);
     await profiles.manage(a,"remember","語音偏好","講話放慢一些");
     await profiles.manage(a,"remember","興趣","水彩寫生");
     await ask(a,["講話放慢一些"],["水彩寫生"],true);
@@ -117,8 +117,9 @@ async function run() {
   } finally {
     await profiles.close();
     profileDb.close();
-    await runtime.close();
-    await studio.shutdown();
+    // Studio 和 Bot 共用追蹤庫，讓 Studio 先結束再由 Bot 關閉連線。
+    try { await studio.shutdown(); }
+    finally { await runtime.close(); }
     await chat.close();
   }
 }
