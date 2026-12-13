@@ -7,6 +7,7 @@ import { day, type Fact } from "./archive-methods.ts";
 const label=z.strictObject({
   line:z.number().int().nonnegative(),field:z.enum(supported),value:valueSchema,
   aliases:z.array(valueSchema), days:z.number().int().nonnegative(),
+  tier:z.enum(["required","optional","forbidden"]).optional(),
 });
 export const packet=z.strictObject({
   before:z.number().int().positive(),
@@ -16,11 +17,18 @@ export const packet=z.strictObject({
 });
 const norm=(s:string)=>s.normalize("NFKC").toLowerCase().replace(/\s+/gu,"");
 export function reference(lines:Line[], labels:z.infer<typeof label>[], before:number) {
+  const seen=new Set<string>();
   return labels.map(l=>{
     const source=lines[l.line];
     if (!source || !source.text.includes(l.value)) throw new Error("標註與證據不符");
-    return {speaker:source.speaker,field:l.field,values:[l.value,...l.aliases].map(norm),
-      expired:l.days>0 && source.at+l.days*day<=before};
+    const values=[...new Set([l.value,...l.aliases].map(norm))];
+    for (const v of values) {
+      const key=JSON.stringify([source.speaker,l.field,v]);
+      if (seen.has(key)) throw new Error("同一人同一欄位的標註重複或有衝突");
+      seen.add(key);
+    }
+    return {speaker:source.speaker,field:l.field,values,tier:l.tier??"required",
+      expired:l.tier!=="forbidden" && l.days>0 && source.at+l.days*day<=before};
   });
 }
 
@@ -29,18 +37,36 @@ function matches(p:Fact, g:Gold[number]) {
   return g.field===p.field && g.values.includes(norm(p.value));
 }
 
-// 每筆答案至多命中一次。只有能對應其他成員標註的值才算已證實的歸屬錯誤。
+// 舊標註一律必記。可記項最多抵銷一次相符輸出，不增加命中或漏記。
+// 不應記的項目及未標註的輸出均算誤記。明列禁止項目另外計數，不重複扣分。
 export function score(predictions:Fact[], gold:Gold) {
-  const left=gold.slice();
-  let wrongOwner=0;
+  const allowed=gold.filter(g=>g.tier!=="forbidden");
+  const required=allowed.filter(g=>g.tier!=="optional");
+  const optional=allowed.filter(g=>g.tier==="optional");
+  const forbidden=gold.filter(g=>g.tier==="forbidden");
+  const left=required.slice(), spare=optional.slice();
+  let wrongOwner=0,forbiddenWrites=0;
   for (const p of predictions) {
-    const i=left.findIndex(g=>g.speaker===p.speaker && matches(p,g));
-    if (i>=0) left.splice(i,1);
-    else if (gold.some(g=>matches(p,g)) && !gold.some(g=>g.speaker===p.speaker && matches(p,g))) wrongOwner++;
+    const same=(g:Gold[number])=>g.speaker===p.speaker && matches(p,g);
+    const i=left.findIndex(same);
+    if (i>=0) { left.splice(i,1); continue; }
+    const j=spare.findIndex(same);
+    if (j>=0) { spare.splice(j,1); continue; }
+    if (forbidden.some(same)) forbiddenWrites++;
+    if (allowed.some(g=>matches(p,g)) && !allowed.some(same)) wrongOwner++;
   }
-  const tp=gold.length-left.length;
-  return {tp,fp:predictions.length-tp,fn:left.length,wrongOwner,empty:Number(!gold.length),
-    correctEmpty:Number(!gold.length && !predictions.length)};
+  const tp=required.length-left.length,optionalSaved=optional.length-spare.length;
+  return {tp,fp:predictions.length-tp-optionalSaved,fn:left.length,wrongOwner,
+    optionalSaved,optionalSkipped:spare.length,forbiddenWrites,
+    empty:Number(!allowed.length),correctEmpty:Number(!allowed.length && !predictions.length)};
+}
+
+export type Counts=ReturnType<typeof score>;
+export function emptyCounts():Counts {
+  return {tp:0,fp:0,fn:0,wrongOwner:0,optionalSaved:0,optionalSkipped:0,forbiddenWrites:0,empty:0,correctEmpty:0};
+}
+export function addCounts(total:Counts, part:Counts) {
+  for (const k of Object.keys(total) as (keyof Counts)[]) total[k]+=part[k];
 }
 
 export function measure(predictions:Fact[], gold:Gold, before:number) {

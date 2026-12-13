@@ -7,7 +7,7 @@ import { openProfileStore } from "../src/profile/storage.ts";
 import { WorkingProfiles } from "../src/profile/working.ts";
 import { archive,digest } from "./archive.ts";
 import { predict,type Plan } from "./archive-methods.ts";
-import { packet,reference,measure } from "./archive-score.ts";
+import { packet,reference,measure,emptyCounts,addCounts } from "./archive-score.ts";
 import { client,memoryJudge,config,directory } from "./env.ts";
 import type { ChatCompleter } from "../../src/core/llm.js";
 
@@ -16,8 +16,10 @@ const file=(name:string)=>resolve(directory,"..",name);
 async function compare() {
   const regression=process.argv.includes("--regression");
   const holdout=regression || process.argv.includes("--holdout");
-  const baseline=readFileSync(file("archive-labels.json"),"utf8");
-  const input=holdout?readFileSync(file("archive-holdout.json"),"utf8"):baseline;
+  const tiered=process.argv.includes("--tiered");
+  const read=(name:string)=>readFileSync(file(tiered?"tiered/"+name:name),"utf8");
+  const baseline=read("archive-labels.json");
+  const input=holdout?read("archive-holdout.json"):baseline;
   const {before,rows}=packet.parse(JSON.parse(input));
   if (holdout) {
     const prior=packet.parse(JSON.parse(baseline));
@@ -33,7 +35,7 @@ async function compare() {
     if (!lines || !pools.delete(r.digest)) throw new Error("找不到樣本或樣本重複");
     const gold=reference(lines,r.gold,before);
     for (const [index,answer] of gold.entries()) {
-      if (answer.expired) continue;
+      if (answer.expired || answer.tier!=="required") continue;
       active++;
       if (!candidateText(lines[r.gold[index]!.line]!.text)) filtered++;
     }
@@ -79,8 +81,7 @@ async function compare() {
   } finally { db.close(); }
   const excluded=new Set(results.filter(r=>r.failed).map(r=>r.id));
   const totals=()=>{
-    const t={tp:0,fp:0,fn:0,wrongOwner:0,empty:0,correctEmpty:0};
-    return {then:{...t},now:{...t},expired:0,misused:0,calls:0,ms:0,prompt:0,completion:0,missing:0};
+    return {then:emptyCounts(),now:emptyCounts(),expired:0,misused:0,calls:0,ms:0,prompt:0,completion:0,missing:0};
   };
   const summary=Object.fromEntries(plans.map(p=>[p,totals()]));
   for (const r of results) {
@@ -88,12 +89,12 @@ async function compare() {
     for (const k of Object.keys(r.cost) as (keyof typeof r.cost)[]) s[k]+=r.cost[k];
     if (r.failed || excluded.has(r.id)) continue;
     for (const view of ["then","now"] as const) {
-      for (const k of Object.keys(s[view]) as (keyof typeof s.then)[]) s[view][k]+=r[view][k];
+      addCounts(s[view],r[view]);
     }
     s.expired+=r.expired;
     s.misused+=r.misused;
   }
-  const report={hash:createHash("sha256").update(input).digest("hex"),samples:samples.length,
+  const report={tiered,hash:createHash("sha256").update(input).digest("hex"),samples:samples.length,
     active,filtered,messages:samples.reduce((n,s)=>n+s.lines.length,0),excluded:excluded.size,summary};
   const prefix=regression?"regression-d-":holdout?"holdout-ad-":plans.length===1?"development-d-":"archive-results-";
   writeFileSync(file(prefix+Date.now()+".json"),JSON.stringify({...report,results}),{flag:"wx"});

@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { openProfileStore } from "../src/profile/storage.ts";
 import { WorkingProfiles } from "../src/profile/working.ts";
 import { day, turns, topicFacts, predict, type Fact } from "../eval/archive-methods.ts";
-import { reference, measure, score, compareStates } from "../eval/archive-score.ts";
+import { reference, measure, score, compareStates, addCounts, emptyCounts, packet } from "../eval/archive-score.ts";
 
 const line=(text:string,speaker="A",at=1)=>({text,speaker,at});
 
@@ -67,4 +67,50 @@ test("重跑穩定性比較完整成員與欄位，忽略順序、重複與大�
   assert.deepEqual(compareStates([[a,b,a],[b,{...a,value:"emacs"}],[a,c]]),
     {common:1,distinct:3,unstable:2});
   assert.deepEqual(compareStates([[],[]]),{common:0,distinct:0,unstable:0});
+});
+
+test("必記、可記與禁止逐筆評分，舊標註預設必記，可記不稀釋漏記或誤記",()=>{
+  const lines=[line("我常用 Kite，也會用 Nova 和 Atom")];
+  const label={line:0,field:"常用軟體" as const,value:"Kite",aliases:[],days:365};
+  const gold=reference(lines,[label,{...label,value:"Nova",tier:"optional"},
+    {...label,value:"Atom",tier:"forbidden"}],10);
+  const app=(value:string):Fact=>({speaker:"A",field:"常用軟體",value,expiresAt:null});
+  const full=score([app("Kite"),app("Nova"),app("Atom"),app("未知")],gold);
+  assert.deepEqual(full,{...emptyCounts(),tp:1,fp:2,optionalSaved:1,forbiddenWrites:1});
+  assert.deepEqual(score([],gold),{...emptyCounts(),fn:1,optionalSkipped:1});
+  assert.deepEqual(score([app("Nova"),app("NOVA")],gold),
+    {...emptyCounts(),fn:1,fp:1,optionalSaved:1});
+  assert.equal(score([],gold.slice(2)).correctEmpty,1);
+  assert.equal(score([],gold.slice(1)).empty,0);
+  const total=emptyCounts();
+  addCounts(total,full);
+  addCounts(total,score([],gold));
+  assert.deepEqual(total,{...full,fn:1,optionalSkipped:1});
+});
+
+test("可記也要核對作者、欄位、別名與時效，不能豁免其他輸出",()=>{
+  const label={line:0,field:"常用軟體" as const,value:"Nova",aliases:["Nova App"],days:1,tier:"optional" as const};
+  const gold=reference([line("我用 Nova")],[label],1+day);
+  const p:Fact={speaker:"A",field:"常用軟體",value:"ＮＯＶＡ  App",expiresAt:null};
+  const r=measure([p],gold,1+day);
+  assert.equal(r.then.optionalSaved,1);
+  assert.equal(r.then.tp,0);
+  assert.equal(r.now.fp,1);
+  assert.equal(r.misused,1);
+  assert.deepEqual(score([{...p,speaker:"B"}],gold),
+    {...emptyCounts(),wrongOwner:1,fp:1,optionalSkipped:1});
+  for (const other of [{...p,field:"興趣" as const},{...p,value:"另一個軟體"}]) {
+    assert.deepEqual(score([other],gold),{...emptyCounts(),fp:1,optionalSkipped:1});
+  }
+});
+
+test("拒絕未定義等級及同一人的重疊標註，不同人可以提到相同事物",()=>{
+  const g={line:0,field:"常用軟體" as const,value:"Nova",aliases:[],days:30};
+  const row={group:"focus",digest:"a".repeat(64),gold:[{...g,tier:"maybe"}]};
+  assert.throws(()=>packet.parse({before:1,rows:[row]}));
+  const lines=[line("Nova App"),line("Nova","B")];
+  assert.throws(()=>reference(lines,[g,{...g,value:"App",aliases:["nova"],tier:"forbidden"}],10));
+  const both=reference(lines,[g,{...g,line:1,tier:"optional"}],10);
+  assert.equal(both.length,2);
+  assert.equal(both[0]?.tier,"required");
 });
