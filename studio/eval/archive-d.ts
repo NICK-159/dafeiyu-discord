@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { ChatCompleter } from "../../src/core/llm.js";
 import { isStale, risky, skip, supported } from "../src/profile/extract.ts";
 import { apply, fields, parseAction, valueSchema, type Field, type Profile } from "../src/profile/schema.ts";
-import { needsReview } from "../src/profile/update.ts";
+import { directUpdate, needsReview } from "../src/profile/update.ts";
 import type { Line } from "./archive.ts";
 
 // 實驗只產生評測用的檔案。沒有資料庫、Discord ID 或正式 Bot 的寫入能力。
@@ -12,7 +12,12 @@ const proposal = z.strictObject({
   context: z.array(index).max(6).default([]),
 });
 type Proposal = z.infer<typeof proposal>;
-const proposals = z.array(proposal).max(12);
+// 模型有時附帶顯示代號與備註。代號只能用於交叉檢查，備註不能成為證據或操作。
+const proposals = z.array(proposal.extend({
+  speaker:z.string().max(16).optional(),
+  note:z.string().max(200).optional(),
+  備註:z.string().max(200).optional(),
+})).max(12);
 const verdict = z.strictObject({
   accept: z.array(index).max(12), pending: z.array(index).max(12),
 });
@@ -43,6 +48,7 @@ function decode(text:string) {
 const norm = (s:string)=>s.normalize("NFKC").trim().toLowerCase();
 const yearly = new Set<Field>(["飼養寵物","常用軟體","CPU","GPU","RAM","作業系統","飲食偏好"]);
 const cues: Partial<Record<Field,RegExp>> = {
+  興趣:/興趣|嗜好|熱衷|熱愛|喜歡|平常|常常|最愛|很愛/,
   目前遊玩:/玩|退坑|棄坑|打遊戲|(?:繼續|還在|最近在|正在)打/, 曾經遊玩:/玩過|以前玩|曾經玩|之前玩/,
   喜愛遊戲:/喜歡玩|愛玩|最愛的?遊戲/, 不喜歡的遊戲:/不喜歡玩|不愛玩|討厭玩/,
   常用角色:/主玩|常用|專精|主力|main/i, 常玩職業:/主玩|常玩|專精|主力|main/i,
@@ -104,24 +110,30 @@ function ground(p:Proposal, lines:Line[]):Evidence|undefined {
   return {...p,speaker:source.speaker,at:source.at,text};
 }
 
+// 數值與欄位均須對上本人原有項目，倒裝句也只接受完整的一句。
+function stopping(text:string) {
+  const s=text.trim().replace(/[。！!]$/u,"");
+  const front=/^我(?:家)?(?:已經|現在|最近)?(不再用|沒再用|不用|不再養|沒再養|不養|不再玩|不玩|退坑|停玩|棄坑)\s*(.+?)\s*了$/u.exec(s);
+  const back=/^(.+?)\s*[，,]?\s*我(?:已經|現在|最近)?(不再用|沒再用|不用|不再養|沒再養|不養|不再玩|不玩|退坑|停玩|棄坑)了$/u.exec(s);
+  const verb=front?.[1]??back?.[2],value=front?.[2]??back?.[1];
+  if (!verb || !value || (s.startsWith("我家") && !verb.endsWith("養"))) return;
+  const field=verb.endsWith("養")?"飼養寵物":verb.endsWith("用")?"常用軟體":"目前遊玩";
+  return {field,value} as const;
+}
+
 type Decision = "saved"|"removed"|"pending"|"ignored";
 function change(profile:Profile, p:Evidence, ttlDays:number, removed:Map<Field,number>):Decision {
   const {field,value,text,at}=p;
   const same=(v:string)=>norm(v)===norm(value);
   const existing=profile[field]?.find(e=>same(e.value));
   if (isStale(profile,removed,field,at) || existing?.source==="manual") return "ignored";
-  const id="line-"+p.line;
-  const stop=/^我(?:已經|現在|最近)?(?:不再玩|不玩|退坑|棄坑|停玩)\s*(.+?)\s*了?[。！!]?$/u.exec(text);
-  if (field==="目前遊玩" && /不玩|不再玩|退坑|棄坑|停玩/.test(text)) {
-    if (!stop || !same(stop[1]!) || !existing) return "pending";
-    if (apply(profile,{field,value,op:"stop"},id,at)!=="saved") return "ignored";
-    removed.set(field,at);
-    return "removed";
-  }
-  if (/不再|沒再|不養|不用|沒有養/.test(text)) {
-    const match=/^我(?:已經|現在)?(?:不再|沒再|不)(用|養)\s*(.+?)\s*了[。！!]?$/u.exec(text);
-    if (!existing || !match || (match[1]==="用"?"常用軟體":"飼養寵物")!==field || !same(match[2]!)) return "pending";
-    if (apply(profile,{field,value:existing.value,op:"forget"},id,at)!=="forgotten") return "ignored";
+  const id="event-"+at+"-"+p.line;
+  const stop=stopping(text);
+  if (stop || /不再|沒再|不養|不用|沒有養|不玩|退坑|棄坑|停玩/.test(text)) {
+    if (!existing || stop?.field!==field || !same(stop.value)) return "pending";
+    const op=field==="目前遊玩"?"stop":"forget";
+    const status=apply(profile,{field,value:existing.value,op},id,at);
+    if (status!=="saved" && status!=="forgotten") return "ignored";
     removed.set(field,at);
     return "removed";
   }
@@ -133,7 +145,29 @@ function change(profile:Profile, p:Evidence, ttlDays:number, removed:Map<Field,n
   return "saved";
 }
 
-export async function evaluateD(lines:Line[], client:ChatCompleter, ttlDays:number, initial=new Map<string,Profile>()) {
+// 僅當本人明確說出已知值的停止，或更換已知單值，才直接按原文變更。
+// 其他候選一律經由兩階段審核。句中同時涉及多個值時不走這條路。
+function knownEdit(lines:Line[], profile:Profile, i:number):Evidence|undefined {
+  const {text,speaker,at}=lines[i]!;
+  if (skip(text)) return;
+  const stop=stopping(text);
+  if (stop && profile[stop.field]?.some(e=>norm(e.value)===norm(stop.value))) {
+    return {line:i,...stop,speaker,text,at,context:[]};
+  }
+  const command=text.replace(/^我改名了[，,]\s*(?=以後叫我)/u,"");
+  const item=directUpdate(command,profile);
+  if (!item) return;
+  if (item.field==="稱呼" && command!==text && /^以後叫我[\p{L}\p{N}_-]{1,16}$/u.test(command)) {
+    return {line:i,field:"稱呼",value:item.value,speaker,text:command,at,context:[]};
+  }
+  if (item.field!=="RAM" || !/^\d{1,3}\s*GB?$/i.test(item.value)) return;
+  const result=proposal.safeParse({line:i,field:item.field,value:item.value});
+  return result.success?ground(result.data,lines):undefined;
+}
+
+export async function evaluateD(lines:Line[], client:ChatCompleter, ttlDays:number, initial=new Map<string,Profile>(),
+    previous=new Map<string,Map<Field,number>>()) {
+  const changes=structuredClone(previous);
   const profiles=structuredClone(initial);
   const decisions:Decision[]=[];
   if (!lines.length || lines.length>7 || lines.some((l,i)=>risky.test(l.text.normalize("NFKC")) ||
@@ -149,22 +183,42 @@ export async function evaluateD(lines:Line[], client:ChatCompleter, ttlDays:numb
       return schema.parse(await ask(system+"\n請嚴格依格式回傳 JSON，勿加解釋，欄位只能從允許清單中選取。",input));
     }
   }
-  const offered=await structured(proposals,discover,chat);
+  const edits:Evidence[]=[];
+  const actors=new Set<string>();
+  // 同一人同一段若有多次發言，必須逐句依序更新，不先用舊檔案猜後續變更。
+  for (const [i,line] of lines.entries()) {
+    if (lines.filter(l=>l.speaker===line.speaker).length===1) {
+      const edit=knownEdit(lines,profiles.get(line.speaker)??{},i);
+      if (edit) { edits.push(edit); continue; }
+    }
+    if (!skip(line.text) && /我(?!們)/.test(line.text)) actors.add(line.speaker);
+  }
+  const offered=actors.size?await structured(proposals,discover,chat):[];
   const grounded=new Map<string,Evidence>();
-  for (const p of [...offered,...direct(lines)]) {
+  const fromModel:Proposal[]=[];
+  for (const {line,field,value,context,speaker} of offered) {
+    if (speaker!==undefined && speaker!==lines[line]?.speaker) continue;
+    fromModel.push({line,field,value,context});
+  }
+  for (const p of [...fromModel,...direct(lines)]) {
+    if (!actors.has(lines[p.line]?.speaker??"")) continue;
     const evidence=ground(p,lines);
     if (!evidence) continue;
     const key=JSON.stringify([p.line,p.field,norm(p.value)]);
     if (!grounded.has(key)) grounded.set(key,evidence);
   }
   const candidates=[...grounded.values()].sort((a,b)=>a.line-b.line);
-  if (!candidates.length) return {profiles,decisions};
   if (candidates.length>12) throw new Error("候選過多");
-  const review=await structured(verdict,audit,{chat,candidates:candidates.map(({speaker,line,field,value,context},id)=>
-    ({id,speaker,line,field,value,context}))});
+  const review=candidates.length?await structured(verdict,audit,{chat,candidates:candidates.map(({speaker,line,field,value,context},id)=>
+    ({id,speaker,line,field,value,context}))}):{accept:[],pending:[]};
   const ids=[...review.accept,...review.pending];
   if (new Set(ids).size!==ids.length || ids.some(i=>!candidates[i])) throw new Error("複核編號錯誤");
-  const changes=new Map<string,Map<Field,number>>();
+  // 已知變更只會涉及沒有其他發言的成員，不能被模型重複寫入。
+  for (const p of edits) {
+    const removed=changes.get(p.speaker)??new Map<Field,number>();
+    decisions.push(change(profiles.get(p.speaker)!,p,ttlDays,removed));
+    changes.set(p.speaker,removed);
+  }
   for (const [i,p] of candidates.entries()) {
     if (!review.accept.includes(i)) {
       decisions.push(review.pending.includes(i)?"pending":"ignored");
@@ -181,5 +235,5 @@ export async function evaluateD(lines:Line[], client:ChatCompleter, ttlDays:numb
     changes.set(p.speaker,removed);
     profiles.set(p.speaker,profile);
   }
-  return {profiles,decisions};
+  return {profiles,decisions,changes};
 }

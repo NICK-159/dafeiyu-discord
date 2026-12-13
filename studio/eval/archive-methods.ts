@@ -69,7 +69,7 @@ export function topicFacts(raw:string, lines:Line[], ttlDays:number) {
   return facts(profiles,ttlDays);
 }
 
-function facts(profiles:Map<string,Profile>,ttlDays:number): Fact[] {
+export function facts(profiles:Map<string,Profile>,ttlDays:number): Fact[] {
   const output:Fact[]=[];
   for (const [speaker,profile] of profiles) {
     for (const field of fieldNames) for (const item of profile[field] ?? []) {

@@ -119,3 +119,25 @@ test("沒有本人支持的其他人飲食限制不能補進個人檔案",async(
     model([{line:1,context:[0],field:"飲食偏好",value:"不喝牛奶"}]),0);
   assert.equal(r.profiles.size,0);
 });
+
+test("容許無作用的附註，模型給錯成員代號必須排除且不能放寬操作欄位",async()=>{
+  const pet={line:0,field:"飼養寵物",value:"兔子"};
+  const chat=[line("我家有養兔子")];
+  const valid=await evaluateD(chat,model([{...pet,speaker:"A",note:"只供顯示"}]),0);
+  assert.equal(valid.profiles.get("A")?.飼養寵物?.[0]?.value,"兔子");
+  const wrong=await evaluateD(chat,model([{...pet,speaker:"B",備註:"代答"}]),0);
+  assert.equal(wrong.profiles.size,0);
+  await assert.rejects(evaluateD(chat,model([{...pet,op:"DELETE"}]),0));
+});
+
+test("倒裝停用只操作原有的指定值，轉述和相似名稱不能觸發",async()=>{
+  const offline={async complete():Promise<string>{ throw new Error("已核對現有值，不應重問模型"); }};
+  const first=await evaluateD([line("Vim 我現在不用了")],offline,0,initial());
+  assert.deepEqual(first.profiles.get("A")?.常用軟體?.map(e=>e.value),["Emacs"]);
+  const game=await evaluateD([line("風之谷，我退坑了")],offline,0,initial());
+  assert.equal(game.profiles.get("A")?.曾經遊玩?.[0]?.value,"風之谷");
+  for (const t of ["他說 Vim 我不用了","VimPro 我不用了","我朋友說我不用Vim了"]) {
+    const r=await evaluateD([line(t)],model([app]),0,initial());
+    assert.deepEqual(r.profiles,initial());
+  }
+});

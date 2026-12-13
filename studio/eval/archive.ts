@@ -1,11 +1,13 @@
 import { DatabaseSync } from "node:sqlite";
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { risky } from "../src/profile/extract.ts";
 import { valid } from "../src/profile/replay.ts";
 import { database, botId, archiveChannels } from "./env.ts";
 
 export type Line = { at: number; speaker: string; text: string };
-export function archive(before: number) {
+export function archive(before: number, identities?: WeakMap<Line,string>) {
+  // 舊封存沒有 guild，跨段只能在同一頻道內核對成員。每次重播使用不同的記憶體代碼。
+  const key=randomBytes(32);
   const channels = [...archiveChannels()];
   if (!valid(botId) || !channels.length || !channels.every(valid)) throw new Error("缺少記憶頻道或機器人身分");
   const db = new DatabaseSync(database, { readOnly:true });
@@ -34,7 +36,9 @@ export function archive(before: number) {
         names.clear();
       }
       if (!names.has(author)) names.set(author, String.fromCharCode(65 + names.size));
-      lines.push({ at, speaker:names.get(author)!, text });
+      const line={ at, speaker:names.get(author)!, text };
+      identities?.set(line,createHmac("sha256",key).update(channel+":"+author).digest("hex"));
+      lines.push(line);
     }
   } finally { db.close(); }
   return episodes;
