@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { openProfileStore } from "../src/profile/storage.ts";
 import { WorkingProfiles } from "../src/profile/working.ts";
 import { day, turns, topicFacts, predict, type Fact } from "../eval/archive-methods.ts";
-import { reference, measure, score } from "../eval/archive-score.ts";
+import { reference, measure, score, compareStates } from "../eval/archive-score.ts";
 
 const line=(text:string,speaker="A",at=1)=>({text,speaker,at});
 
@@ -58,4 +58,13 @@ test("A 使用隔離的 Working Memory，B 不會繼承 A 的資料",async()=>{
     assert.equal(result[0]?.value,"游泳");
     assert.deepEqual((await store.read("B0-A")).profile,{});
   } finally { db.close(); }
+});
+
+test("重跑穩定性比較完整成員與欄位，忽略順序、重複與大小寫",()=>{
+  const a:Fact={speaker:"A",field:"常用軟體",value:"Emacs",expiresAt:null};
+  const b:Fact={...a,speaker:"B"};
+  const c:Fact={...a,field:"興趣"};
+  assert.deepEqual(compareStates([[a,b,a],[b,{...a,value:"emacs"}],[a,c]]),
+    {common:1,distinct:3,unstable:2});
+  assert.deepEqual(compareStates([[],[]]),{common:0,distinct:0,unstable:0});
 });

@@ -1,14 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import type { ChatCompleter } from "../../src/core/llm.js";
 import { evaluateD } from "../eval/archive-d.ts";
 import { apply, type Profile } from "../src/profile/schema.ts";
 
 function line(text:string,speaker="A",at=1000) { return {text,speaker,at}; }
-function model(candidates:unknown[],accept=[0],pending:number[]=[]) {
-  const queue=[candidates,{accept,pending}];
-  return {async complete() {
-    assert.ok(queue.length);
-    return JSON.stringify(queue.shift());
+function model(candidates:unknown[],accept=[0],pending:number[]=[]):ChatCompleter {
+  return {async complete(messages) {
+    const request=JSON.parse(String(messages[1]!.content));
+    return JSON.stringify(Array.isArray(request)?candidates:{accept,pending});
   }};
 }
 const ram={line:0,field:"RAM",value:"32GB"};
@@ -85,7 +85,7 @@ test("只接受單一 JSON 區塊，格式錯誤最多再試一次",async()=>{
     "\x60\x60\x60json\n"+JSON.stringify([ram])+"\n\x60\x60\x60\n補充說明",
     '{"accept":[0],"pending":[]}',
   ];
-  const r=await evaluateD([line("我的電腦32GB")],{async complete(){return responses[calls++]!;}},0);
+  const r=await evaluateD([line("我的電腦裝了32GB記憶體")],{async complete(){return responses[calls++]!;}},0);
   assert.equal(calls,3);
   assert.equal(r.profiles.get("A")?.RAM?.[0]?.value,"32GB");
   calls=0;
@@ -109,7 +109,9 @@ test("飲食限制必須保留本人否定，不得拆成正面喜好",async()=>
   const r=await evaluateD([line("我不喝牛奶")],model([food]),0);
   assert.deepEqual(r.profiles.get("A")?.飲食偏好?.map(e=>e.value),["不喝牛奶"]);
   const split=await evaluateD([line("牛奶和豆漿我都不能喝")],model([food,{...food,value:"豆漿"}]),0);
-  assert.equal(split.profiles.size,0);
+  assert.deepEqual(split.profiles.get("A")?.飲食偏好?.map(e=>e.value),["牛奶和豆漿我都不能喝"]);
+  const rejected=await evaluateD([line("牛奶和豆漿我都不能喝")],model([food],[]),0);
+  assert.equal(rejected.profiles.size,0);
   const meal=await evaluateD([line("我今天不喝牛奶")],model([food]),0);
   assert.equal(meal.profiles.size,0);
 });
@@ -140,4 +142,110 @@ test("倒裝停用只操作原有的指定值，轉述和相似名稱不能觸�
     const r=await evaluateD([line(t)],model([app]),0,initial());
     assert.deepEqual(r.profiles,initial());
   }
+});
+
+test("沒有可用線索的聊天不推論，不能從別人的內容借用話題",async()=>{
+  const unused={async complete():Promise<string>{throw new Error("不應送出請求");}};
+  for (const chat of [
+    [line("我來了"),line("哈囉","B")],
+    [line("明天幾點出門"),line("我再看看","B")],
+    [line("我回來了"),line("你的筆電有幾 GB？","B")],
+    [line("我哥最近在玩遊戲"),line("我聽到了","B")],
+  ]) {
+    const result=await evaluateD(chat,unused,0);
+    assert.equal(result.profiles.size,0);
+  }
+});
+
+test("精確的單句自述僅請求一次複核，拒絕或暫緩不得寫入",async()=>{
+  for (const text of ["我的電腦32GB","我不喝咖啡","我常用 Blender"]) {
+    for (const status of ["accept","pending","ignore"]) {
+      let calls=0;
+      const result=await evaluateD([line(text)],{async complete(messages) {
+        calls++;
+        const request=JSON.parse(String(messages[1]!.content));
+        assert.equal(request.candidates.length,1);
+        assert.equal(request.candidates[0].speaker,"A");
+        return JSON.stringify({accept:status==="accept"?[0]:[],pending:status==="pending"?[0]:[]});
+      }},0);
+      assert.equal(calls,1);
+      assert.equal(result.profiles.size,status==="accept"?1:0);
+    }
+  }
+});
+
+test("多句說明保留本人前後文，只提議有證據的欄位",async()=>{
+  const chat=[line("我的工作站用的系統"),line("我是用另一個","B"),line("Linux")];
+  const result=await evaluateD(chat,{async complete(messages){
+    const request=JSON.parse(String(messages[1]!.content));
+    if (Array.isArray(request)) {
+      assert.equal(request.length,3);
+      return JSON.stringify([{line:2,field:"作業系統",value:"Linux",context:[0]},
+        {line:2,field:"稱呼",value:"Linux",context:[0]}]);
+    }
+    assert.equal(request.candidates.length,1);
+    return JSON.stringify({accept:[0],pending:[]});
+  }},0);
+  assert.equal(result.profiles.get("A")?.作業系統?.[0]?.value,"Linux");
+});
+
+test("多人同時提供同一種資料時，整段共用一次複核並保留各自的值",async()=>{
+  let calls=0;
+  const r=await evaluateD([line("我常用 Affinity Photo"),line("我常用 Audacity","B")],{
+    async complete(messages){
+      const input=JSON.parse(String(messages[1]!.content));
+      assert.deepEqual(input.candidates.map((c:{speaker:string})=>c.speaker),["A","B"]);
+      calls++;
+      return JSON.stringify({accept:[1],pending:[0]});
+    }
+  },0);
+  assert.equal(calls,1);
+  assert.equal(r.profiles.has("A"),false);
+  assert.equal(r.profiles.get("B")?.常用軟體?.[0]?.value,"Audacity");
+});
+
+test("同一人的兩則話分別報容量和用途時，不能省去多句判斷",async()=>{
+  let calls=0;
+  const r=await evaluateD([line("我的電腦32GB"),line("這是硬碟容量")],{
+    async complete(messages) {
+      const input=JSON.parse(String(messages[1]!.content));
+      calls++;
+      if (Array.isArray(input)) return "[]";
+      assert.equal(input.chat.length,2);
+      return JSON.stringify({accept:[],pending:[]});
+    }
+  },0);
+  assert.equal(calls,2);
+  assert.equal(r.profiles.size,0);
+});
+
+test("常用軟體只使用本人實際使用的名稱，評價另一項產品不能當成常用",async()=>{
+  const lines=[line("我最近在用學校提供的 IntelliJ IDEA"),line("其實另一套比較好用")];
+  const r=await evaluateD(lines,model([{line:1,field:"常用軟體",value:"另一套",context:[0]}]),0);
+  assert.deepEqual(r.profiles.get("A")?.常用軟體?.map(x=>x.value),["IntelliJ IDEA"]);
+});
+
+test("設備規格不得將硬碟與顯存當作 RAM",async()=>{
+  for(const text of ["我的電腦有32GB顯存","我的筆電硬碟還剩32GB","我的桌機有32GB外接磁碟"]) {
+    const result=await evaluateD([line(text)],model([ram]),0);
+    assert.equal(result.profiles.size,0);
+  }
+});
+
+test("倒裝飲食限制只保留完整範圍，不能把店名轉成偏好",async()=>{
+  const text="這兩間的炸物我都不能吃";
+  const r=await evaluateD([line(text)],model([{line:0,field:"飲食偏好",value:"炸物"}]),0);
+  assert.deepEqual(r.profiles.get("A")?.飲食偏好?.map(e=>e.value),[text]);
+});
+
+test("可省略空的待確認清單，仍須顯式接受且不允許越界",async()=>{
+  const chat=[line("我常用 Blender"),line("我常用 Audacity","B")];
+  const review=(response:unknown)=>evaluateD(chat,{async complete(){return JSON.stringify(response);}},0);
+  const one=await review({accept:[0]});
+  assert.equal(one.profiles.size,1);
+  assert.equal(one.profiles.get("A")?.常用軟體?.[0]?.value,"Blender");
+  assert.equal((await review({accept:[]})).profiles.size,0);
+  await assert.rejects(review({pending:[]}));
+  await assert.rejects(review({accept:[2]}));
+  await assert.rejects(review({accept:[0],pending:null}));
 });

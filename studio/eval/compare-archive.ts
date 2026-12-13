@@ -8,7 +8,7 @@ import { WorkingProfiles } from "../src/profile/working.ts";
 import { archive,digest } from "./archive.ts";
 import { predict,type Plan } from "./archive-methods.ts";
 import { packet,reference,measure } from "./archive-score.ts";
-import { client,config,directory } from "./env.ts";
+import { client,memoryJudge,config,directory } from "./env.ts";
 import type { ChatCompleter } from "../../src/core/llm.js";
 
 const file=(name:string)=>resolve(directory,"..",name);
@@ -56,7 +56,7 @@ async function compare() {
           const start=performance.now();
           cost.calls++;
           try {
-            const {usage,content}=await client.completeDetailed(messages);
+            const {usage,content}=await (plan==="D"?memoryJudge:client).completeDetailed(messages);
             if (!usage || usage.completionTokens===undefined) cost.missing++;
             cost.prompt+=usage?.promptTokens??0;
             cost.completion+=usage?.completionTokens??0;

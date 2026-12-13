@@ -15,6 +15,8 @@ if (!/^(localhost|\[::1\]|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\
 const localFetch: typeof fetch = (input, init) => fetch(input, { ...init, redirect: "error" });
 const auxiliaryConfig=createAuxiliaryLlmConfig(config.llm, config.llm.auxReasoningEffort);
 export const client = new ChatCompletionsClient(auxiliaryConfig, localFetch);
+// 只降低 D 評測的取樣波動，不改對話及其他輔助任務。
+export const memoryJudge = new ChatCompletionsClient({...auxiliaryConfig,temperature:0},localFetch);
 export const cancellable = (signal:AbortSignal) => new ChatCompletionsClient(auxiliaryConfig, (input,init)=>
   localFetch(input,{...init,signal:init?.signal?AbortSignal.any([signal,init.signal]):signal}));
 export const mainClient = new ChatCompletionsClient(config.llm, localFetch);

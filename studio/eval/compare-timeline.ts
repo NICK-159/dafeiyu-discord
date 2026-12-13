@@ -1,9 +1,9 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ChatCompleter } from "../../src/core/llm.js";
-import { client,config,directory } from "./env.ts";
+import { memoryJudge,config,directory } from "./env.ts";
 import { archive,digest,type Line } from "./archive.ts";
-import { packet,reference,score } from "./archive-score.ts";
+import { packet,reference,score,compareStates } from "./archive-score.ts";
 import { timeline } from "./archive-timeline.ts";
 import { facts } from "./archive-methods.ts";
 import { fields, type Profile } from "../src/profile/schema.ts";
@@ -38,48 +38,63 @@ async function run() {
     if (prior>=0) expected.splice(prior,1);
     expected.push(answer);
   }
-  const cost={calls:0,ms:0,prompt:0,completion:0,missing:0};
-  const meter:ChatCompleter={async complete(messages){
-    const start=performance.now();
-    cost.calls++;
-    try {
-      const {content,usage}=await client.completeDetailed(messages);
-      cost.prompt+=usage?.promptTokens??0;
-      cost.completion+=usage?.completionTokens??0;
-      if (!usage || usage.completionTokens===undefined) cost.missing++;
-      return content;
-    } finally {cost.ms+=Math.round(performance.now()-start);}
-  }};
-  const ttl=config.memory.ttlDays;
-  const runner=await timeline(meter,ttl);
-  try {
-    let multi=0,pending=0;
-    const failed:number[]=[];
-    const profiles=new Map<string,Profile>();
-    for (const [i,{lines}] of samples.entries()) {
-      if (new Set(lines.map(l=>l.speaker)).size>1) multi++;
+  async function once() {
+    const cost={calls:0,ms:0,prompt:0,completion:0,missing:0};
+    const meter:ChatCompleter={async complete(messages){
+      const start=performance.now();
+      cost.calls++;
       try {
-        const decisions=await runner.replay(lines,identities);
-        pending+=decisions.filter(d=>d==="pending").length;
-      } catch { failed.push(i); }
-      if ((i+1)%20===0) console.log("跨段重播",i+1,"/",samples.length);
-    }
-    const keys=new Set(samples.flatMap(s=>s.lines.map(l=>identities.get(l)!)));
-    for (const key of keys) profiles.set(key,(await runner.read(key,before)).profile);
-    const predictions=facts(profiles,ttl);
-    // 失敗片段不從答案剔除。以最終實際讀到的檔案為準。
-    const {tp,fp,fn,wrongOwner}=score(predictions,expected.filter(g=>!g.expired));
-    const expired=expected.filter(g=>g.expired);
-    const stale=score(predictions,expired).tp;
-    const byField=Object.fromEntries([...new Set([...predictions,...expected].map(x=>x.field))].map(f=>{
-      const {tp,fp,fn}=score(predictions.filter(p=>p.field===f),expected.filter(g=>!g.expired && g.field===f));
-      return [f,{tp,fp,fn}];
-    }));
-    const report={byField,samples:samples.length,messages:samples.reduce((n,s)=>n+s.lines.length,0),multi,
-      failed,pending,tp,fp,fn,wrongOwner,expired:expired.length,stale,cost};
-    writeFileSync(file("timeline-"+Date.now()+".json"),JSON.stringify(report),{flag:"wx"});
+        const {content,usage}=await memoryJudge.completeDetailed(messages);
+        cost.prompt+=usage?.promptTokens??0;
+        cost.completion+=usage?.completionTokens??0;
+        if (!usage || usage.completionTokens===undefined) cost.missing++;
+        return content;
+      } finally {cost.ms+=Math.round(performance.now()-start);}
+    }};
+    const ttl=config.memory.ttlDays;
+    const runner=await timeline(meter,ttl);
+    try {
+      let multi=0,pending=0;
+      const failed:number[]=[];
+      const profiles=new Map<string,Profile>();
+      for (const [i,{lines}] of samples.entries()) {
+        if (new Set(lines.map(l=>l.speaker)).size>1) multi++;
+        try {
+          const decisions=await runner.replay(lines,identities);
+          pending+=decisions.filter(d=>d==="pending").length;
+        } catch { failed.push(i); }
+        if ((i+1)%20===0) console.log("跨段重播",i+1,"/",samples.length);
+      }
+      const keys=new Set(samples.flatMap(s=>s.lines.map(l=>identities.get(l)!)));
+      for (const key of keys) profiles.set(key,(await runner.read(key,before)).profile);
+      const predictions=facts(profiles,ttl);
+      // 失敗片段不從答案剔除。以最終實際讀到的檔案為準。
+      const {tp,fp,fn,wrongOwner}=score(predictions,expected.filter(g=>!g.expired));
+      const expired=expected.filter(g=>g.expired);
+      const stale=score(predictions,expired).tp;
+      const byField=Object.fromEntries([...new Set([...predictions,...expected].map(x=>x.field))].map(f=>{
+        const {tp,fp,fn}=score(predictions.filter(p=>p.field===f),expected.filter(g=>!g.expired && g.field===f));
+        return [f,{tp,fp,fn}];
+      }));
+      const report={byField,samples:samples.length,messages:samples.reduce((n,s)=>n+s.lines.length,0),multi,
+        failed,pending,tp,fp,fn,wrongOwner,expired:expired.length,stale,cost};
+      return {report,state:predictions};
+    } finally {runner.close();}
+  }
+  const repeats=Number(process.argv.find(arg=>arg.startsWith("--repeat="))?.slice(9)??1);
+  if (!Number.isSafeInteger(repeats) || repeats<1 || repeats>10) throw new Error("重跑次數超出範圍");
+  const states:ReturnType<typeof facts>[]=[];
+  const runs=[];
+  for (let n=0;n<repeats;n++) {
+    const {state,report}=await once();
+    runs.push(report);
+    states.push(state);
     console.log(JSON.stringify(report));
-    if (failed.length) process.exitCode=1;
-  } finally {runner.close();}
+    if (report.failed.length) process.exitCode=1;
+  }
+  const consistency=repeats>1 && !runs.some(r=>r.failed.length)?compareStates(states):null;
+  if (repeats>1) console.log(JSON.stringify({consistency}));
+  const prefix=repeats>1?"stability-":"timeline-";
+  writeFileSync(file(prefix+Date.now()+".json"),JSON.stringify(repeats>1?{runs,consistency}:runs[0]),{flag:"wx"});
 }
 run().catch(()=>{console.error("無法完成跨段評測，請檢查隔離環境與樣本。");process.exitCode=1;});

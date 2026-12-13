@@ -52,3 +52,12 @@ export function measure(predictions:Fact[], gold:Gold, before:number) {
     misused:stale.filter(g=>active.some(p=>p.speaker===g.speaker && matches(p,g))).length,
   };
 }
+
+// 僅在同次評測的記憶體中比對成員、欄位和值。報表不含可反查原文的指紋。
+export function compareStates(runs:Fact[][]) {
+  const states=runs.map(run=>new Set(run.map(p=>
+    JSON.stringify([p.speaker,p.field,p.value.normalize("NFKC").toLowerCase().trim()]))));
+  const union=new Set(states.flatMap(s=>[...s]));
+  const common=[...union].filter(item=>states.every(s=>s.has(item))).length;
+  return {common,distinct:union.size,unstable:union.size-common};
+}
