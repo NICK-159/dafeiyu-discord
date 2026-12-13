@@ -104,7 +104,7 @@ export function formatElapsedGap(lastAtMs: number | undefined, nowMs: number = D
 export interface ParsedLivenessReply {
   /** 已剝除所有內聯控制標籤後的乾淨文字。 */
   text: string;
-  /** 選填：模型主動想對原訊息點的單一 Unicode emoji。 */
+  /** 選填：單一 Unicode 表情或本輪允許的伺服器表情名稱。 */
   reactionEmoji: string | undefined;
   /** 選填：模型主動更新的心情詞。 */
   mood: string | undefined;
@@ -112,27 +112,30 @@ export interface ParsedLivenessReply {
   followup: string | undefined;
 }
 
-const REACT_TAG_RE = /\[react\s*[:：]\s*([^\]\r\n]{1,16})\]/gi;
+const REACT_TAG_RE = /\[react\s*[:：]\s*([^\]\r\n]*)\]/gi;
 const MOOD_TAG_RE = /\[mood\s*[:：]\s*([^\]\r\n]{1,20})\]/gi;
 const FOLLOWUP_TAG_RE = /\[followup\s*[:：]\s*([^\]\r\n]{1,120})\]/gi;
 // 嚴格驗證單一標準 Unicode 表情符號（可含變體選擇符或 ZWJ 組合），拒絕任意字串注入
-const SINGLE_EMOJI_RE = /^\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*$/u;
+// Node 24 的 Unicode 字串屬性包含旗幟、膚色、按鍵、ZWJ 及區域旗標序列。
+const SINGLE_EMOJI_RE = new RegExp("^\\p{RGI_Emoji}$", "v");
 
 export function isValidReactionEmoji(raw: string): boolean {
   const trimmed = raw.trim();
-  return trimmed.length > 0 && trimmed.length <= 16 && SINGLE_EMOJI_RE.test(trimmed);
+  return SINGLE_EMOJI_RE.test(trimmed) || SINGLE_EMOJI_RE.test(trimmed + "\uFE0F");
 }
 
 /** 擷取並剝除回覆中的 `[react:...]`、`[mood:...]`、`[followup:...]` 內聯標籤，絕不外露。 */
-export function parseAndStripLivenessTags(raw: string): ParsedLivenessReply {
+export function parseAndStripLivenessTags(raw: string, allowCustom?: (name: string) => boolean): ParsedLivenessReply {
   let reactionEmoji: string | undefined;
   let mood: string | undefined;
   let followup: string | undefined;
 
   let stripped = raw.replace(REACT_TAG_RE, (_m, val: string) => {
     const candidate = val.trim();
-    if (!reactionEmoji && isValidReactionEmoji(candidate)) {
-      reactionEmoji = candidate;
+    if (!reactionEmoji && isValidReactionEmoji(candidate)) reactionEmoji = candidate;
+    else if (!reactionEmoji && allowCustom) {
+      const name = candidate.replace(/^:([a-zA-Z0-9_]{2,32}):$/, "$1");
+      if (/^[a-zA-Z0-9_]{2,32}$/.test(name) && allowCustom(name)) reactionEmoji = name;
     }
     return "";
   });
@@ -486,7 +489,7 @@ function buildControlLines(
   const controls: string[] = [];
   if (opts.allowReact) {
     controls.push(
-      "表情反應（偶爾用）：只有真的覺得特別好笑、可愛、認同或驚訝時，才在開頭加 `[react:單一表情符號]`（如 `[react:😂]`、`[react:👀]`、`[react:✨]`）；大多數普通對話不要加。",
+      "表情反應（偶爾用）：只有真的覺得特別好笑、可愛、認同或驚訝時，才在開頭加 `[react:單一表情符號]`或選用本輪伺服器表情，最多一個；大多數普通對話不要加。",
     );
   }
   if (opts.allowMood !== false) {

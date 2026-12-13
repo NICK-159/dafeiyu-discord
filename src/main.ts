@@ -573,9 +573,17 @@ async function main(): Promise<void> {
     },
   });
 
+  const emojiCatalog = config.liveness.reactionsEnabled
+    ? new (await import("./discord/emoji-catalog.js")).EmojiCatalog({
+        db, idle: () => engine.isIdle(), trace: botRuntime?.traceEmoji,
+        client: config.vision.enabled ? new ChatCompletionsClient({
+          ...createAuxiliaryLlmConfig(config.llm), temperature: 0, maxOutputTokens: 650, timeoutMs: 20000,
+        }, pool.fetchImpl, usageLogger("表情辨識")) : undefined,
+      }) : undefined;
   let client: Awaited<ReturnType<typeof startDiscordBot>>;
   try {
     client = await startDiscordBot({
+      emojiCatalog,
       token: discordConfig.token,
       activityAwarenessEnabled: discordConfig.activityAwarenessEnabled,
       activityEntryPointEnabled: config.activity.enabled,
@@ -627,6 +635,7 @@ async function main(): Promise<void> {
     voice?.destroyAll();
     void ttsProvider?.close?.();
     autoMemory?.stop();
+    emojiCatalog?.close();
     db?.close();
     throw error;
   }
@@ -637,6 +646,7 @@ async function main(): Promise<void> {
   const shutdown = (signal: string): void => {
     if (shuttingDown) return;
     shuttingDown = true;
+    emojiCatalog?.close();
     console.log(`[main] 收到 ${signal}，正在關閉…`);
     void overlay?.close();
     const activityCleanup = activityServer ? activityServer.stop().catch(() => undefined) : Promise.resolve();

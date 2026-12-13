@@ -23,6 +23,7 @@ const traceResponse = z.object({ spans: z.array(z.object({
   traceId: z.string(),
   spanId: z.string().optional(), parentSpanId: z.string().nullish(), startedAt: z.unknown(),
   name: z.string(),
+  metadata: z.object({ dafeiyuPreviews: z.array(z.unknown()).optional() }).passthrough().nullish(),
   spanType: z.string(),
   entityId: z.string().nullish(),
   endedAt: z.unknown(),
@@ -61,6 +62,26 @@ async function setup(t: TestContext, full = false) {
 }
 
 for (const full of [true, false]) {
+  test("背景表情辨識獨立 Trace，拼圖與描述只在開啟內容追蹤時顯示 " + full, async t => {
+    const { turns, read } = await setup(t, full);
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+    const report = await turns.traceEmoji!(1, async preview => {
+      preview("data:image/png;base64," + png, ["fish_dead"]);
+      return { status: "success", results: [{ index: 1, description: "躺平", tags: ["無語"] }] };
+    });
+    assert.equal(report.status, "success");
+    const spans = await read(1);
+    const vision = spans.find(s => s.name === "discord.emoji-vision")!;
+    assert.ok(vision);
+    assert.equal(vision.input?.count, 1);
+    assert.equal(vision.metadata?.dafeiyuPreviews?.length, full ? 1 : undefined);
+    assert.ok(vision.output && typeof vision.output === "object");
+    assert.equal(vision.output.recognized, 1);
+    assert.equal(JSON.stringify(spans).includes("躺平"), full);
+    assert.equal(JSON.stringify(spans).includes("fish_dead"), full);
+    assert.ok(!JSON.stringify(spans).includes(png));
+  });
+
   test("Discord 反應與本輪共用 Trace，內容追蹤 " + full, async t => {
     const { turns, read } = await setup(t, full);
     const engine = new ChatEngine({ ...config, persona: "測試人設", turns, completer: {

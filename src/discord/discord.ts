@@ -30,6 +30,7 @@ import {
   parseAndStripLivenessTags,
   splitBurstMessages,
 } from "./liveness.js";
+import type { EmojiCatalog } from "./emoji-catalog.js";
 import { deliverReaction } from "./reaction.js";
 import { MemoryError } from "../memory/memory-errors.js";
 import type { MemoryStore } from "../memory/memory.js";
@@ -876,6 +877,7 @@ export interface DiscordBotOptions {
   planRag?: PlanRagFn;
   /** 圖片理解設定（共用同一文字模型；未設定或 enabled=false 時不讀取圖片）。 */
   vision?: VisionConfig;
+  emojiCatalog?: EmojiCatalog;
   /** 正式 Bot 語音控制器（未設定時不啟用語音指令與語音事件）。 */
   voice?: VoiceController | null;
   /** 雙向語音對話閉環管線（選填；提供 /stop 中止與 /voice-preview 試聽）。 */
@@ -1389,6 +1391,9 @@ async function handleMessage(
   excludeIds.add(message.id);
   if (referenced) excludeIds.add(referenced.id);
   const livenessCfg = options.liveness;
+  const custom = message.guild && livenessCfg?.reactionsEnabled
+    ? options.emojiCatalog?.candidates(message.guild, baseText + "\n" + (historyOverride?.slice(-2).map(m => m.content).join("\n") ?? ""))
+    : undefined;
   const tracker = options.livenessTracker ?? null;
   const replyContext = await buildTextReplyContext(options, {
     guildId: message.guildId,
@@ -1404,6 +1409,7 @@ async function handleMessage(
     transcriptEpoch,
     excludeIds,
     appendSections: () => [
+      { key: "本服表情", text: custom?.text },
       {
         key: "成員活動狀態",
         text:
@@ -1432,7 +1438,7 @@ async function handleMessage(
       ...(images.length > 0 ? { images } : {}),
       ...(voiceActiveNow ? { skipLive2d: true } : {}),
       onRawReply: (rawReply) => {
-        const parsed = parseAndStripLivenessTags(rawReply);
+        const parsed = parseAndStripLivenessTags(rawReply, name => !!custom?.resolve(name));
         pendingReaction = parsed.reactionEmoji;
         if (parsed.mood && tracker && livenessCfg?.moodEnabled !== false) {
           tracker.setMood(message.channelId, parsed.mood);
@@ -1443,7 +1449,7 @@ async function handleMessage(
         return parsed.text;
       },
       onFinalReply: async (text, trace) => pendingReaction
-        ? deliverReaction(message, pendingReaction, Boolean(livenessCfg?.reactionsEnabled), text, trace)
+        ? deliverReaction(message, pendingReaction, Boolean(livenessCfg?.reactionsEnabled), text, trace, 1200, custom?.resolve)
         : text,
     });
     repliedOk = true;
@@ -1564,6 +1570,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
   const intents = [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
+    ...(options.emojiCatalog ? [GatewayIntentBits.GuildExpressions] : []),
     GatewayIntentBits.MessageContent,
     ...activityIntents(options.activityAwarenessEnabled === true),
     ...(options.voice || options.onVoiceStateUpdate ? [GatewayIntentBits.GuildVoiceStates] : []),
@@ -1576,6 +1583,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
   });
 
   client.once(Events.ClientReady, (ready) => {
+    options.emojiCatalog?.connect(ready);
     const commandLabel =
       commandChannels.mode === "whitelist"
         ? `白名單（僅限 ${commandChannels.channels.size} 個頻道）`

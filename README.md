@@ -148,7 +148,7 @@ cp .env.example .env
 | `ACTIVITY_STRICT_VOICE_CHECK` | 是否限制觀看者必須正在對應語音頻道內才能加入該房推播；啟用時離開語音頻道會即時中斷舞台連線（舞台憑證到期一律中斷並自動重新驗證） | `true` |
 | `ACTIVITY_DEV_PREVIEW` | 僅供本機瀏覽器預覽用（`ACTIVITY_HOST` 必須為 loopback，只接受本機直連、不經 Tunnel 的請求，且只能看到 `dev:` 預覽房），正式對外應維持關閉 | `false` |
 | `DISCORD_BURST_REPLY` | 短篇文字回覆拆成 2～3 則短訊並搭配「正在輸入…」停頓（不拆程式碼區塊） | `true` |
-| `DISCORD_REACTIONS_ENABLED` | 允許模型偶爾對原訊息加上單一表情符號反應 | `true` |
+| `DISCORD_REACTIONS_ENABLED` | 允許模型偶爾對原訊息加一個 Unicode 或本伺服器自訂表情。與 `VISION_ENABLED` 同時開啟時，會將伺服器表情拼圖交給已設定的模型做背景辨識 | `true` |
 | `DISCORD_PRESENCE_ENABLED` | 依台灣時段自動同步 Discord 線上狀態與作息 | `true` |
 | `LIVENESS_MOOD_ENABLED` | 啟用頻道情緒慣性與心情延續 | `true` |
 | `DIARY_ENABLED` | 啟用每日頻道觀察小日記（背景閒置寫入資料庫） | `true` |
@@ -158,6 +158,12 @@ cp .env.example .env
 | `NAME_TRIGGER_COOLDOWN_MS` | 未標記名字插嘴的每頻道最小間隔（毫秒） | `45000` |
 
 環境變數優先於 `.env`。`.env` 固定從專案根目錄讀取，不受目前工作目錄影響。
+
+### Discord 自訂表情
+
+Bot 上線後會同步所在伺服器的自訂表情。視覺辨識在前景佇列閒置時開始，每批最多九個，動圖取最多三幀。描述和情境按伺服器與表情 ID 快取於主資料庫，重啟沿用。已開始的推論可能與新對話共用模型。關閉視覺後不再送出拼圖，仍可使用既有快取和名稱。
+
+每輪依近期文字選出最多五個候選，僅允許使用本伺服器當下可用的表情。Mastra Studio 的 Traces 可查看背景流程 `discord-emojis` 的 `discord.emoji-vision` 節點，另可在對話中查看 `discord.reaction`。開啟 `MASTRA_TRACE_CONTENT` 才會在追蹤中保存拼圖預覽、名稱及辨識內容。
 
 ### GPT-SoVITS 本機語音合成
 

@@ -14,11 +14,13 @@ const visible = new Set([
   SpanType.WORKFLOW_RUN, SpanType.WORKFLOW_STEP, SpanType.AGENT_RUN, SpanType.MODEL_GENERATION,
   SpanType.MODEL_STEP, SpanType.MODEL_INFERENCE, SpanType.TOOL_CALL, SpanType.PROCESSOR_RUN,
 ]);
+const emojiSpan = span => span.type === SpanType.GENERIC && span.name === "discord.emoji-vision";
+const unicodeEmoji = new RegExp("^\\p{RGI_Emoji}$", "v");
 const reactionSpan = span => span.type === SpanType.GENERIC && span.name === "discord.reaction";
 const reactionOutput = z.object({
   status: z.enum(["success", "failed", "skipped", "timeout"]),
   reason: z.enum(["missing_permissions", "missing_access", "unknown_message", "unknown_emoji",
-    "reaction_limit", "rate_limited", "disabled", "rejected", "unconfirmed"]).optional(),
+    "reaction_limit", "rate_limited", "disabled", "unavailable", "rejected", "unconfirmed"]).optional(),
   code: z.number().int().optional(), fallback: z.boolean(), ms: z.number().int().nonnegative(),
 });
 function safeSpan(span, captures) {
@@ -36,8 +38,17 @@ function safeSpan(span, captures) {
   if (reactionSpan(span)) {
     saved.output = reactionOutput.safeParse(span.output).data;
     if (captures.has(span.traceId)) saved.input = z.object({
-      emoji: z.string().max(16).regex(/^\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*$/u),
+      emoji: z.string().refine(value => unicodeEmoji.test(value) || unicodeEmoji.test(value + "\uFE0F")
+        || /^:[a-zA-Z0-9_]{2,32}:$/.test(value)),
     }).safeParse(span.input).data;
+  }
+  if (emojiSpan(span)) {
+    saved.input = z.object({ count: z.number().int().min(1).max(9) }).safeParse(span.input).data;
+    saved.output = z.object({
+      status: z.enum(["success", "partial", "failed", "deferred"]),
+      recognized: z.number().int().min(0).max(9),
+      reason: z.enum(["download", "vision", "invalid_result", "busy", "internal"]).optional(),
+    }).safeParse(span.output).data;
   }
   if (span.errorInfo) saved.errorInfo = { message: "對話中斷" };
   if (usage) {
@@ -102,6 +113,47 @@ function workflow(id, pending, captures, clean, preview) {
   }).then(round).commit();
 }
 
+// 背景批次不隸屬任何聊天。工作流程只接收數量，圖片與辨識結果由內容追蹤開關控制。
+function emojiWorkflow(pending, captures, clean, preview) {
+  const schema = z.object({ count: z.number().int().min(1).max(9) });
+  return createWorkflow({
+    id: "discord-emojis", inputSchema: schema, outputSchema: output,
+    retryConfig: { attempts: 0 }, options: { shouldPersistSnapshot: () => false },
+  }).then(createStep({
+    id: "emoji-batch", inputSchema: schema, outputSchema: output, retries: 0,
+    async execute({ runId, inputData, tracingContext }) {
+      const job = pending.get(runId);
+      const span = tracingContext?.currentSpan?.createChildSpan({
+        type: SpanType.GENERIC, name: "discord.emoji-vision", input: inputData,
+      });
+      let items, labels;
+      if (clean && span) {
+        job.traceId = span.traceId;
+        captures.set(span.traceId, {
+          attach(current, saved) {
+            if (!emojiSpan(current)) return;
+            if (labels) saved.input = { ...saved.input, labels };
+            if (items?.length) saved.metadata = { dafeiyuPreviews: items };
+            if (job.report) saved.output = { ...saved.output, results: clean(job.report.results) };
+          },
+        });
+      }
+      try {
+        job.report = await job.work((image, names) => {
+          if (!clean) return;
+          labels = clean(names.map((name, i) => ({ index: i + 1, name })));
+          items = preview?.([{ role: "user", content: [{ type: "image_url", image_url: { url: image } }] }]);
+        });
+      } catch {
+        job.report = { status: "failed", reason: "internal", results: [] };
+      } finally {
+        span?.end({ output: { status: job.report.status, reason: job.report.reason, recognized: job.report.results.length } });
+      }
+      return { completed: true };
+    },
+  })).commit();
+}
+
 /** @returns {Promise<import("../src/core/turn-runner.js").BotRuntime>} */
 export async function createBotRuntime(root, storage = openTraces(root), traceContent = false) {
   const captures = new Map();
@@ -110,7 +162,7 @@ export async function createBotRuntime(root, storage = openTraces(root), traceCo
   const pending = new Map();
   const observability = new Observability({
     configs: { local: { serviceName: "dafeiyu-discord",
-      spanFilter: span => visible.has(span.type) || timingSpan(span) || reactionSpan(span),
+      spanFilter: span => visible.has(span.type) || timingSpan(span) || reactionSpan(span) || emojiSpan(span),
       exporters: [new MastraStorageExporter({ maxBatchWaitMs: 500, customSpanFormatter: span => safeSpan(span, captures) })] } },
   });
   let mastra;
@@ -120,6 +172,7 @@ export async function createBotRuntime(root, storage = openTraces(root), traceCo
       storage, observability, logger: false,
       agents: { discord: discordAgent() },
       workflows: {
+        emojis: emojiWorkflow(pending, captures, clean, preview),
         text: workflow("discord-text", pending, captures, clean, preview),
         voice: workflow("discord-voice", pending, captures, clean, preview),
       },
@@ -129,6 +182,19 @@ export async function createBotRuntime(root, storage = openTraces(root), traceCo
     throw error;
   }
   return {
+    async traceEmoji(count, work) {
+      const run = await mastra.getWorkflow("emojis").createRun();
+      const job = { work };
+      pending.set(run.runId, job);
+      try {
+        const result = await run.start({ inputData: { count } });
+        if (result.status !== "success" || !job.report) throw Error("表情辨識流程中斷");
+        return job.report;
+      } finally {
+        pending.delete(run.runId);
+        if (job.traceId) captures.delete(job.traceId);
+      }
+    },
     async run(plan) {
       const { info } = plan;
       const run = await mastra.getWorkflow(info.source).createRun();
