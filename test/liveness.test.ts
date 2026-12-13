@@ -53,6 +53,16 @@ test("getTaipeiSchedule 與 formatElapsedGap 正確對應台灣時段與時間�
   assert.match(formatElapsedGap(now - 3 * 86400_000, now), /3 天/);
 });
 
+test("只有補話時直接當正文，保留反應與心情且不重複補送", () => {
+  const reply = "留言說「我進來是為了要出去」也太貼切，繞來繞去像在打轉";
+  const parsed = parseAndStripLivenessTags(`[followup:${reply}]`);
+  assert.equal(parsed.text, reply);
+  assert.equal(parsed.followup, undefined);
+  assert.deepEqual(parseAndStripLivenessTags(" [react:😂][mood:開心]\n[followup：真的耶] "), {
+    text: "真的耶", followup: undefined, reactionEmoji: "😂", mood: "開心",
+  });
+});
+
 test("parseAndStripLivenessTags 嚴格驗證單一 emoji 並完整剝除所有內聯標籤", () => {
   assert.equal(isValidReactionEmoji("😂"), true);
   assert.equal(isValidReactionEmoji("❤️"), true);
