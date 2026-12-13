@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 import WebSocket from "ws";
-import type { AsrProvider } from "./asr.js";
 
 let nextSpeechId = 0;
 
@@ -15,7 +14,7 @@ export interface LiveSpeech {
 const endpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 export function createLiveSpeech(
-  key: string, vocabulary: string[], timeout: number, fallback: AsrProvider,
+  key: string, vocabulary: string[], timeout: number,
   silent: (pcm: Buffer) => boolean, format?: (text: string) => string,
   url = endpoint,
 ): LiveSpeech {
@@ -83,12 +82,24 @@ export function createLiveSpeech(
       ended = true;
       if (ready) endAudio();
     });
+    connect(false);
+  }
+  function connect(retried: boolean) {
     socket = new WebSocket(url, { headers: { "x-goog-api-key": key }, handshakeTimeout: timeout });
     socket.on("error", error => {
       const status = /Unexpected server response: (\d{3})/.exec(error.message)?.[1];
       settle("", status ? "HTTP " + status : "WebSocket 連線錯誤");
     });
-    socket.on("close", code => settle(ended ? transcript : "", "WebSocket 關閉 " + code));
+    socket.on("close", code => {
+      if (done) return;
+      // 尚未送出音訊才允許重連，沿用暫存的 PCM 和原有逾時，不重送已辨識片段。
+      if (!ready && !retried && code === 1011) {
+        console.warn("[voice] #" + id + " Gemini 連線設定失敗（1011），原模型重試一次");
+        try { connect(true); } catch { settle("", "重新連線失敗"); }
+        return;
+      }
+      settle(ended ? transcript : "", "WebSocket 關閉 " + code);
+    });
     socket.on("open", () => send({ setup: {
       model: "models/gemini-transcribe-live-1",
       generationConfig: { responseModalities: ["TEXT"] },
@@ -156,11 +167,8 @@ export function createLiveSpeech(
         return format ? format(text) : text;
       }
       const stage = !ready ? "連線設定" : !ended ? "音訊轉換" : interim ? "已有暫稿" : "等待文字";
-      console.warn("[voice] #" + id + " Gemini 未取得定稿（" + reason + "｜" + stage + "），改用本機 Qwen3-ASR");
-      const fallbackStart = Date.now();
-      const local = await fallback.transcribe(pcm);
-      console.log(`[voice] #${id} Qwen3-ASR 備援耗時 ${Date.now() - fallbackStart}ms`);
-      return local;
+      console.warn("[voice] #" + id + " Gemini 未取得定稿（" + reason + "｜" + stage + "），捨棄此段");
+      return "";
     },
   };
 }

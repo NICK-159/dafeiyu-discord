@@ -325,10 +325,9 @@ export function createAsrProvider(
 ): AsrProvider | null {
   if (config.provider === "none") return null;
   if (config.provider === "gemini-live") {
-    const fallback = createAsrProvider({ ...config, provider: "sherpa-qwen3", language: "auto" }, formatText)!;
     const beginSpeech = (terms: string[] = []) => {
       const vocabulary = [...new Set([...(config.vocabulary ?? []), ...terms])].slice(0, 1000);
-      return createLiveSpeech(config.apiKey!, vocabulary, config.timeoutMs, fallback, isSilenceOrNoise, formatText);
+      return createLiveSpeech(config.apiKey!, vocabulary, config.timeoutMs, isSilenceOrNoise, formatText);
     };
     return { name: "gemini-live", beginSpeech, transcribe: pcm => beginSpeech().finish(pcm) };
   }
