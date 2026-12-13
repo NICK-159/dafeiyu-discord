@@ -35,11 +35,12 @@ export function parseLookup(raw: string): Lookup | null {
   return null;
 }
 
-export function readerServer(key: string, read: (lookup: Lookup) => Promise<unknown[]>) {
+export function readerServer(key: string, read: (lookup: Lookup) => Promise<unknown[]>,
+  build?: { version: string; installed?: () => string }) {
   if (!/^[a-zA-Z0-9_-]{32,128}$/.test(key)) throw new Error("需要設定有效的 THREADS_READER_KEY");
   const expected = Buffer.from("Bearer " + key);
   let busy = false, profileBusy = false, backgroundReads = 0;
-  return createServer(async (req, res) => {
+  const server = createServer(async (req, res) => {
     const timings: Timing[] = [];
     function reply(status: number, result: object) {
       if (timings.length) res.setHeader("X-Threads-Timing", JSON.stringify(timings));
@@ -53,7 +54,22 @@ export function readerServer(key: string, read: (lookup: Lookup) => Promise<unkn
     const auth = Buffer.from(req.headers.authorization ?? "");
     if (auth.length !== expected.length || !timingSafeEqual(auth, expected))
       return reply(401, { error: "unauthorized" });
-    if (req.url === "/threads/health") return reply(200, { service: "threads-reader" });
+    if (req.url === "/threads/health") {
+      const expectedVersion = req.headers["x-threads-expected-version"];
+      const health = { service: "threads-reader", version: build?.version };
+      // 只有已驗證的本機啟動器要求更新，且磁碟上的版本確實已改變，才自行退場。
+      if (build?.installed && expectedVersion && expectedVersion !== build.version) {
+        try {
+          if (expectedVersion !== build.installed()) return reply(409, health);
+        } catch { return reply(409, health); }
+        if (busy || profileBusy || backgroundReads) return reply(200, { ...health, updating: "busy" });
+        res.setHeader("Connection", "close");
+        reply(200, { ...health, updating: "closing" });
+        server.close();
+        return;
+      }
+      return reply(200, health);
+    }
     const lookup = parseLookup(req.url ?? "");
     if (!lookup) return reply(400, { error: "invalid_lookup" });
     if (lookup.kind === "conversation" && req.headers["x-threads-preview"] === "post") lookup.fast = true;
@@ -86,4 +102,5 @@ export function readerServer(key: string, read: (lookup: Lookup) => Promise<unkn
       if (!background) busy = false;
     }
   });
+  return server;
 }
