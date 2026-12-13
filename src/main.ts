@@ -1,3 +1,4 @@
+import { startStudio } from "./studio-start.js";
 import { openWorkingMemory, type WorkingMemory } from "./memory/working.js";
 import { createInterface } from "node:readline";
 import { ChatEngine, type PromptLayoutInfo, type TurnContextSection } from "./core/chat.js";
@@ -627,6 +628,8 @@ async function main(): Promise<void> {
     db?.close();
     throw error;
   }
+
+  if (config.mastraBot) startStudio(PROJECT_ROOT);
 
   let shuttingDown = false;
   const shutdown = (signal: string): void => {

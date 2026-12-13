@@ -1,6 +1,8 @@
 # 大肥魚 Mastra Studio
 
-Windows 在此目錄執行 `start-studio.cmd`，看到 ready 後開啟 [大肥魚聊天](http://127.0.0.1:4111/agents/dafeiyu/threads/new)。在啟動視窗按 Ctrl+C 結束。若連接埠已被另一個工作目錄占用，請以主專案 Studio 啟動畫面顯示的網址為準。
+Windows 啟動大肥魚 Bot 後，預設會一起啟動 Studio。等終端機顯示「大肥魚管理介面已就緒」，即可開啟 [執行追蹤](http://127.0.0.1:4111/traces) 或 [大肥魚聊天](http://127.0.0.1:4111/agents/dafeiyu/threads/new)。以終端機印出的實際網址為準。此介面僅監聽本機。
+
+關閉 Bot 會一起關閉這次啟動的 Studio。若已先用同目錄的 `start-studio.cmd` 單獨啟動，該視窗由你自行關閉。設定 `MASTRA_STUDIO_AUTOSTART=false` 可取消自動啟動。若連接埠被其他程式占用，啟動器會保留該程式並提示。
 
 ## 查看 Discord 主對話
 
