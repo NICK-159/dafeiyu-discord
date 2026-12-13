@@ -10,6 +10,41 @@ import { openDatabase } from "../src/memory/db.js";
 import { MemoryStore } from "../src/memory/memory.js";
 import { parseRagPlan, planRagLookup } from "../src/memory/rag.js";
 import { estimateTokens } from "../src/core/text.js";
+import { PendingQuestions } from "../src/memory/working.js";
+
+test("共用主庫升級時保留舊訊息，不猜測回覆關係，重複同步不丟失已知回覆 ID", () => {
+  const db = openDatabase(":memory:");
+  try {
+    db.exec(`CREATE TABLE channel_messages(seq INTEGER PRIMARY KEY, channel_id TEXT, message_id TEXT,
+      created_at INTEGER, author_id TEXT, speaker TEXT, content TEXT, UNIQUE(channel_id, message_id));
+      INSERT INTO channel_messages VALUES (1,'ch','100',1,'alice','甲','舊訊息')`);
+    const store = new ChannelArchiveStore(db);
+    const reply = { channelId:"ch", messageId:"101", authorId:"bot", speaker:"魚", createdAt:2, content:"是嗎？" };
+    store.upsertMany([{...reply,replyToId:"100"}]);
+    new ChannelArchiveStore(db).upsertMany([reply]);
+    assert.deepEqual(db.prepare("SELECT reply_to_id FROM channel_messages ORDER BY seq").all().map(r=>r.reply_to_id), [null,"100"]);
+  } finally { db.close(); }
+});
+
+test("Bot 提問只交給同一頻道下一位原發言者，插話、錯誤引用、逾時或另一段回覆使提問失效", () => {
+  const tracker = new PendingQuestions();
+  const text = "你現在用的顯卡是 RTX 5090 嗎？";
+  const send = () => tracker.sent("ch","a","123",100,text);
+  send();
+  assert.equal(tracker.take("other","a",101),undefined);
+  assert.deepEqual(tracker.take("ch","a",101,"123"),{text,at:100});
+  assert.equal(tracker.take("ch","a",102),undefined);
+  send();
+  assert.equal(tracker.take("ch","b",101),undefined);
+  assert.equal(tracker.take("ch","a",102),undefined);
+  send();
+  assert.equal(tracker.take("ch","a",101,"456"),undefined);
+  send();
+  assert.equal(tracker.take("ch","a",120101),undefined);
+  send();
+  tracker.sent("ch","a","124",101,"我猜你在玩 APEX！");
+  assert.equal(tracker.take("ch","a",102),undefined);
+});
 
 test("單一 SQLite DB 同時承載個人記憶與頻道歷史，支援 ±2 對話片段檢索與重疊合併", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "dafeiyu-single-db-"));

@@ -47,6 +47,54 @@ async function setup(t: TestContext, ttlDays = 0) {
   return { profiles, learn, requests, changed, advance(ms: number) { now += ms; } };
 }
 
+test("即時本人短答只複核 Bot 的單一提問，不採用推測、敏感、否定、模稜兩可或過期問答",async t=>{
+  const {profiles,requests,advance}=await setup(t);
+  let n=0;
+  const ask=async(text:string,answer:string,delay=10,only=true)=>{
+    const at=200001+n++;
+    await profiles.learn({...a,channelId,session:profiles.observe(a,channelId),id:String(700000000000000000n+BigInt(n)),
+      question:{at:at-delay,text},at,text:answer,answer:"",confirmationOnly:only});
+  };
+  const gpu="你現在用的顯卡是 RTX 5090 嗎？";
+  await ask("我猜你喜歡玩 APEX！","對啊");
+  await ask("你朋友的顯卡是 RTX 5090 嗎？","對啊");
+  await ask("你喜歡玩 APEX 還是 LoL 嗎？","是");
+  await ask("你喜歡玩什麼？","是的");
+  await ask("你喜歡玩 APEX 嗎？你喜歡吃麵嗎？","對");
+  await ask("你常用密碼管理器嗎？","是啊");
+  await ask(gpu,"不是");
+  await ask(gpu,"對啊才怪",10,false);
+  await ask(gpu,"對啊？",10,false);
+  await ask(gpu,"好像吧");
+  await ask(gpu,"對啊",120001);
+  assert.deepEqual(await profiles.view(a),{facts:[],pending:[]});
+  assert.equal(requests.length,0);
+  await ask(gpu,"對啊。");
+  await ask("你現在還在玩 APEX 嗎？","沒錯",10,false);
+  await ask("你也喜歡吃拉麵嗎？","是的");
+  await ask("你常用 Nano 嗎？","對");
+  assert.deepEqual(requests,["複核","複核","複核","複核"]);
+  assert.deepEqual((await profiles.view(a)).facts.map(f=>f.value).sort(),["APEX","RTX 5090","拉麵"]);
+  assert.deepEqual((await profiles.view(b)).facts,[]);
+  advance(30*86400000+200000);
+  assert.equal((await profiles.view(a)).facts.some(f=>f.value==="APEX"),false);
+});
+
+test("確認不能覆寫手動記憶，忘記之前的問題不能用事後短答復原",async t=>{
+  const {profiles,requests,advance}=await setup(t);
+  const ask=async(at:number)=>profiles.learn({...a,channelId,session:profiles.observe(a,channelId),
+    id:String(700000000000000000n+BigInt(at)),question:{at,text:"你現在用的顯卡是 RTX 5090 嗎？"},
+    at:at+100,text:"對啊",answer:""});
+  await profiles.manage(a,"remember","GPU","RTX 4090");
+  await ask(10002);
+  assert.equal((await profiles.view(a)).facts[0]?.value,"RTX 4090");
+  advance(30);
+  await profiles.manage(a,"forget","GPU");
+  await ask(10003);
+  assert.deepEqual(await profiles.view(a),{facts:[],pending:[]});
+  assert.deepEqual(requests,[]);
+});
+
 test("同頻道換人、相同名稱與跨伺服器隔離，原本的個人資料不殘留在快取", async t => {
   const { profiles } = await setup(t);
   await profiles.manage(a, "remember", "稱呼", "甲專用稱呼");

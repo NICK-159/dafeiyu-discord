@@ -6,6 +6,7 @@ import { fieldNames, isField, valueSchema } from "./src/profile/schema.ts";
 import { WorkingProfiles } from "./src/profile/working.ts";
 
 import { owner, valid, replayArchive, processedMessages, replayProgressLog } from "./src/profile/replay.ts";
+import { confirmation } from "./src/profile/confirmation.ts";
 export { owner, openProfileStore };
 
 export async function openProfiles(
@@ -106,6 +107,7 @@ export async function openProfiles(
     async learn(event) {
       if (closing || !options.auto || !options.channels.has(event.channelId) || !valid(event.channelId) ||
           !valid(event.id) || !Number.isSafeInteger(event.at) || !event.text || event.text.length > 400 || queued >= 32) return;
+      if (event.confirmationOnly && !confirmation(event.question, event.text, event.at)) return;
       const key = owner(event);
       // 回覆送出前可能已有人插話又換回原作者。只沿用收訊當下的對話段落。
       const channel = event.session ?? randomUUID();
@@ -114,7 +116,8 @@ export async function openProfiles(
       const job = tail.then(async () => {
         for (let attempt = 0; !closing && !options.isIdle() && attempt < 50; attempt++) await wait(100);
         if (closing || !options.isIdle()) return;
-        const result = await profiles.turn(key, { id: event.id, text: event.text, at: event.at, channel, auto: true });
+        const result = await profiles.turn(key, { id: event.id, text: event.text, at: event.at, channel,
+          auto: true, question: event.question });
         mark?.(event.channelId, event.id);
         if (result.status === "saved") options.changed(event);
         if (event.answer && !closing && result.status !== "stale") await profiles.turn(key, {

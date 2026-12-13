@@ -5,6 +5,7 @@ import { instructions, skip, supported, isStale, validate, type Changes } from "
 import { contextFor, directUpdate, needsReview, type Review } from "./update.ts";
 import { followup, incomplete, shortAnswer, type Message } from "./dialogue.ts";
 import { decideMemory, usable } from "./evidence.ts";
+import type { Confirmation } from "./confirmation.ts";
 
 const operation=z.enum(["ADD","UPDATE","MOVE","REMOVE","KEEP","PENDING","IGNORE"]);
 export type Decision={op:z.infer<typeof operation>;field?:Field};
@@ -67,6 +68,9 @@ function replaceAllowed(field:Field,text:string,value:string) {
 const systems=/^(?:Windows(?: [0-9]+)?|macOS|Linux|Ubuntu|Fedora|Debian|Arch Linux|FreeBSD|Android|iOS|ChromeOS|Mint|openSUSE|Manjaro|Pop!_OS|Kubuntu|Zorin OS)$/i;
 function verifiedShort(field:Field,text:string,value:string) {
   if (!same(text.replace(/(?:啊|啦|喔|吧|呀|了)?[!！。]?$/,"").trim(),value)) return false;
+  return equipmentValue(field,value);
+}
+function equipmentValue(field:Field,value:string) {
   if (field==="GPU") return /^(?:(?:NVIDIA|AMD)\s+)?(?:RTX|GTX|RX|Arc)?\s*[A-Z]?\d{3,4}(?:\s*(?:Ti|SUPER|XT|XTX|S)){0,2}$/i.test(value);
   if (field==="CPU") return /^(?:(?:AMD|Intel)\s+)?(?:(?:Core\s+)?i[3579]-|Ryzen\s+[3579]\s+)?\d{4,5}(?:X3D|X|KF|K|F|HX|H)?$/i.test(value);
   if (field==="RAM") return /^\d{1,4}\s*[gt]b?$/i.test(value);
@@ -75,9 +79,16 @@ function verifiedShort(field:Field,text:string,value:string) {
 }
 
 export async function decide(client:ChatCompleter,text:string,profile:Profile,id:string,at:number,
-  changes:Changes,review:Review[],recent:Message[]=[],automatic?:{ttlDays:number}):Promise<Decision[]> {
+  changes:Changes,review:Review[],recent:Message[]=[],automatic?:{ttlDays:number; confirmed?:Confirmation}):Promise<Decision[]> {
   const ignored:Decision[]=[{op:"IGNORE"}];
   if ((automatic ? !usable(text) : skip(text)) || nonFact.test(text) || incomplete(text)) return ignored;
+  if (automatic?.confirmed) {
+    const {question,field,value}=automatic.confirmed;
+    if (question.at<=Math.max(-1,...changes.values()) || isStale(profile,changes,field,question.at) ||
+        (fields[field].limit===1 && profile[field]?.some(e=>e.source==="manual")) ||
+        (["CPU","GPU","RAM","作業系統"].includes(field) && !equipmentValue(field,value))) return ignored;
+    return decideMemory(client,text,profile,id,at,changes,review,[],automatic.ttlDays,undefined,automatic.confirmed);
+  }
   const answer=shortAnswer(text)?followup(recent):undefined;
   if (shortAnswer(text) && !answer && /^(?:RTX|GTX|RX)?\s*\d{3,5}(?:\s*Ti)?[啊喔啦。!！]?$/i.test(text)) return ignored;
   if (!automatic && !answer && shortAnswer(text) && !/玩|養|研究|主系統|興趣|用的|作業系統|顯卡|CPU|GPU|RAM/i.test(text)) return ignored;

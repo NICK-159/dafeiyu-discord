@@ -150,6 +150,41 @@ test("重播按原發言順序，排除 Bot、敏感內容、指令與其他頻�
   } finally { await reopened.close(); }
 });
 
+test("倒序補讀只複核同頻道且由原作者確認的 Bot 問題，記憶來源和進度均指向本人的短答",async t=>{
+  const {root,db,archive,message}=setup(t);
+  const q="你現在用的顯卡是 RTX 5090 嗎？";
+  const ask=(n:number,replyTo=1)=>({...message(n,q,bot),replyToId:id(replyTo)});
+  archive.upsertMany([
+    message(1,"聊聊電腦吧"),ask(2),{...message(3,"對啊"),replyToId:id(2)},
+    ask(4),message(5,"是的",second),
+    ask(6),message(7,"路過",second),message(8,"對啊"),
+    ask(9),{...message(10,"對啊"),replyToId:id(1)},
+    message(11,q,bot),message(12,"對啊"),
+    ask(13),message(14,"不是"),ask(15),message(16,"嗯",userId,second),
+    {...message(17,q,second),replyToId:id(1)},message(18,"沒錯"),
+    ask(19),{...message(20,"是"),createdAt:121020},
+  ].reverse());
+  const store=await openProfileStore(root,db);
+  const requests:unknown[]=[];
+  try {
+    const profiles=new WorkingProfiles(store,{async complete(messages){
+      requests.push(JSON.parse(String(messages[1]!.content)));
+      return '{"accept":[0]}';
+    }},()=>2000,"discord");
+    const run=()=>replayArchive(db,channels,bot,{profiles,guilds});
+    assert.equal((await replayArchive(db,channels,bot)).candidates,1);
+    assert.deepEqual(await run(),{candidates:1,processed:1,stale:0,saved:1});
+    const item=(await profiles.read(account)).profile.GPU?.[0];
+    assert.equal(item?.value,"RTX 5090");
+    assert.equal(item?.messageId,id(3));
+    assert.equal(item?.updatedAt,1003);
+    assert.equal((await run()).stale,1);
+    assert.deepEqual(requests,[{chat:[{speaker:"Bot",text:q},{speaker:"A",text:"對啊"}],
+      candidates:[{id:0,field:"GPU",value:"RTX 5090"}]}]);
+    assert.deepEqual(db.prepare("SELECT message_id FROM working_memory_processed").all().map(m=>m.message_id),[id(3)]);
+  } finally {await store.close();}
+});
+
 test("只信任正式 Bot 回傳的伺服器對照，不接受私訊或頻道錯置", async () => {
   const verify = (isBot:boolean,record:unknown) => verifyChannels(channels, async route =>
     route==="/users/@me" ? {id:bot,bot:isBot} : record);
@@ -251,6 +286,34 @@ test("模擬 Discord 頻道同步會自動整理歷史，缺少讀取權限的�
       memoryChannels:allowed,workingMemory:profiles,archiveStore:archive,
     },2000);
     assert.deepEqual((await profiles.view({guildId,userId})).facts.map(f=>f.value),["游泳"]);
+  } finally { await profiles.close(); }
+});
+
+test("模擬 Discord 同步保留 Bot 的回覆關係，未標記 Bot 的本人短答也能接續", async t => {
+  const {root,db,archive}=setup(t);
+  const profiles=await openProfiles(root,{
+    channels,auto:true,ttlDays:0,database:db,replayEnabled:true,client,isIdle:()=>true,changed:()=>{},
+  },()=>2000);
+  const entries = ["來聊聊電腦吧","你的顯卡是 RTX 5090，對嗎？","對啊"].map((content,i)=>({
+    id:id(i+1),channelId:channel,createdTimestamp:1000+i,content,system:false,webhookId:null,
+    author:{id:i===1?bot:userId,bot:i===1,displayName:"測試"},
+    reference:i===1?{channelId:channel,messageId:id(1)}:null,
+    channel:{isDMBased:()=>false},
+  }));
+  let fetched=false;
+  const discord={channels:{fetch:async()=>({
+    name:"測試",guild:{id:guildId,members:{me:{roles:{}}}},
+    isTextBased:()=>true,permissionsFor:()=>({has:()=>true}),
+    messages:{fetch:async()=>{
+      if (fetched) return new Map();
+      fetched=true;
+      return new Map(entries.reverse().map(item=>[item.id,item]));
+    }},
+  })}} as unknown as Client;
+  try {
+    await syncMemoryChannels(discord,bot,{memoryChannels:channels,workingMemory:profiles,archiveStore:archive},2000);
+    assert.equal(archive.count(channel),3);
+    assert.deepEqual((await profiles.view({guildId,userId})).facts.map(f=>f.value),["RTX 5090"]);
   } finally { await profiles.close(); }
 });
 

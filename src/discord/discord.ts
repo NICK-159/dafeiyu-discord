@@ -1,4 +1,4 @@
-import { workingFacts, type WorkingMemory } from "../memory/working.js";
+import { PendingQuestions, workingFacts, type WorkingMemory } from "../memory/working.js";
 import {
   ActivityType,
   Client,
@@ -927,6 +927,7 @@ function toArchivedMessage(
   return {
     channelId: item.channelId,
     messageId: item.id,
+    replyToId: item.reference?.channelId === item.channelId ? item.reference.messageId : undefined,
     createdAt: item.createdTimestamp,
     authorId: item.author.id,
     speaker: item.member?.displayName ?? item.author.displayName,
@@ -1170,11 +1171,15 @@ async function handleMessage(
   recentIds: RecentIdSet,
   cooldown: UserCooldown,
   resetTimestamps: Map<string, number>,
+  questions: PendingQuestions,
 ): Promise<void> {
   const botRoleId = message.guild?.members.me?.roles.botRole?.id;
   const isMemoryChannel = options.memoryChannels.has(message.channelId);
   const memorySession = isMemoryChannel && message.guildId && !message.author.bot && !message.system && message.webhookId === null
     ? options.workingMemory?.observe({ guildId: message.guildId, userId: message.author.id }, message.channelId)
+    : undefined;
+  const question = memorySession
+    ? questions.take(message.channelId, message.author.id, message.createdTimestamp, message.reference?.messageId)
     : undefined;
 
   // 記憶頻道內的新訊息即時寫入歷史資料庫（包含未標記大肥魚的聊天與大肥魚自己的回覆）。
@@ -1225,7 +1230,17 @@ async function handleMessage(
       return options.livenessTracker ? options.livenessTracker.allowNameTrigger(message.channelId) : true;
     },
   });
-  if (!allowed) {
+  if (allowed && !recentIds.markIfNew(message.id)) return;
+  if (!allowed || !cooldown.allow(message.author.id)) {
+    // 未標記或仍在回覆冷卻時，只在背景判斷明確確認，不主動發送訊息。
+    if (question && message.guildId && options.workingMemory) {
+      void options.workingMemory.learn({
+        guildId: message.guildId, userId: message.author.id, channelId: message.channelId,
+        id: message.id, at: message.createdTimestamp, text: stripBotMention(message.content, botId, botRoleId), answer: "",
+        question, session: memorySession, confirmationOnly: true,
+      }).catch(() => console.warn("[memory] 略過無效的確認事件"));
+    }
+    if (allowed) return;
     // 若大肥魚正在同伺服器語音房中、且成員直接把圖片貼進大肥魚看得到且可運作的文字頻道（未 @ 大肥魚），
     // 先快取至純記憶體橋接器，讓成員可立刻開麥克風直接問「剛貼的那張圖」。
     if (
@@ -1258,9 +1273,6 @@ async function handleMessage(
     }
     return;
   }
-  if (!recentIds.markIfNew(message.id)) return;
-  if (!cooldown.allow(message.author.id)) return;
-
   const channel = message.channel;
   if (!channel.isSendable()) return;
 
@@ -1474,7 +1486,11 @@ async function handleMessage(
     const id = (sent as { id?: unknown } | null | undefined)?.id;
     if (typeof id === "string") options.replier.noteOwnMessages?.(message.channelId, [id], message.id);
   };
-  noteOwnMessage(await message.reply({ content: first, allowedMentions: NO_PINGS }));
+  const sent = await message.reply({ content: first, allowedMentions: NO_PINGS });
+  noteOwnMessage(sent);
+  if (memorySession && repliedOk) {
+    questions.sent(message.channelId, message.author.id, sent.id, sent.createdTimestamp, rest.length ? "" : first);
+  }
   for (const chunk of rest) {
     if (livenessCfg?.burstReply) {
       channel.sendTyping().catch(() => undefined);
@@ -1507,7 +1523,7 @@ async function handleMessage(
       !message.author.bot && !message.system && message.webhookId === null) {
     void options.workingMemory.learn({
       guildId: message.guildId, userId: message.author.id, channelId: message.channelId,
-      id: message.id, at: message.createdTimestamp, text: rawBaseText, answer, session: memorySession,
+      id: message.id, at: message.createdTimestamp, text: rawBaseText, answer, session: memorySession, question,
     }).catch(() => console.warn("[memory] 略過無效的成員事件"));
   } else if (repliedOk && isMemoryChannel && options.autoMemory && message.guildId) {
     void options.autoMemory.schedule(
@@ -1536,6 +1552,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
 
   const historyBefore = Date.now();
   const recentIds = new RecentIdSet();
+  const questions = new PendingQuestions();
   const cooldown = new UserCooldown(options.userCooldownMs ?? DEFAULT_USER_COOLDOWN_MS);
   const resetTimestamps = new Map<string, number>();
   const slashCommands = [
@@ -1664,7 +1681,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
   client.on(Events.MessageCreate, (message) => {
     const botId = client.user?.id;
     if (!botId) return;
-    handleMessage(message, botId, options, recentIds, cooldown, resetTimestamps).catch((error: unknown) => {
+    handleMessage(message, botId, options, recentIds, cooldown, resetTimestamps, questions).catch((error: unknown) => {
       console.error("[discord] 處理訊息失敗：", error instanceof Error ? error.message : error);
     });
   });

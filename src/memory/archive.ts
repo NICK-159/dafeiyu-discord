@@ -6,6 +6,7 @@ import { estimateTokens } from "../core/text.js";
 export interface ArchivedMessage {
   channelId: string;
   messageId: string;
+  replyToId?: string;
   createdAt: number;
   authorId: string;
   speaker: string;
@@ -231,6 +232,7 @@ export class ChannelArchiveStore {
           seq INTEGER PRIMARY KEY AUTOINCREMENT,
           channel_id TEXT NOT NULL,
           message_id TEXT NOT NULL,
+          reply_to_id TEXT,
           created_at INTEGER NOT NULL,
           author_id TEXT NOT NULL,
           speaker TEXT NOT NULL,
@@ -279,6 +281,10 @@ export class ChannelArchiveStore {
           PRIMARY KEY (channel_id, author_id)
         );
       `);
+      // 舊封存缺少 Discord 回覆關係，不能由相鄰順序推測收件人。
+      if (!this.db.prepare("PRAGMA table_info(channel_messages)").all().some(c => c.name === "reply_to_id")) {
+        this.db.exec("ALTER TABLE channel_messages ADD COLUMN reply_to_id TEXT");
+      }
     } catch (error) {
       if (this.ownsDb) this.db.close();
       throw error;
@@ -288,9 +294,10 @@ export class ChannelArchiveStore {
   upsertMany(messages: readonly ArchivedMessage[]): number {
     if (messages.length === 0) return 0;
     const stmt = this.db.prepare(`
-      INSERT INTO channel_messages (channel_id, message_id, created_at, author_id, speaker, content)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO channel_messages (channel_id, message_id, created_at, author_id, speaker, content, reply_to_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (channel_id, message_id) DO UPDATE SET
+        reply_to_id = COALESCE(excluded.reply_to_id, channel_messages.reply_to_id),
         speaker = excluded.speaker,
         content = excluded.content
     `);
@@ -307,6 +314,7 @@ export class ChannelArchiveStore {
           msg.authorId,
           cleanSpeaker(msg.speaker),
           content,
+          msg.replyToId ?? null,
         );
         count += 1;
       }

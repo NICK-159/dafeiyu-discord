@@ -4,6 +4,7 @@ import type { Member } from "../../../src/memory/working.js";
 import type { WorkingProfiles } from "./working.ts";
 import { skip } from "./extract.ts";
 import { hasMemoryCue } from "./evidence.ts";
+import { affirmative, confirmation } from "./confirmation.ts";
 
 export function valid(id: string) { return /^\d{17,20}$/.test(id); }
 export function owner(member: Member) {
@@ -73,6 +74,33 @@ export function candidateText(content: unknown) {
   if (/^(?:我(?!們)|(?:以後|請|可以)?叫我|(?:請)?用.{1,12}回[覆答]我)/u.test(text) && !skip(text)) return text;
 }
 
+// 短答只查看同頻道前一則，並透過 Bot 的 Discord 回覆 ID 查證原發言者。
+// 由後往前回填的封存不能以 seq 判斷相鄰。舊資料庫的唯讀預覽也不能執行遷移。
+function replayCandidate(db: DatabaseSync, botId: string) {
+  const linked = db.prepare("PRAGMA table_info(channel_messages)").all().some(c => c.name === "reply_to_id");
+  const previous = linked ? db.prepare(`
+    SELECT q.content, q.created_at
+    FROM channel_messages a
+    JOIN channel_messages q ON q.channel_id=a.channel_id AND q.message_id=(
+      SELECT m.message_id FROM channel_messages m
+      WHERE m.channel_id=a.channel_id AND m.created_at BETWEEN a.created_at-120000 AND a.created_at
+        AND (length(m.message_id),m.message_id)<(length(a.message_id),a.message_id)
+      ORDER BY m.created_at DESC, length(m.message_id) DESC, m.message_id DESC LIMIT 1)
+    JOIN channel_messages origin ON origin.channel_id=q.channel_id AND origin.message_id=q.reply_to_id
+    WHERE a.seq=? AND q.author_id=? AND origin.author_id=a.author_id
+      AND (length(origin.message_id),origin.message_id)<(length(q.message_id),q.message_id)
+      AND (a.reply_to_id IS NULL OR a.reply_to_id=q.message_id)`) : undefined;
+  return (row: Record<string,unknown>) => {
+    const text = candidateText(row.content);
+    if (text) return { text, question: undefined };
+    if (!previous || typeof row.content !== "string" || !affirmative(row.content)) return;
+    const q = previous.get(Number(row.seq), botId);
+    if (!q || typeof q.content !== "string") return;
+    const question = { text:q.content, at:Number(q.created_at) };
+    if (confirmation(question,row.content,Number(row.created_at))) return { text:row.content.trim(), question };
+  };
+}
+
 export async function replayArchive(
   db: DatabaseSync, channels: ReadonlySet<string>, botId: string, verified?: Verified,
   onProgress?: (progress: Progress) => void,
@@ -92,6 +120,7 @@ export async function replayArchive(
   const ids = [...channels];
   // 先統計本輪符合條件的訊息，只保留待處理的封存序號，不讓整批聊天原文常駐記憶體。
   const pending: number[] = [];
+  const candidate = replayCandidate(db,botId);
   const page = db.prepare(`
     SELECT seq, message_id, created_at, author_id, content
       ${hasMarks ? ", EXISTS(SELECT 1 FROM working_memory_processed p WHERE p.channel_id=m.channel_id AND p.message_id=m.message_id) AS done" : ""}
@@ -112,7 +141,7 @@ export async function replayArchive(
       const at = Number(row.created_at);
       if (!valid(after) || !valid(String(row.author_id)) ||
           !Number.isSafeInteger(at) || at <= 0 || at > now || typeof row.content !== "string") continue;
-      if (!candidateText(row.content)) continue;
+      if (!candidate(row)) continue;
       stats.candidates++;
       if (row.done) stats.stale++;
       else if (verified) pending.push(Number(row.seq));
@@ -125,15 +154,15 @@ export async function replayArchive(
   report(!pending.length);
   if (!verified || !mark || !pending.length) return stats;
 
-  const read = db.prepare(`SELECT channel_id, message_id, author_id, created_at, content,
+  const read = db.prepare(`SELECT seq, channel_id, message_id, author_id, created_at, content,
     EXISTS(SELECT 1 FROM working_memory_processed p WHERE p.channel_id=m.channel_id AND p.message_id=m.message_id) AS done
     FROM channel_messages m WHERE seq=?`);
   try {
     for (const seq of pending) {
       if (verified.stopped?.()) break;
       const row = read.get(seq);
-      const text = candidateText(row?.content);
-      if (!row || !text || row.done) {
+      const match = row && candidate(row);
+      if (!row || !match || row.done) {
         // 排隊期間可能已完成、被刪除或編輯成不再符合條件的內容。
         stats.stale++;
         report(false);
@@ -141,7 +170,7 @@ export async function replayArchive(
       }
       const channel = String(row.channel_id);
       const member = { guildId: verified.guilds.get(channel)!, userId: String(row.author_id) };
-      const turn = { id: String(row.message_id), at: Number(row.created_at), text, channel, auto: true, replay: true };
+      const turn = { id: String(row.message_id), at: Number(row.created_at), ...match, channel, auto: true, replay: true };
       const status = verified.process ? await verified.process(member, turn)
         : (await verified.profiles.turn(owner(member), turn)).status;
       if (status === "interrupted") break;

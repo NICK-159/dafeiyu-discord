@@ -7,6 +7,27 @@ import type { ReplyContext } from "../core/chat.js";
 import type { MemoryFact } from "./memory.js";
 
 export interface Member { guildId: string; userId: string }
+export interface BotQuestion { text: string; at: number }
+
+// 每個頻道只接續大肥魚剛送出的單一回覆。插話、回覆另一則訊息或逾時都會消耗這次機會。
+export class PendingQuestions {
+  private readonly pending = new Map<string, BotQuestion & { id: string; userId: string }>();
+
+  sent(channelId: string, userId: string, id: string, at: number, content: string) {
+    this.pending.delete(channelId);
+    const text = content.trim();
+    if (text.length <= 240 && /[?？]$/u.test(text)) this.pending.set(channelId, { id, userId, at, text });
+  }
+
+  take(channelId: string, userId: string, at: number, replyToId?: string): BotQuestion | undefined {
+    const last = this.pending.get(channelId);
+    this.pending.delete(channelId);
+    if (!last || last.userId !== userId || (replyToId && last.id !== replyToId) ||
+        at < last.at || at - last.at > 120_000) return;
+    return { at: last.at, text: last.text };
+  }
+}
+
 export interface Observation extends Member {
   channelId: string;
   session: string | undefined;
@@ -14,6 +35,8 @@ export interface Observation extends Member {
   at: number;
   text: string;
   answer: string;
+  question?: BotQuestion;
+  confirmationOnly?: boolean;
 }
 export interface ProfileView {
   facts: MemoryFact[];
