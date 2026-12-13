@@ -33,10 +33,17 @@ export function traceGallery(jsx, span) {
     dialog.showModal();
   }
   let photos = 0;
-  return jsx("section", {
+  const jump = jsx("button", {
+    type: "button", title: "回到輸入預覽",
+    style: { position: "sticky", top: 0, zIndex: 3, justifySelf: "start", cursor: "pointer",
+      color: "CanvasText", background: "Canvas", border: "1px solid #8886",
+      fontSize: 12, borderRadius: 16, padding: "4px 10px", boxShadow: "0 2px 6px #0002" },
+    onClick: event => event.currentTarget.parentElement.parentElement.scrollTo({ top: 0 }),
+    children: "↑ 回到預覽 · " + images.length + " 張",
+  }, "preview-jump");
+  return [jump, jsx("section", {
     "aria-label": "輸入預覽", style: { minWidth: 0, marginBottom: 10 },
     children: [
-      jsx("div", { style: { fontSize: 12, marginBottom: 8, opacity: .85 }, children: "輸入預覽 · " + images.length + " 張" }, "heading"),
       jsx("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(128px, 100%), 1fr))", gap: 8 },
         children: images.map(item => {
           const video = item.kind === "frames";
@@ -71,5 +78,5 @@ export function traceGallery(jsx, span) {
         }),
       }, "grid"),
     ],
-  }, "dafeiyu-" + span.spanId);
+  }, "dafeiyu-" + span.spanId)];
 }

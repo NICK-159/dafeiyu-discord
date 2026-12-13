@@ -101,3 +101,23 @@ test("原文直接嵌入的影片可抽格，不取留言影片，也不在純�
     assert.equal(rows[1]?.text, "留言");
   }
 });
+
+test("混合輪播同時取得原圖和第一部影片，優先順序不受後續影片解析度影響", async () => {
+  const first = "https://v.fbcdn.net/first.mp4";
+  const second = "https://v.fbcdn.net/second.mp4";
+  const post = { pk: "1", code: "mixed", user: { username: "a" }, caption: { text: "測試" }, media_type: 8,
+    text_post_app_info: { direct_reply_count: 0 },
+    carousel_media: [
+      { media_type: 1, image_versions2: { candidates: [{ width: 640, height: 640, url: "https://a.fbcdn.net/photo" }] } },
+      { media_type: 2, video_versions: [{ url: first, width: 908 }] },
+      { media_type: 2, video_versions: [{ url: second, width: 320 }] },
+    ] };
+  const rows = await readPublicPost("a", "mixed", true, {
+    request: async url => String(url).endsWith("/photo")
+      ? new Response(new Uint8Array([255,216,255,0,0,0,0,0,0,0,0,0]))
+      : new Response('<script type="application/json">' + JSON.stringify(post) + "</script>", { headers: { "Content-Type": "text/html" } }),
+    render: async urls => { assert.equal(urls[0], first); return "frames"; },
+  });
+  assert.ok("album" in rows[0]!);
+  assert.ok("storyboard" in rows[0]!);
+});

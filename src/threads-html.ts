@@ -1,5 +1,5 @@
 import { timed } from "./threads-timing.js";
-import { renderVideoUrls } from "./threads-video.js";
+import { renderVideoUrls, videoUrls } from "./threads-video.js";
 import { idPattern, userPattern } from "./tools/threads-reader.js";
 
 import { downloadAlbum, type PhotoMedia } from "./threads-images.js";
@@ -125,11 +125,7 @@ export async function readPublicPost(author: string, code: string, preview: bool
           root = m;
           if (preview && !onlyRoot) album ??= downloadAlbum(m, request);
           if (!preview || onlyRoot || frames) return;
-          // 只取原文及它直接嵌入的媒體，不掃描留言、推薦貼文或外部連結。
-          const versions = [m, m.text_post_app_info?.linked_inline_media]
-            .flatMap(item => Array.isArray(item?.video_versions) ? item.video_versions : []);
-          const urls = versions.filter(v => typeof v?.url === "string")
-            .sort((a, b) => (a.width ?? 0) - (b.width ?? 0)).map(v => v.url!);
+          const urls = videoUrls(m);
           if (urls.length) frames = render(urls).catch(() => undefined);
         });
         pending = pending.slice(end + 9);
