@@ -77,3 +77,45 @@ test("觸及敏感資料時中止呼叫模型",async()=>{
   await assert.rejects(evaluateD([line("我的密碼")],{async complete(){ calls++;return "[]"; }},0));
   assert.equal(calls,0);
 });
+
+test("只接受單一 JSON 區塊，格式錯誤最多再試一次",async()=>{
+  let calls=0;
+  const responses=[
+    "無法判斷",
+    "\x60\x60\x60json\n"+JSON.stringify([ram])+"\n\x60\x60\x60\n補充說明",
+    '{"accept":[0],"pending":[]}',
+  ];
+  const r=await evaluateD([line("我的電腦32GB")],{async complete(){return responses[calls++]!;}},0);
+  assert.equal(calls,3);
+  assert.equal(r.profiles.get("A")?.RAM?.[0]?.value,"32GB");
+  calls=0;
+  await assert.rejects(evaluateD([line("我有電腦")],{async complete(){
+    calls++;
+    return "\x60\x60\x60json\n[]\n\x60\x60\x60\n\x60\x60\x60json\n[]\n\x60\x60\x60";
+  }},0));
+  assert.equal(calls,2);
+});
+
+test("提及本人不等於本人持有，跨越過長停頓的片語不合併",async()=>{
+  const mention=await evaluateD([line("電腦32GB別跟我說不夠")],model([ram]),0);
+  assert.equal(mention.profiles.size,0);
+  const pause=await evaluateD([line("我的電腦"),line("32GB","A",121001)],
+    model([{...ram,line:1,context:[0]}]),0);
+  assert.equal(pause.profiles.size,0);
+});
+
+test("飲食限制必須保留本人否定，不得拆成正面喜好",async()=>{
+  const food={line:0,field:"飲食偏好",value:"牛奶"};
+  const r=await evaluateD([line("我不喝牛奶")],model([food]),0);
+  assert.deepEqual(r.profiles.get("A")?.飲食偏好?.map(e=>e.value),["不喝牛奶"]);
+  const split=await evaluateD([line("牛奶和豆漿我都不能喝")],model([food,{...food,value:"豆漿"}]),0);
+  assert.equal(split.profiles.size,0);
+  const meal=await evaluateD([line("我今天不喝牛奶")],model([food]),0);
+  assert.equal(meal.profiles.size,0);
+});
+
+test("沒有本人支持的其他人飲食限制不能補進個人檔案",async()=>{
+  const r=await evaluateD([line("我常去早餐店"),line("不喝牛奶","B")],
+    model([{line:1,context:[0],field:"飲食偏好",value:"不喝牛奶"}]),0);
+  assert.equal(r.profiles.size,0);
+});

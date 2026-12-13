@@ -14,7 +14,8 @@ import type { ChatCompleter } from "../../src/core/llm.js";
 const file=(name:string)=>resolve(directory,"..",name);
 
 async function compare() {
-  const holdout=process.argv.includes("--holdout");
+  const regression=process.argv.includes("--regression");
+  const holdout=regression || process.argv.includes("--holdout");
   const baseline=readFileSync(file("archive-labels.json"),"utf8");
   const input=holdout?readFileSync(file("archive-holdout.json"),"utf8"):baseline;
   const {before,rows}=packet.parse(JSON.parse(input));
@@ -23,7 +24,7 @@ async function compare() {
     const used=new Set(prior.rows.map(r=>r.digest));
     if (prior.before!==before || rows.some(r=>used.has(r.digest))) throw new Error("兩批樣本重疊或基準時間不同");
   }
-  const plans:Plan[]=holdout?["A","D"]:process.argv.includes("--development")?["D"]:["A","B","C"];
+  const plans:Plan[]=regression?["D"]:holdout?["A","D"]:process.argv.includes("--development")?["D"]:["A","B","C"];
   const pools=new Map(archive(before).map(lines=>[digest(lines),lines]));
   let active=0;
   let filtered=0;
@@ -94,7 +95,7 @@ async function compare() {
   }
   const report={hash:createHash("sha256").update(input).digest("hex"),samples:samples.length,
     active,filtered,messages:samples.reduce((n,s)=>n+s.lines.length,0),excluded:excluded.size,summary};
-  const prefix=holdout?"holdout-ad-":plans.length===1?"development-d-":"archive-results-";
+  const prefix=regression?"regression-d-":holdout?"holdout-ad-":plans.length===1?"development-d-":"archive-results-";
   writeFileSync(file(prefix+Date.now()+".json"),JSON.stringify({...report,results}),{flag:"wx"});
   console.log(JSON.stringify(report));
   if (excluded.size) process.exitCode=1;
