@@ -13,6 +13,7 @@ import { parse } from "dotenv";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { openTraces, studioStorage } from "../../trace-storage.mjs";
 import { Mastra } from "@mastra/core";
+import { startTrends } from "../../../src/threads-trends.js";
 import { ensureLocalReader } from "../../../src/threads-start.js";
 import { FishAgent, threadsIntegration } from "../threads.js";
 import { createTool } from "@mastra/core/tools";
@@ -85,11 +86,15 @@ const previewProcessor = {
     setTimeout(() => pending.delete(key), 300_000).unref();
   },
 };
+const trends = startTrends(checkout, threads?.config, {
+  enabled: localEnv.THREADS_TRENDS_ENABLED ?? env.THREADS_TRENDS_ENABLED,
+});
+const baseInstructions = readFileSync(resolve(root, env.PERSONA_PATH || "personas/dafeiyu.md"), "utf8") +
+  "\n這裡是本機測試室，使用繁體中文。需要知道當前時間時使用時間工具，不宣稱已連線 Discord。";
 const fish = new FishAgent({
   id: "dafeiyu",
   name: "大肥魚",
-  instructions: readFileSync(resolve(root, env.PERSONA_PATH || "personas/dafeiyu.md"), "utf8") +
-    "\n這裡是本機測試室，使用繁體中文。需要知道當前時間時使用時間工具，不宣稱已連線 Discord。",
+  instructions: () => [baseInstructions, trends?.prompt()].filter(Boolean).join("\n\n"),
   model: strata.chatModel("dafeiyu-strata"),
   tools: () => ({ clock, ...threads?.tools() }),
   defaultOptions: threads?.defaultOptions,

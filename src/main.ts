@@ -122,7 +122,12 @@ async function main(): Promise<void> {
       console.warn("[mastra] 初始化失敗，沿用原對話流程。請檢查 studio 相依套件和本機資料目錄");
     }
   }
+  const trends = cliMode || !config.tools.reader ? undefined :
+    (await import("./threads-trends.js")).startTrends(PROJECT_ROOT, config.tools.reader, {
+      enabled: process.env.THREADS_TRENDS_ENABLED,
+    });
   const engine = new ChatEngine({
+    getSystemPromptTail: trends?.prompt,
     turns: botRuntime,
     persona,
     completer,
@@ -635,6 +640,7 @@ async function main(): Promise<void> {
     voice?.destroyAll();
     void ttsProvider?.close?.();
     autoMemory?.stop();
+    trends?.close();
     emojiCatalog?.close();
     db?.close();
     throw error;
@@ -646,6 +652,7 @@ async function main(): Promise<void> {
   const shutdown = (signal: string): void => {
     if (shuttingDown) return;
     shuttingDown = true;
+    trends?.close();
     emojiCatalog?.close();
     console.log(`[main] 收到 ${signal}，正在關閉…`);
     void overlay?.close();

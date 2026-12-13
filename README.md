@@ -320,6 +320,8 @@ Discord 文字對話的模型歷史會將同一帳號連續發出的訊息以換
 
 在專案的本機 `.env` 設定 `THREADS_READER_URL=http://127.0.0.1:8787` 和 `THREADS_READER_KEY`。請用密碼管理員產生 64 位隨機英數字作為金鑰，避免提交或分享。設定讀取服務後，搜尋優先使用此服務。停用 `TOOLS_ENABLED` 會停用所有模型工具。
 
+啟用 Reader 時，Bot 與 Mastra Studio 共用 `data/threads-trends.sqlite`。首次啟動會在背景讀取 Threads 搜尋頁，之後每 60 分鐘加上隨機 0～15 分鐘更新一次。系統提示在預算允許時附上最多 6 個話題名稱，僅供相關對話參考。更新不會發文，也不會主動傳送 Discord 訊息。Reader 忙碌時 1 分鐘後重試，其他失敗 10 分鐘後重試。超過 2 小時的舊資料不再使用。設定 `THREADS_TRENDS_ENABLED=false` 可單獨停用背景更新與注入。
+
 首次安裝請執行 `npm ci`、`npm run threads:setup` 和 `npm run build`。設定本機網址與金鑰後，啟動大肥魚或 Mastra Studio 時會自動檢查 Reader。若未運行便在背景啟動，已運行則共用。關閉其中一個入口不會停止 Reader。若 8787 已被其他服務占用或金鑰不符，請先確認設定。容器內的 `http://threads-reader:8787` 由 Compose 管理。在相同設定下啟動大肥魚即可詢問「幫我查脆上最近怎麼討論台北捷運」或「幫我讀這篇脆的留言，附上原文連結」。模型只需取出貼文網址中 `/post/` 後方的短碼。
 
 使用 Docker Compose 時，保留本機 `.env` 的金鑰設定，Compose 會配置內部網址。以下第一行只啟動讀取服務，第二行才會啟動 Discord 機器人。沿用現有模型端點，請確認容器能存取該位址。
