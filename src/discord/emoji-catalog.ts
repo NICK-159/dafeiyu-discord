@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { Client, Guild, GuildEmoji } from "discord.js";
 import { Events } from "discord.js";
+import { usable } from "./guild-emoji.js";
 import { describeEmojiSheet, emojiSheet, type Icon, type Meaning, type TraceEmoji, type EmojiWork } from "./emoji-vision.js";
 import type { ChatCompleter } from "../core/llm.js";
 
@@ -17,11 +18,6 @@ type Options = {
   request?: typeof fetch;
   log?: (line: string) => void;
 };
-
-function usable(guild: Guild, emoji: GuildEmoji) {
-  const roles = emoji.roles.cache;
-  return emoji.available !== false && (!roles.size || roles.some(role => guild.members.me?.roles.cache.has(role.id) === true));
-}
 
 const cues = [
   ["笑死", "好笑", "哈哈", "爆笑", "搞笑", "開心", "大笑", "😂", "🤣"],

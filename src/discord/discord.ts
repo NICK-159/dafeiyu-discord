@@ -30,6 +30,7 @@ import {
   parseAndStripLivenessTags,
   splitBurstMessages,
 } from "./liveness.js";
+import { filterGuildEmojis } from "./guild-emoji.js";
 import type { EmojiCatalog } from "./emoji-catalog.js";
 import { deliverReaction } from "./reaction.js";
 import { MemoryError } from "../memory/memory-errors.js";
@@ -1391,6 +1392,7 @@ async function handleMessage(
   excludeIds.add(message.id);
   if (referenced) excludeIds.add(referenced.id);
   const livenessCfg = options.liveness;
+  const localEmojis = (text: string) => filterGuildEmojis(text, message.guild);
   const custom = message.guild && livenessCfg?.reactionsEnabled
     ? options.emojiCatalog?.candidates(message.guild, baseText + "\n" + (historyOverride?.slice(-2).map(m => m.content).join("\n") ?? ""))
     : undefined;
@@ -1448,9 +1450,12 @@ async function handleMessage(
         }
         return parsed.text;
       },
-      onFinalReply: async (text, trace) => pendingReaction
-        ? deliverReaction(message, pendingReaction, Boolean(livenessCfg?.reactionsEnabled), text, trace, 1200, custom?.resolve)
-        : text,
+      onFinalReply: async (text, trace) => {
+        const clean = localEmojis(text);
+        return pendingReaction
+          ? deliverReaction(message, pendingReaction, Boolean(livenessCfg?.reactionsEnabled), clean, trace, 1200, custom?.resolve)
+          : clean;
+      },
     });
     repliedOk = true;
     tracker?.recordInteraction(message.channelId);
@@ -1476,7 +1481,8 @@ async function handleMessage(
     clearInterval(typingTimer);
   }
 
-  const sanitizedAnswer = sanitizeMentions(answer);
+  // 分段前先移除外服標記，避免超長內容切開標記而洩漏其片段。
+  const sanitizedAnswer = localEmojis(sanitizeMentions(answer));
   const rawParts =
     repliedOk && livenessCfg?.burstReply ? splitBurstMessages(sanitizedAnswer) : [sanitizedAnswer];
   const chunks = rawParts.flatMap((part) => splitMessage(part));
@@ -1499,21 +1505,23 @@ async function handleMessage(
       channel.sendTyping().catch(() => undefined);
       await sleep(computeBurstDelayMs(chunk));
     }
-    noteOwnMessage(await channel.send({ content: chunk, allowedMentions: NO_PINGS }));
+    const content = localEmojis(chunk);
+    if (content) noteOwnMessage(await channel.send({ content, allowedMentions: NO_PINGS }));
   }
 
   // 偶發「補話」：嚴格受每頻道冷卻時間限制，絕不洗頻
-  if (repliedOk && pendingFollowup && tracker?.consumeFollowupSlot(message.channelId)) {
-    const formattedFollowup = sanitizeMentions(
+  if (repliedOk && pendingFollowup) {
+    const formattedFollowup = localEmojis(sanitizeMentions(
       options.formatText ? options.formatText(pendingFollowup) : pendingFollowup,
-    ).trim();
-    if (formattedFollowup) {
+    ));
+    if (formattedFollowup && tracker?.consumeFollowupSlot(message.channelId)) {
       void (async () => {
         try {
           await sleep(2600 + Math.floor(Math.random() * 1400));
           channel.sendTyping().catch(() => undefined);
           await sleep(850);
-          await channel.send({ content: formattedFollowup, allowedMentions: NO_PINGS });
+          const content = localEmojis(formattedFollowup);
+          if (content) await channel.send({ content, allowedMentions: NO_PINGS });
         } catch {
           // 補話失敗靜默略過
         }
@@ -1570,7 +1578,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
   const intents = [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
-    ...(options.emojiCatalog ? [GatewayIntentBits.GuildExpressions] : []),
+    GatewayIntentBits.GuildExpressions, // 即使停用反應，文字發送仍須核對最新的表情清單。
     GatewayIntentBits.MessageContent,
     ...activityIntents(options.activityAwarenessEnabled === true),
     ...(options.voice || options.onVoiceStateUpdate ? [GatewayIntentBits.GuildVoiceStates] : []),
