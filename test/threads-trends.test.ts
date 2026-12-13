@@ -22,8 +22,8 @@ function setup(t: TestContext, request: typeof fetch) {
   });
   return {
     logs,
-    start() {
-      const client = startTrends(root, reader, { request, random: () => 0.5, log: line => logs.push(line) });
+    start(followBot = false) {
+      const client = startTrends(root, reader, { followBot, request, random: () => 0.5, log: line => logs.push(line) });
       clients.push(client);
       return client!;
     },
@@ -42,7 +42,7 @@ test("背景話題僅取六個短名稱，排除指令、網址與控制字元�
   assert.equal(startTrends(".", undefined), undefined);
 });
 
-test("Bot 與 Studio 共用一次請求，重啟沿用相同到期時間，更新後才變更 system", async t => {
+test("Bot 與跟隨啟動的 Studio 共用一次請求，更新後才變更 system", async t => {
   let calls = 0;
   const { start, advance } = setup(t, async (url, init) => {
     assert.equal(String(url), reader.url + "/threads/trending");
@@ -57,7 +57,7 @@ test("Bot 與 Studio 共用一次請求，重啟沿用相同到期時間，更�
   assert.match(bot.prompt()!, /觀音山/);
   assert.equal(bot.prompt(), studio.prompt());
   studio.close();
-  const restarted = start();
+  const restarted = start(true);
   assert.equal(restarted.prompt(), bot.prompt());
   const systems: string[] = [];
   const engine = new ChatEngine({
@@ -82,6 +82,27 @@ test("Bot 與 Studio 共用一次請求，重啟沿用相同到期時間，更�
   await engine.reply("test", "在嗎");
   assert.match(systems[2]!, /貓咪/);
   assert.doesNotMatch(systems[2]!, /觀音山/);
+});
+
+test("獨立重啟立即刷新未到期快取，等待期間沿用舊資料，成功後重新計時", async t => {
+  let calls = 0;
+  const { start, advance, logs } = setup(t, async () => response(++calls === 1 ? "舊話題" : "新話題"));
+  const first = start();
+  await advance(0);
+  first.close();
+  await advance(10 * minute);
+  const bot = start();
+  assert.equal(calls, 2);
+  assert.match(bot.prompt()!, /舊話題/);
+  await advance(0);
+  assert.match(bot.prompt()!, /新話題/);
+  const studio = start(true);
+  assert.equal(studio.prompt(), bot.prompt());
+  assert.equal(logs.filter(s => s.includes("啟動查詢")).length, 2);
+  await advance(67.5 * minute - 1);
+  assert.equal(calls, 2);
+  await advance(1);
+  assert.equal(calls, 3);
 });
 
 test("忙碌後一分鐘重試，失敗保留舊名稱但兩小時後不再注入", async t => {
