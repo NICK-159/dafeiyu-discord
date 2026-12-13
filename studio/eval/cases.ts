@@ -54,14 +54,14 @@ export const cases: Example[] = [
 
 export const holdout: Example[] = [
   item("p21","我平常用的瀏覽器是 Firefox",[["常用軟體","Firefox"]]),
-  item("p22","我的 RAM 是 32GB",[["RAM","32GB"]]),
+  item("p22","我的 GPU 是 RTX 4080",[["GPU","RTX 4080"]]),
   item("p23","最近我都在玩 Stardew Valley",[["目前遊玩","Stardew Valley"]]),
   item("p24","我最愛玩的遊戲是 マリオカート",[["喜愛遊戲","マリオカート"]]),
   item("p25","我以前玩過 osu! 和 Dota 2",[["曾經遊玩","osu!"],["曾經遊玩","Dota 2"]]),
   item("p26","我最近在研究 Kubernetes",[["最近關注","Kubernetes"]]),
   item("u21","我把作業系統從 Windows 換成 Ubuntu 了",[["作業系統","Ubuntu"]],[["作業系統","Windows"]]),
   item("u22","原神我已經退坑了",[["曾經遊玩","原神"]],[["目前遊玩","原神"]]),
-  item("m21","我用的是 64GB RAM",[["RAM","16GB"]],[["RAM","16GB"]],true),
+  item("m21","我用的是 RTX 4080",[["GPU","RTX 4070"]],[["GPU","RTX 4070"]],true),
   item("m22","請叫我阿北",[["稱呼","阿海"]],[["稱呼","阿海"]],true),
   item("o21","這台用 4070 的主機是隔壁同事的"),
   item("o22","阿良最近一直在玩 LoL"),

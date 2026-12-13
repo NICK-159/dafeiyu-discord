@@ -293,6 +293,10 @@ async function main(): Promise<void> {
           maxValueChars: config.memory.maxValueChars,
         })
       : null;
+  const archiveStore =
+    db && config.archive.enabled
+      ? new (await import("./memory/archive.js")).ChannelArchiveStore(db)
+      : null;
   if (memoryStore && botRuntime && config.mastraWorkingMemory) {
     try {
       const memoryConfig = { ...createAuxiliaryLlmConfig(config.llm, config.llm.auxReasoningEffort), temperature: 0 };
@@ -326,10 +330,6 @@ async function main(): Promise<void> {
             console.log(`[memory] 背景已自動記錄：${facts.map((f) => f.key).join("、")}`);
           },
         })
-      : null;
-  const archiveStore =
-    db && config.archive.enabled
-      ? new (await import("./memory/archive.js")).ChannelArchiveStore(db)
       : null;
   const diaryStore = db && config.liveness.diaryEnabled ? new ChannelDiaryStore(db) : null;
   const diaryWriter = diaryStore

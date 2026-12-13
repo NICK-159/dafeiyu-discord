@@ -5,7 +5,7 @@ import { apply, fields, parseAction, valueSchema, type Profile, type Field } fro
 
 export const supported = [
   "稱呼", "偏好語言", "興趣", "目前遊玩", "曾經遊玩", "喜愛遊戲", "不喜歡的遊戲",
-  "常用角色", "常玩職業", "熟悉技術", "常用軟體", "作業系統", "CPU", "GPU", "RAM",
+  "常用角色", "常玩職業", "熟悉技術", "常用軟體", "作業系統", "CPU", "GPU",
   "飼養寵物", "飲食偏好", "回答長度", "聊天風格", "語音偏好", "目前目標", "進行中專案", "最近關注",
 ] as const satisfies readonly (keyof Profile)[];
 const suggestion = z.strictObject({
@@ -35,7 +35,7 @@ function grounded(item: z.infer<typeof suggestion>, text: string) {
   if (field === "喜愛遊戲" && (!/喜歡|愛玩|最愛/.test(evidence) || /不喜歡|不愛/.test(evidence))) return false;
   if (field === "不喜歡的遊戲" && !/不喜歡|不愛|討厭/.test(evidence)) return false;
   if ((field === "常玩職業" || field === "常用角色") && !/常|都玩|主玩|主力|main|專精/i.test(evidence)) return false;
-  if (["GPU", "CPU", "RAM", "作業系統"].includes(field) && /以前|之前|想換|準備換|打算換|不是|借來/.test(evidence)
+  if (["GPU", "CPU", "作業系統"].includes(field) && /以前|之前|想換|準備換|打算換|不是|借來/.test(evidence)
     && !/現在|已經換|換成|換了/.test(evidence)) return false;
   return true;
 }

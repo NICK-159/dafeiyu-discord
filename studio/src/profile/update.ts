@@ -4,7 +4,7 @@ export type Candidate = { field: Field; op: "set" | "stop"; value: string; evide
 export type Review = { field: Field; value: string; reason: "conflict" | "unclear" };
 const cues: Partial<Record<Field,RegExp>> = {
   GPU:/顯卡|顯示卡|GPU|RTX|GeForce|Radeon/i, CPU:/處理器|CPU|Ryzen/i,
-  RAM:/記憶體|RAM/i, 作業系統:/作業系統|系統|Windows|Linux|macOS|Ubuntu|\bOS\b/i,
+  作業系統:/作業系統|系統|Windows|Linux|macOS|Ubuntu|\bOS\b/i,
   稱呼:/叫我|稱呼|我叫|喊我/, 偏好語言:/語言|文回覆|說中文|講日文/,
   飼養寵物:/養|寵物/, 常用軟體:/常用|瀏覽器|軟體|編輯器/, 最近關注:/關注|研究/, 目前目標:/目標/,
   回答長度:/回答|回覆/, 聊天風格:/語氣|風格/, 語音偏好:/語音|聲音/,
@@ -33,10 +33,10 @@ export function contextFor(text:string, profile:Profile, at:number) {
 const uncertain = /預計|準備|計畫|打算|想要|想換|應該|希望|借用|暫時|借來|體驗|試用|測試|好不好|還是|或是|假設|不一定|要是|如果|別人|他人|同事|朋友|隊友|的話|想試|不想|沒有換|沒換|不要|考慮|可能|假如|或許|似乎|大概|差點|好像|想買|想玩|以前就|去年|下週|明天/;
 const equipment: [Field,RegExp][] = [
   ["作業系統",/^(?:作業系統|系統|OS)/i],["GPU",/^(?:顯示卡|顯卡|GPU)/i],
-  ["CPU",/^(?:處理器|CPU)/i],["RAM",/^(?:記憶體|RAM)/i],
+  ["CPU",/^(?:處理器|CPU)/i],
 ];
 function replacement(text:string,profile:Profile):Candidate | undefined {
-  const match=/^我(?:的|把|已經把|剛把)?\s*(作業系統|系統|OS|顯示卡|顯卡|GPU|處理器|CPU|記憶體|RAM)\s*(?:從\s*(.+?)\s*)?(?:剛剛|已經|現在|剛)?\s*(?:改用|換成|換到|改成|升級到|升級成)\s*(.+?)\s*了?$/iu.exec(text);
+  const match=/^我(?:的|把|已經把|剛把)?\s*(作業系統|系統|OS|顯示卡|顯卡|GPU|處理器|CPU)\s*(?:從\s*(.+?)\s*)?(?:剛剛|已經|現在|剛)?\s*(?:改用|換成|換到|改成|升級到|升級成)\s*(.+?)\s*了?$/iu.exec(text);
   if (!match) return;
   const [,label,old,next]=match;
   const field=equipment.find(([,re])=>re.test(label!))?.[0];

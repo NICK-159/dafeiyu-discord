@@ -48,7 +48,7 @@ test("接續本人前文硬體短答，只有一個模型請求，其他成員�
 });
 
 test("資料必須取自本人當輪，錯欄、偽造證據、敏感內容和其它人的發言不寫入",async t=>{
-  const {say,prompts}=await harness(t,s=>s==="5090 啊"?row("ADD","RAM","5090",s):row("UPDATE","GPU","4090","我的顯卡是 4090"));
+  const {say,prompts}=await harness(t,s=>s==="5090 啊"?row("ADD","CPU","5090",s):row("UPDATE","GPU","4090","我的顯卡是 4090"));
   await say("我換顯卡了");
   await say("換 4090 還是哪張？","A","assistant");
   assert.deepEqual((await say("5090 啊")).profile,{});

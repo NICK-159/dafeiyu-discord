@@ -46,16 +46,16 @@ test("單值變更、停玩和過期從 Mastra 讀回，補讀不覆蓋現況",a
   const runner=await timeline(simulated());
   try {
     const send=(text:string,at:number)=>runner.replay([say("one:alice","A",text,at)],ids);
-    await send("我的RAM是16GB",day);
-    await send("我的RAM從16GB換成32GB",day*3);
-    await send("我的RAM換成64GB",day*2);
+    await send("我的GPU是RTX 4060",day);
+    await send("我的GPU從RTX 4060換成RTX 4070",day*3);
+    await send("我的GPU換成RTX 4080",day*2);
     await send("我最近在玩Hades",day*4);
     await send("我不玩Hades了",day*5);
     const state=await runner.read("one:alice",day*6);
-    assert.equal(state.profile.RAM?.[0]?.value,"32GB");
+    assert.equal(state.profile.GPU?.[0]?.value,"RTX 4070");
     assert.equal(state.profile.目前遊玩,undefined);
     assert.equal(state.profile.曾經遊玩?.[0]?.value,"Hades");
-    assert.equal((await runner.read("one:alice",368*day)).profile.RAM,undefined);
+    assert.equal((await runner.read("one:alice",368*day)).profile.GPU,undefined);
     assert.equal((await runner.read("one:alice",368*day)).profile.曾經遊玩?.[0]?.value,"Hades");
   } finally {runner.close();}
 });

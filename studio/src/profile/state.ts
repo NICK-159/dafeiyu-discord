@@ -5,7 +5,28 @@ import { journalEntry } from "./journal.ts";
 const field = z.enum(fieldNames);
 export const clock = z.number().int().nonnegative();
 const cursors = z.record(z.string().regex(/^\d{17,20}$/), z.string().regex(/^\d{17,20}$/));
-export const stateSchema = z.strictObject({
+// 僅移除退役的 RAM 欄位，不能影響其他記憶、重播進度或其他欄位的忘記時間。
+function retireRAM(input: unknown) {
+  if (!input || typeof input!=="object" || !("profile" in input)) return input;
+  const state=structuredClone(input);
+  const strip=(p:unknown)=>{
+    if (p && typeof p==="object" && "RAM" in p) {
+      Reflect.deleteProperty(p,"RAM");
+      return true;
+    }
+    return false;
+  };
+  strip(state.profile);
+  if ("pending" in state && Array.isArray(state.pending)) state.pending=state.pending.filter(p=>p?.field!=="RAM");
+  if ("removed" in state && Array.isArray(state.removed)) state.removed=state.removed.filter(p=>p?.[0]!=="RAM");
+  if ("history" in state && Array.isArray(state.history)) state.history=state.history.filter(h=>{
+    const before=strip(h?.before);
+    const after=strip(h?.after);
+    return !(before || after) || Object.keys(h.before??{}).length || Object.keys(h.after??{}).length;
+  });
+  return state;
+}
+export const stateSchema = z.preprocess(retireRAM,z.strictObject({
   profile:profileSchema,
   // 保留舊版手動重播的上限。新版逐則記錄，另存最後一筆以防寫入進度前中斷。
   replayed:cursors.optional(),
@@ -15,7 +36,7 @@ export const stateSchema = z.strictObject({
   pending:z.array(z.strictObject({
     field, value:valueSchema, reason:z.enum(["unclear","conflict"]), at:clock,
   })).max(12),
-});
+}));
 export type State=z.infer<typeof stateSchema>;
 // 維護工具僅處理正式個人檔案。讀取前後都套用與線上相同的格式驗證。
 export function resetProfile(raw: string) {

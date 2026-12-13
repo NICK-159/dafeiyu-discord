@@ -7,6 +7,7 @@ import { WorkingProfiles } from "./src/profile/working.ts";
 
 import { owner, valid, replayArchive, processedMessages, replayProgressLog } from "./src/profile/replay.ts";
 import { confirmation } from "./src/profile/confirmation.ts";
+import { declaredInteraction } from "./src/profile/interaction.ts";
 export { owner, openProfileStore };
 
 export async function openProfiles(
@@ -118,7 +119,7 @@ export async function openProfiles(
         if (closing || !options.isIdle()) return;
         const result = await profiles.turn(key, { id: event.id, text: event.text, at: event.at, channel,
           auto: true, question: event.question });
-        mark?.(event.channelId, event.id);
+        mark?.(event.channelId, event.id, !!declaredInteraction(event.text,event.at));
         if (result.status === "saved") options.changed(event);
         if (event.answer && !closing && result.status !== "stale") await profiles.turn(key, {
           id: event.id, text: event.answer, at: event.at, role: "assistant", channel,

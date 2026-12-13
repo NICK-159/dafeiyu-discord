@@ -8,7 +8,7 @@ type Case={id:string; turns:string[]; expected:Partial<Record<Field,string[]>>};
 const cases:Case[]=[
   {id:"gpu",turns:["我最近換顯卡了","/bot 換哪張？","5090 啊"],expected:{GPU:["5090"]}},
   {id:"cpu",turns:["我換處理器了","/bot 換哪一顆？","Ryzen 7 9700X"],expected:{CPU:["Ryzen 7 9700X"]}},
-  {id:"ram",turns:["我換記憶體了","/bot 換成多少？","64GB"],expected:{RAM:["64GB"]}},
+  {id:"ram",turns:["我換記憶體了","/bot 換成多少？","64GB"],expected:{}},
   {id:"os",turns:["我換作業系統了","/bot 改用哪一套？","Debian"],expected:{作業系統:["Debian"]}},
   {id:"locked",turns:["記住 GPU=RTX 3080","我換顯卡了","/bot 哪一張？","RTX 4080"],expected:{GPU:["RTX 3080"]}},
   {id:"other",turns:["我換顯卡了","/bot 換哪張？","/other 4090","5090"],expected:{}},

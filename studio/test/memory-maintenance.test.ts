@@ -14,6 +14,9 @@ import { openProfiles, openProfileStore, owner } from "../bot-memory.ts";
 import { replayProgressLog, processedMessages } from "../src/profile/replay.ts";
 import { replayArchive, verifyChannels } from "../memory-replay.ts";
 import { WorkingProfiles } from "../src/profile/working.ts";
+import { configureProfiles } from "../src/profile/views.ts";
+import { declaredInteraction, InteractionHistory } from "../src/profile/interaction.ts";
+import { isField } from "../src/profile/schema.ts";
 import type { ChatCompleter } from "../../src/core/llm.js";
 
 const guildId = "111111111111111111";
@@ -52,6 +55,91 @@ function setup(t: TestContext) {
   });
   return { root, dbPath, db, file, archive, message };
 }
+
+test("兩個檢視表分開標示固定、自訂與手動、自動，移除 RAM 不影響原文、其餘狀態或舊進度",async t=>{
+  const {root,db,archive,message}=setup(t);
+  const legacy=new MemoryStore(db);
+  legacy.set("guild:"+guildId,userId,"喜歡的歌手","A",{source:"manual",ownerName:"同名"});
+  archive.upsertMany([message(1,"我的興趣是游泳"),message(2,"我電腦16G")]);
+  const store=await openProfileStore(root,db);
+  try {
+    assert.equal(isField("RAM"),false);
+    const item={value:"16G",source:"statement",messageId:id(2),updatedAt:1002,expiresAt:null};
+    const raw={profile:{RAM:[item],興趣:[{...item,messageId:id(1),value:"游泳"}],
+        稱呼:[{...item,messageId:"manual",source:"manual",value:"魚友"}],
+        常用軟體:[{...item,value:"過期",expiresAt:1003}]},
+      history:[{at:1002,reason:"自動",actions:["ADD"],before:{},after:{RAM:[item]}}],
+      pending:[{field:"RAM",value:"32G",reason:"unclear",at:1002}],removed:[["RAM",12],["GPU",13]],
+      lastReplay:{[channel]:id(2)}};
+    db.prepare("INSERT INTO mastra_resources VALUES(?,?,'{}','2025','2025')").run("discord:"+"a".repeat(64),JSON.stringify(raw));
+    configureProfiles(db);
+    configureProfiles(db);
+    const state=JSON.parse(String(db.prepare("SELECT workingMemory FROM mastra_resources").get()!.workingMemory));
+    assert.equal(state.profile.RAM,undefined);
+    assert.deepEqual(state.pending,[]);
+    assert.deepEqual(state.history,[]);
+    assert.deepEqual(state.removed,[["GPU",13]]);
+    assert.deepEqual(state.lastReplay,raw.lastReplay);
+    assert.equal(archive.count(channel),2);
+    const rows=db.prepare("SELECT * FROM working_memory_facts").all();
+    assert.deepEqual(rows.map(r=>[r.欄位,r.欄位類型,r.寫入方式].join("/")).sort(),
+      ["興趣/固定/自動","稱呼/固定/手動","喜歡的歌手/動態自訂/手動"].sort());
+    assert.equal(rows.find(r=>r.欄位==="興趣")?.原始發言,"我的興趣是游泳");
+    assert.equal(db.prepare("SELECT 分類 FROM working_memory_fields WHERE 欄位='聊天風格'").get()?.分類,"互動偏好");
+    assert.equal(db.prepare("SELECT * FROM working_memory_fields WHERE 欄位='RAM'").get(),undefined);
+  } finally {await store.close();}
+});
+
+test("歷史補讀分開處理個人慣用語、梗與回覆偏好，既有進度只補一次",async t=>{
+  const {root,db,archive,message}=setup(t);
+  const day=86400000,now=Date.now();
+  const msg=(n:number,text:string)=>({...message(n,text),createdAt:now-(20-n)*day});
+  const phrase="又到了摸魚任務（1/1）";
+  archive.upsertMany([msg(1,phrase),msg(2,phrase),msg(3,phrase),msg(4,"嗨 XD"),msg(5,"XD"),
+    msg(6,"啊XD"),msg(7,"XDDD"),msg(8,"XD"),msg(9,"以後跟我聊天直接講重點"),
+    msg(10,"我們的梗是「水底放假」"),msg(11,"以後講話不要太正式"),msg(12,"我電腦16G")].reverse());
+  db.exec("CREATE TABLE working_memory_processed(channel_id TEXT,message_id TEXT,PRIMARY KEY(channel_id,message_id)) WITHOUT ROWID");
+  db.prepare("INSERT INTO working_memory_processed VALUES(?,?)").run(channel,id(9));
+  const store=await openProfileStore(root,db);
+  let calls=0;
+  const profiles=new WorkingProfiles(store,{async complete(messages){
+    const input=JSON.parse(String(messages[1]!.content));
+    assert.ok(input.candidates);
+    calls++;
+    return JSON.stringify({accept:input.text.includes("太正式")?[]:[0]});
+  }},()=>now,"discord");
+  try {
+    const run=()=>replayArchive(db,channels,bot,{profiles,guilds});
+    const first=await run();
+    const state=await profiles.read(account);
+    assert.equal(first.saved,4);
+    assert.equal(calls,4);
+    assert.deepEqual(state.profile.專屬玩笑?.map(x=>x.value),[phrase,"水底放假"]);
+    assert.deepEqual(state.profile.聊天風格?.map(x=>x.value),["以後跟我聊天直接講重點"]);
+    assert.deepEqual(state.profile.說話習慣?.map(x=>x.value),["本人常用「XD」"]);
+    assert.equal((await run()).processed,0);
+    assert.equal(calls,4);
+    await profiles.turn(account,{id:id(17),text:"忘記 專屬玩笑",at:now-4*day});
+    archive.upsertMany([msg(18,phrase)]);
+    await run();
+    assert.equal((await profiles.read(account)).profile.專屬玩笑,undefined);
+  } finally {await store.close();}
+});
+
+test("同一天洗頻、換人、跨頻道、敏感訊息和單次抱怨不算個人習慣",()=>{
+  const h=new InteractionHistory();
+  const day=86400000;
+  for(let i=1;i<=8;i++) {
+    h.add("ch:A","又是同一句玩笑",day+i,i,id(i),false);
+    h.add("ch:"+i,"別人的玩笑話",day*i,i,id(i),false);
+    h.add(i+":A","不同頻道不能合併",day*i,i,id(i),false);
+    h.add("ch:A","密碼是不可記錄的 XD",day*i,i,id(i),false);
+  }
+  assert.deepEqual([...h.results(9*day)],[]);
+  for(const text of ["不要廢話","今天跟我說話直接一點","我朋友的口頭禪是測試","我們的梗是密碼123"]) {
+    assert.equal(declaredInteraction(text,day),undefined);
+  }
+});
 
 test("預覽不寫入，重設後保留共用資料庫的手動值、忘記時間、歷史訊息與非 Discord 檔案", async t => {
   const { root, dbPath, db, archive, message } = setup(t);

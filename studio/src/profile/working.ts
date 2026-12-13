@@ -7,12 +7,14 @@ import { explicitForget } from "./extract.ts";
 import { decide, type Decision } from "./decide.ts";
 import { Dialogue } from "./dialogue.ts";
 import { confirmation } from "./confirmation.ts";
+import { declaredInteraction, rememberInteraction, type Signal } from "./interaction.ts";
 import type { BotQuestion } from "../../../src/memory/working.js";
 import { record, purge, restore, changed } from "./journal.ts";
 import type { Review } from "./update.ts";
 import { clock, stateSchema, type State } from "./state.ts";
 
-type Turn={id:string; text:string; at:number; channel?:string; clear?:boolean; auto?:boolean; replay?:boolean; role?:"self"|"assistant"|"other"; question?:BotQuestion};
+type Turn={id:string; text:string; at:number; channel?:string; clear?:boolean; auto?:boolean; replay?:boolean; role?:"self"|"assistant"|"other"; question?:BotQuestion;
+  pattern?:Signal; interactionOnly?:boolean};
 
 // 正式 Bot 與評測使用不同資料庫及資源前綴。每次以一筆資源同時提交檔案、刪除時間及待確認項目。
 export class WorkingProfiles {
@@ -81,7 +83,7 @@ export class WorkingProfiles {
       const dismiss=/^略過\s+(.+)$/.exec(text)?.[1];
       const cursor = turn.replay && turn.channel ? state.replayed?.[turn.channel] : undefined;
       if ((cursor && BigInt(id) <= BigInt(cursor)) ||
-          (turn.replay && turn.channel && state.lastReplay?.[turn.channel] === id) ||
+          (turn.replay && turn.channel && state.lastReplay?.[turn.channel] === id && !turn.interactionOnly) ||
           ((turn.auto || turn.replay) && at <= Math.max(-1,...changes.values()))) {
         // 排隊期間已刪除或還原的舊發言連前文都不能留下。
         return {status:"stale",profile:profile as Profile,pending:state.pending,decisions,history:state.history};
@@ -137,9 +139,15 @@ export class WorkingProfiles {
       } else if (action==="show" || text==="待確認") status="show";
       else if (action!=="invalid") {
         conversation=true;
-        decisions=await decide(client,text,profile,id,at,changes,review,
-          turn.replay?[]:this.dialogue.read(context,at),
-          turn.auto?{ttlDays:this.ttlDays,confirmed:confirmation(turn.question,text,at)}:undefined);
+        const declared=turn.auto && declaredInteraction(text,at);
+        if (declared) decisions=await rememberInteraction(client,declared,text,profile,changes,id,at);
+        else if (!turn.interactionOnly) {
+          decisions=await decide(client,text,profile,id,at,changes,review,
+            turn.replay?[]:this.dialogue.read(context,at),
+            turn.auto?{ttlDays:this.ttlDays,confirmed:confirmation(turn.question,text,at)}:undefined);
+        }
+        if (turn.auto && turn.pattern && !declared)
+          decisions.push(...await rememberInteraction(client,turn.pattern,text,profile,changes,id,at));
         if (changed(before,profile).length) status="saved";
         // 只待確認新鮮且允許的候選。歷史重播及已刪除項目不能再次出現在清單中。
         if (!turn.replay && at>Math.max(-1,...changes.values())) {

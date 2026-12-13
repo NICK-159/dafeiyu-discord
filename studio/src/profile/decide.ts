@@ -73,7 +73,6 @@ function verifiedShort(field:Field,text:string,value:string) {
 function equipmentValue(field:Field,value:string) {
   if (field==="GPU") return /^(?:(?:NVIDIA|AMD)\s+)?(?:RTX|GTX|RX|Arc)?\s*[A-Z]?\d{3,4}(?:\s*(?:Ti|SUPER|XT|XTX|S)){0,2}$/i.test(value);
   if (field==="CPU") return /^(?:(?:AMD|Intel)\s+)?(?:(?:Core\s+)?i[3579]-|Ryzen\s+[3579]\s+)?\d{4,5}(?:X3D|X|KF|K|F|HX|H)?$/i.test(value);
-  if (field==="RAM") return /^\d{1,4}\s*[gt]b?$/i.test(value);
   if (field==="作業系統") return systems.test(value);
   return false;
 }
@@ -86,12 +85,12 @@ export async function decide(client:ChatCompleter,text:string,profile:Profile,id
     const {question,field,value}=automatic.confirmed;
     if (question.at<=Math.max(-1,...changes.values()) || isStale(profile,changes,field,question.at) ||
         (fields[field].limit===1 && profile[field]?.some(e=>e.source==="manual")) ||
-        (["CPU","GPU","RAM","作業系統"].includes(field) && !equipmentValue(field,value))) return ignored;
+        (["CPU","GPU","作業系統"].includes(field) && !equipmentValue(field,value))) return ignored;
     return decideMemory(client,text,profile,id,at,changes,review,[],automatic.ttlDays,undefined,automatic.confirmed);
   }
   const answer=shortAnswer(text)?followup(recent):undefined;
   if (shortAnswer(text) && !answer && /^(?:RTX|GTX|RX)?\s*\d{3,5}(?:\s*Ti)?[啊喔啦。!！]?$/i.test(text)) return ignored;
-  if (!automatic && !answer && shortAnswer(text) && !/玩|養|研究|主系統|興趣|用的|作業系統|顯卡|CPU|GPU|RAM/i.test(text)) return ignored;
+  if (!automatic && !answer && shortAnswer(text) && !/玩|養|研究|主系統|興趣|用的|作業系統|顯卡|CPU|GPU/i.test(text)) return ignored;
   const direct=directUpdate(text,profile);
   const rows:{field:Field;op:z.infer<typeof record>["op"];value:string;evidence:string}[]=[];
   const name=requestedName(text);

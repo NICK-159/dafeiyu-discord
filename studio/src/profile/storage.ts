@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { MastraCompositeStore, MemoryStorage, type StorageResourceType } from "@mastra/core/storage";
 import { prepareDiscordProfiles } from "./database.ts";
+import { configureProfiles } from "./views.ts";
 
 // 只提供 Mastra resource scope 的個人檔案。連線由 Bot 或維護指令持有，關閉此層不關閉主庫。
 class ProfileStorage extends MemoryStorage {
@@ -49,6 +50,7 @@ class ProfileStorage extends MemoryStorage {
 
 export async function openProfileStore(root: string, db: DatabaseSync) {
   const moved = prepareDiscordProfiles(db, root);
+  configureProfiles(db);
   if (moved) console.log(`[memory] 已核對並移轉 ${moved} 份 Discord 個人檔案至主資料庫`);
   const store = new MastraCompositeStore({
     id:"discord-profiles", domains:{memory:new ProfileStorage(db)},
