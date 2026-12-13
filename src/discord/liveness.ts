@@ -31,6 +31,10 @@ const PERIOD_ACTIVITIES: Record<string, readonly string[]> = {
   深夜: ["夜貓子模式全開、陪大家熬夜中", "半夜在深海裡聽輕音樂游著"],
 };
 
+const WEEKEND_PERIOD_ACTIVITIES: Partial<Record<string, readonly string[]>> = {
+  下午: ["偷偷收集奇怪冷知識中", "晃著尾巴陪大家耍廢過週末", "偷看可愛動物與迷因中"],
+};
+
 const WEEKDAY_MAP: Record<string, string> = {
   Sun: "日",
   Mon: "一",
@@ -67,13 +71,18 @@ export function getTaipeiSchedule(now: Date = new Date()): TaipeiScheduleInfo {
   const year = get("year");
   const month = get("month");
   const day = get("day");
-  const weekday = WEEKDAY_MAP[get("weekday")] ?? "";
+  const weekdayKey = get("weekday");
+  const weekday = WEEKDAY_MAP[weekdayKey] ?? "";
+  const isWeekend = weekdayKey === "Sat" || weekdayKey === "Sun";
   const hourNum = Number(get("hour")) % 24;
   const hour = String(hourNum).padStart(2, "0");
   const minute = get("minute");
 
   const period = resolvePeriod(hourNum);
-  const pool = PERIOD_ACTIVITIES[period] ?? PERIOD_ACTIVITIES["晚上"]!;
+  const pool =
+    (isWeekend ? WEEKEND_PERIOD_ACTIVITIES[period] : undefined) ??
+    PERIOD_ACTIVITIES[period] ??
+    PERIOD_ACTIVITIES["晚上"]!;
   const halfHourBucket = Math.floor(now.getTime() / (30 * 60 * 1000));
   const activity = pool[Math.abs(halfHourBucket) % pool.length]!;
 

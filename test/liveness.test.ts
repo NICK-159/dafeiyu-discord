@@ -42,7 +42,7 @@ test("getTaipeiSchedule 與 formatElapsedGap 正確對應台灣時段與時間�
   assert.match(lateNight.displayTime, /2026\/12\/07.*深夜 02:15/);
   assert.ok(lateNight.activity.length > 0);
 
-  const afternoon = getTaipeiSchedule(new Date("2026-12-07T07:30:00Z")); // 台北 15:30
+  const afternoon = getTaipeiSchedule(new Date("2026-12-07T07:30:00Z")); // 台北 15:30（週一）
   assert.equal(afternoon.period, "下午");
 
   const now = 1_700_000_000_000;
@@ -51,6 +51,38 @@ test("getTaipeiSchedule 與 formatElapsedGap 正確對應台灣時段與時間�
   assert.match(formatElapsedGap(now - 10 * 60_000, now), /10 分鐘前/);
   assert.match(formatElapsedGap(now - 4 * 3600_000, now), /4 小時/);
   assert.match(formatElapsedGap(now - 3 * 86400_000, now), /3 天/);
+});
+
+test("getTaipeiSchedule 只在週一至週五下午出現下班倒數，週末改用週末版下午狀態", () => {
+  // 2026-12-11（五）台北 14:00～17:30
+  const weekdayAfternoon = Array.from({ length: 8 }, (_, i) =>
+    getTaipeiSchedule(new Date(Date.parse("2026-12-11T06:00:00Z") + i * 30 * 60_000)),
+  );
+  assert.ok(weekdayAfternoon.every((s) => s.period === "下午"));
+  assert.ok(
+    weekdayAfternoon.some((s) => s.activity === "晃著尾巴幫大家數下班倒數"),
+    "週五下午應會輪到下班倒數",
+  );
+  assert.ok(
+    weekdayAfternoon.every((s) => s.activity !== "晃著尾巴陪大家耍廢過週末"),
+    "平日下午不應出現週末版文案",
+  );
+
+  // 2026-12-12（六）與 2026-12-13（日）全天 00:00～23:30
+  for (const utcStart of ["2026-12-11T16:00:00Z", "2026-12-12T16:00:00Z"]) {
+    const fullDay = Array.from({ length: 48 }, (_, i) =>
+      getTaipeiSchedule(new Date(Date.parse(utcStart) + i * 30 * 60_000)),
+    );
+    assert.ok(
+      fullDay.every((s) => !/上班|下班/.test(s.activity)),
+      "週末全天都不應出現上下班相關狀態",
+    );
+    const afternoon = fullDay.filter((s) => s.period === "下午");
+    assert.ok(
+      afternoon.some((s) => s.activity === "晃著尾巴陪大家耍廢過週末"),
+      "週末下午應使用週末版狀態替換",
+    );
+  }
 });
 
 test("只有補話時直接當正文，保留反應與心情且不重複補送", () => {
