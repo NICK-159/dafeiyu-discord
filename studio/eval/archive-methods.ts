@@ -1,3 +1,4 @@
+import { evaluateD } from "./archive-d.ts";
 import { z } from "zod";
 import type { ChatCompleter } from "../../src/core/llm.js";
 import type { Line } from "./archive.ts";
@@ -7,7 +8,7 @@ import { apply, fieldNames, valueSchema, type Field, type Profile } from "../src
 import type { WorkingProfiles } from "../src/profile/working.ts";
 import { needsReview } from "../src/profile/update.ts";
 
-export type Plan = "A" | "B" | "C";
+export type Plan = "A" | "B" | "C" | "D";
 export type Fact = { speaker:string; field:Field; value:string; expiresAt:number|null };
 export const day = 86400000;
 
@@ -79,7 +80,16 @@ function facts(profiles:Map<string,Profile>,ttlDays:number): Fact[] {
   return output;
 }
 
-export async function predict(plan:Plan, lines:Line[], scope:string, store:WorkingProfiles, client:ChatCompleter, ttlDays:number) {
+export async function predict(plan:Plan, lines:Line[], scope:string, store:WorkingProfiles, client:ChatCompleter, ttlDays:number,
+    diagnostics?:{pending:number; removed:number}) {
+  if (plan==="D") {
+    const result=await evaluateD(lines,client,ttlDays);
+    if (diagnostics) {
+      diagnostics.pending=result.decisions.filter(d=>d==="pending").length;
+      diagnostics.removed=result.decisions.filter(d=>d==="removed").length;
+    }
+    return facts(result.profiles,ttlDays);
+  }
   if (plan==="C") {
     const raw=await client.complete([
       {role:"system",content:instruction},
