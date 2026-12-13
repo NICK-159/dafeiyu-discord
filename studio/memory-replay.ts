@@ -61,7 +61,7 @@ async function run() {
     const api = new REST({ version: "10" }).setToken(loadDiscordConfig().token);
     const { guilds, botId } = await verifyChannels(memoryChannels, route => api.get(route));
     if (config.activity.clientId && config.activity.clientId !== botId) throw new Error("Bot 身分不符");
-    const client = new ChatCompletionsClient(createAuxiliaryLlmConfig(config.llm, config.llm.auxReasoningEffort),
+    const client = new ChatCompletionsClient({...createAuxiliaryLlmConfig(config.llm, config.llm.auxReasoningEffort),temperature:0},
       (input, init) => fetch(input, { ...init, redirect: "error" }));
     const store = await openProfileStore(PROJECT_ROOT, db);
     try {

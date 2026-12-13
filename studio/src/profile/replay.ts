@@ -3,6 +3,7 @@ import { setImmediate as yieldLoop } from "node:timers/promises";
 import type { Member } from "../../../src/memory/working.js";
 import type { WorkingProfiles } from "./working.ts";
 import { skip } from "./extract.ts";
+import { hasMemoryCue } from "./evidence.ts";
 
 export function valid(id: string) { return /^\d{17,20}$/.test(id); }
 export function owner(member: Member) {
@@ -67,6 +68,8 @@ export function replayProgressLog(write: (line: string) => void = console.log, n
 export function candidateText(content: unknown) {
   if (typeof content !== "string") return;
   const text = content.trim();
+  if (text.length>400 || /^(?:請)?(?:記住|忘記|略過|還原上一筆|待確認|記憶歷史)/u.test(text)) return;
+  if (hasMemoryCue(text)) return text;
   if (/^(?:我(?!們)|(?:以後|請|可以)?叫我|(?:請)?用.{1,12}回[覆答]我)/u.test(text) && !skip(text)) return text;
 }
 

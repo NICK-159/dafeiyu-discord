@@ -25,10 +25,17 @@ async function setup(t: TestContext, ttlDays = 0) {
     auto: true, ttlDays, channels, isIdle: () => true, changed: member => changed.push(member),
     client: { async complete(messages) {
       const data = JSON.parse(String(messages[1]!.content));
-      const text = data.本人本輪 ?? data.本人發言;
-      requests.push(text);
-      if (text.includes("5090")) return JSON.stringify([{ op:"ADD", field:"GPU", value:"5090", evidence:text }]);
-      if (text.includes("游泳")) return JSON.stringify([{ op:"ADD", field:"興趣", value:"游泳", evidence:text }]);
+      if (data.candidates) {
+        requests.push("複核");
+        return JSON.stringify(data.candidates[0].value==="Nano"?{accept:[],pending:[0]}:{accept:[0]});
+      }
+      requests.push(Array.isArray(data)?"提案":"未預期的格式");
+      const line=data.length-1;
+      const {text}=data[line];
+      if (text.includes("星露谷")) return JSON.stringify([{line,field:"目前遊玩",value:"星露谷"}]);
+      if (text.includes("Vim")) return JSON.stringify([{line,field:"常用軟體",value:"Vim",context:[0]}]);
+      if (text.includes("Calc")) return JSON.stringify([{line,field:"常用軟體",value:"Calc"}]);
+      if (text.includes("游泳")) return JSON.stringify([{line,field:"興趣",value:"游泳"}]);
       return "[]";
     } },
   }, () => ++now);
@@ -69,6 +76,36 @@ test("同頻道換人、相同名稱與跨伺服器隔離，原本的個人資�
   await profiles.manage(a, "clear");
   assert.deepEqual((await profiles.view(a)).facts, []);
   assert.equal((await profiles.view(b)).facts.length, 1);
+});
+
+test("Discord 自動記憶只用提案與複核，保留本人原句、停玩、還原與手動保護",async t=>{
+  const {profiles,learn,requests,changed}=await setup(t);
+  await learn(a,"我的星露谷卡到不能動");
+  assert.deepEqual(requests,["提案","複核"]);
+  assert.deepEqual((await profiles.view(a)).facts,[{key:"目前遊玩",value:"星露谷",source:"channel"}]);
+  await learn(a,"我現在在玩原神，星露谷 已經退坑了");
+  assert.deepEqual((await profiles.view(a)).facts.map(f=>f.value).sort(),["原神","星露谷"].sort());
+  assert.equal((await profiles.view(a)).facts.find(f=>f.value==="星露谷")?.key,"曾經遊玩");
+  assert.equal(await profiles.manage(a,"undo"),"restored");
+  assert.deepEqual((await profiles.view(a)).facts.map(f=>f.key),["目前遊玩"]);
+  await profiles.manage(a,"remember","常用軟體","Vim");
+  await learn(a,"Vim 我現在不用了");
+  assert.equal((await profiles.view(a)).facts.find(f=>f.value==="Vim")?.source,"manual");
+  assert.deepEqual(await profiles.view(b),{facts:[],pending:[]});
+  assert.equal(changed.length,4);
+});
+
+test("本人前句比較不阻擋新的工具習慣，當下用途不記，待確認不放進正式檔案",async t=>{
+  const {profiles,learn,requests}=await setup(t);
+  await learn(a,"Nano 還是 Vim");
+  await learn(a,"Vim 我幾乎每天都開");
+  await learn(b,"我在用 Calc 看影片");
+  await learn(c,"我常用 Nano");
+  assert.deepEqual(requests,["提案","複核","提案","複核"]);
+  assert.deepEqual((await profiles.view(a)).facts.map(f=>f.value),["Vim"]);
+  assert.deepEqual(await profiles.view(b),{facts:[],pending:[]});
+  assert.deepEqual(await profiles.view(c),{facts:[],pending:[{key:"常用軟體",value:"Nano"}]});
+  assert.equal(await profiles.manage(c,"dismiss","常用軟體"),"dismissed");
 });
 
 test("背景只處理允許頻道的本人自述，插話切斷短答，忘記後拒絕延遲事件", async t => {

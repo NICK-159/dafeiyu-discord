@@ -80,7 +80,7 @@ export class WorkingProfiles {
       const cursor = turn.replay && turn.channel ? state.replayed?.[turn.channel] : undefined;
       if ((cursor && BigInt(id) <= BigInt(cursor)) ||
           (turn.replay && turn.channel && state.lastReplay?.[turn.channel] === id) ||
-          (turn.auto && at <= Math.max(-1,...changes.values()))) {
+          ((turn.auto || turn.replay) && at <= Math.max(-1,...changes.values()))) {
         // 排隊期間已刪除或還原的舊發言連前文都不能留下。
         return {status:"stale",profile:profile as Profile,pending:state.pending,decisions,history:state.history};
       }
@@ -95,7 +95,7 @@ export class WorkingProfiles {
         status="forgotten";
       } else if (role!=="self") {
         if (!turn.replay) this.dialogue.add(context,role,text,at);
-      } else if (turn.auto && (typeof action==="object" && (action.op==="manual" || action.op==="forget") ||
+      } else if ((turn.auto || turn.replay) && (typeof action==="object" && (action.op==="manual" || action.op==="forget") ||
           /^(?:略過|還原上一筆|待確認|記憶歷史)/.test(text))) {
         // 公開聊天不可當成管理指令。
         status="ignored";
@@ -136,7 +136,7 @@ export class WorkingProfiles {
       else if (action!=="invalid") {
         conversation=true;
         decisions=await decide(client,text,profile,id,at,changes,review,
-          turn.replay?[]:this.dialogue.read(context,at));
+          turn.replay?[]:this.dialogue.read(context,at),turn.auto?{ttlDays:this.ttlDays}:undefined);
         if (changed(before,profile).length) status="saved";
         // 只待確認新鮮且允許的候選。歷史重播及已刪除項目不能再次出現在清單中。
         if (!turn.replay && at>Math.max(-1,...changes.values())) {

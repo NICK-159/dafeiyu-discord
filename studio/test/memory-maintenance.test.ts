@@ -28,9 +28,11 @@ const id = (n: number) => String(700000000000000000n + BigInt(n));
 const client: ChatCompleter = {
   async complete(messages) {
     const input = JSON.parse(String(messages[1]!.content));
-    const text = input.本人本輪 ?? input.本人發言;
+    if (input.candidates) return JSON.stringify({accept:[0]});
+    const text = Array.isArray(input) ? input.at(-1).text : input.本人本輪 ?? input.本人發言;
     const gpu = text.match(/RTX \d{4}/)?.[0];
     const value = gpu ?? (text.includes("游泳") ? "游泳" : "畫畫");
+    if (Array.isArray(input)) return JSON.stringify([{line:input.length-1,field:gpu?"GPU":"興趣",value}]);
     return JSON.stringify([{field:gpu ? "GPU" : "興趣",op:"ADD",value,evidence:text}]);
   },
 };
@@ -126,7 +128,7 @@ test("重播按原發言順序，排除 Bot、敏感內容、指令與其他頻�
   const store = await openProfileStore(root, db);
   let calls = 0;
   const profiles = new WorkingProfiles(store, {async complete(messages){
-    if (++calls===2) throw new Error("暫時中斷");
+    if (++calls===4) throw new Error("暫時中斷");
     return client.complete(messages);
   }},()=>2000,"discord");
   try {
@@ -136,7 +138,7 @@ test("重播按原發言順序，排除 Bot、敏感內容、指令與其他頻�
     assert.deepEqual(await run(),{candidates:2,processed:1,stale:1,saved:1});
     assert.deepEqual((await profiles.read(account)).profile.興趣?.map(e=>e.value),["游泳","畫畫"]);
     assert.equal((await run()).stale,2);
-    assert.equal(calls,3);
+    assert.equal(calls,6);
     await profiles.turn(account,{id:id(9),text:"忘記 興趣",at:1009});
   } finally { await store.close(); }
   await resetDiscordMemory(join(root,"history.sqlite"),root);
@@ -167,27 +169,27 @@ test("自動整理僅限成功同步的允許頻道，略過已在即時處理�
   const profiles = await openProfiles(root,{
     channels, auto:true, ttlDays:0, database:db,replayEnabled:true, isIdle:()=>true, changed:m=>changed.push(m.userId),
     client:{complete(messages){calls++;return client.complete(messages);}},
-  });
+  },()=>2000);
   try {
     const member = {guildId,userId:second};
     await profiles.learn({...member,channelId:channel,id:id(9),text:"我的興趣是畫畫",answer:"",at:1009,
       session:profiles.observe(member,channel)});
     const sync = new Map([[channel,guildId],[second,guildId]]);
     await profiles.replay(new Map([[second,guildId]]),bot,1010);
-    assert.equal(calls,1);
-    await Promise.all([profiles.replay(sync,bot,1010),profiles.replay(sync,bot,1010)]);
     assert.equal(calls,2);
+    await Promise.all([profiles.replay(sync,bot,1010),profiles.replay(sync,bot,1010)]);
+    assert.equal(calls,4);
     assert.deepEqual(changed,[second,userId]);
     assert.deepEqual((await profiles.view({guildId,userId})).facts.map(f=>f.value),["游泳"]);
     await profiles.replay(sync,bot,1010);
-    assert.equal(calls,2);
+    assert.equal(calls,4);
     archive.upsertMany([message(3,"我的 GPU 是 RTX 4070")]);
     await profiles.replay(sync,bot,2000);
-    assert.equal(calls,4);
+    assert.equal(calls,8);
     assert.ok((await profiles.view({guildId,userId})).facts.some(f=>f.value==="RTX 4070"));
     assert.equal((await profiles.view(member)).facts.length,2);
     await profiles.replay(sync,bot,2000);
-    assert.equal(calls,4);
+    assert.equal(calls,8);
   } finally {await profiles.close();}
 });
 
@@ -208,7 +210,7 @@ test("前景接手時中止歷史推論，閒置後重試同一則；關閉時�
     channels,auto:true,ttlDays:0,database:db,replayEnabled:true,client,isIdle:()=>idle,changed:()=>{},
     replayClient:signal=>({async complete(messages) {
       attempts++;
-      if (attempts===2) return client.complete(messages);
+      if (attempts===2 || attempts===3) return client.complete(messages);
       if (attempts===1) started.resolve(); else resumed.resolve();
       await new Promise<void>(resolve=>signal.addEventListener("abort",()=>resolve(),{once:true}));
       aborted.resolve();
@@ -222,7 +224,7 @@ test("前景接手時中止歷史推論，閒置後重試同一則；關閉時�
   assert.equal(db.prepare("SELECT count(*) n FROM working_memory_processed").get()?.n,0);
   idle=true;
   await job;
-  assert.equal(attempts,2);
+  assert.equal(attempts,3);
   assert.equal((await profiles.view({guildId,userId})).facts[0]?.value,"游泳");
   archive.upsertMany([message(2,"我的興趣是畫畫")]);
   const next=profiles.replay(guilds,bot,2000);

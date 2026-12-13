@@ -5,7 +5,7 @@ import { Mastra } from "@mastra/core";
 import { RequestContext } from "@mastra/core/request-context";
 import { observability } from "@mastra/server/handlers";
 import { z } from "zod";
-import { client, config, mainClient } from "./env.js";
+import { memoryJudge as client, config, mainClient } from "./env.js";
 import { openProfiles } from "../bot-memory.ts";
 import { createBotRuntime } from "../bot-runtime.mjs";
 import { studioStorage } from "../trace-storage.mjs";

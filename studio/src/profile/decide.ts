@@ -4,6 +4,7 @@ import { apply, fields, parseAction, valueSchema, type Field, type Profile } fro
 import { instructions, skip, supported, isStale, validate, type Changes } from "./extract.ts";
 import { contextFor, directUpdate, needsReview, type Review } from "./update.ts";
 import { followup, incomplete, shortAnswer, type Message } from "./dialogue.ts";
+import { decideMemory, usable } from "./evidence.ts";
 
 const operation=z.enum(["ADD","UPDATE","MOVE","REMOVE","KEEP","PENDING","IGNORE"]);
 export type Decision={op:z.infer<typeof operation>;field?:Field};
@@ -74,13 +75,12 @@ function verifiedShort(field:Field,text:string,value:string) {
 }
 
 export async function decide(client:ChatCompleter,text:string,profile:Profile,id:string,at:number,
-  changes:Changes,review:Review[],recent:Message[]=[]):Promise<Decision[]> {
+  changes:Changes,review:Review[],recent:Message[]=[],automatic?:{ttlDays:number}):Promise<Decision[]> {
   const ignored:Decision[]=[{op:"IGNORE"}];
-  if (skip(text) || nonFact.test(text) || incomplete(text)) return ignored;
+  if ((automatic ? !usable(text) : skip(text)) || nonFact.test(text) || incomplete(text)) return ignored;
   const answer=shortAnswer(text)?followup(recent):undefined;
   if (shortAnswer(text) && !answer && /^(?:RTX|GTX|RX)?\s*\d{3,5}(?:\s*Ti)?[啊喔啦。!！]?$/i.test(text)) return ignored;
-  if (!answer && shortAnswer(text) && !/玩|養|研究|主系統|興趣|用的|作業系統|顯卡|CPU|GPU|RAM/i.test(text)) return ignored;
-  const context=contextFor((answer?.text??"")+" "+text,profile,at);
+  if (!automatic && !answer && shortAnswer(text) && !/玩|養|研究|主系統|興趣|用的|作業系統|顯卡|CPU|GPU|RAM/i.test(text)) return ignored;
   const direct=directUpdate(text,profile);
   const rows:{field:Field;op:z.infer<typeof record>["op"];value:string;evidence:string}[]=[];
   const name=requestedName(text);
@@ -100,7 +100,26 @@ export async function decide(client:ChatCompleter,text:string,profile:Profile,id
       if (item) rows.push({field,op:"REMOVE",value:item.value,evidence:text});
     }
   }
-  if (!rows.length) {
+  const clauses=text.split(/[，,。；;]/u).map(part=>part.trim()).filter(Boolean);
+  if (!rows.length && automatic && clauses.length===2 && !possibly.test(text)) {
+    // 同一句明確換遊戲時先核對已知的停玩目標，兩項一起提交，還原時也一起還原。
+    const [start,end]=clauses as [string,string];
+    const next=parseAction(start);
+    const stop=directUpdate(end,profile);
+    if (typeof next==="object" && next.op==="statement" && next.field==="目前遊玩" &&
+        stop?.op==="stop" && !same(next.value,stop.value)) {
+      rows.push({field:next.field,op:"set",value:next.value,evidence:start},stop);
+    }
+  }
+  if (!rows.length && automatic) {
+    // 本人剛提到的設備型號可以直接核對，機器人的追問不能作為證據。
+    if (answer && verifiedShort(answer.field,text,short) && valueSchema.safeParse(short).success) {
+      rows.push({field:answer.field,op:"set",value:short,evidence:text});
+    } else {
+      return decideMemory(client,text,profile,id,at,changes,review,recent,automatic.ttlDays,answer?.field);
+    }
+  } else if (!rows.length) {
+    const context=contextFor((answer?.text??"")+" "+text,profile,at);
     // 沒有相關舊值的獨立自述沿用短提示。只有需要比對或承接上下文才要求模型分類變更。
     const compare=!!answer || Object.keys(context).length>0 || /沒再|不再|不養|不用|沒有養|沒興趣|退坑|也一樣|改成|前面那個/.test(text);
     const previous=recent.map(m=>[m.role==="self"?"本人":"大肥魚",m.text]);
@@ -116,7 +135,6 @@ export async function decide(client:ChatCompleter,text:string,profile:Profile,id
       rows.push({field:answer.field,op:"set",value:short,evidence:text});
   }
   // 逐句核對單一遊戲名稱和已知的停玩項目。只補模型遺漏的動作，不能推翻 KEEP 或 PENDING。
-  const clauses=text.split(/[，,。；;]/u).map(part=>part.trim()).filter(Boolean);
   if (clauses.length<=3 && !possibly.test(text) && !/別人|室友|同事|朋友|他|她|同學|隊友|轉述|說/.test(text)) {
     let selfGame=false;
     for (const clause of clauses) {

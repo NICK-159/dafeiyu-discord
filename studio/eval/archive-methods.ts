@@ -99,8 +99,9 @@ export async function predict(plan:Plan, lines:Line[], scope:string, store:Worki
   }
   const profiles=new Map<string,Profile>();
   for (const [i,l] of turns(lines,plan==="B").entries()) {
+    // A、B 只重播舊版基準，不能走 Discord 自動記憶的 D 流程。
     const result=await store.turn(scope+l.speaker,{
-      id:String(100000000000000000n + BigInt(i)), channel:"100000000000000001", text:l.text,at:l.at,auto:true,replay:true,
+      id:String(100000000000000000n + BigInt(i)), channel:"100000000000000001", text:l.text,at:l.at,replay:true,
     },client);
     profiles.set(l.speaker,result.profile);
   }
