@@ -3,7 +3,7 @@ import type { AsrProvider } from "./asr.js";
 import type { SongRenderer } from "./song-renderer.js";
 import { SingingSession } from "./singing.js";
 import { sanitizeSpeaker, type Replier } from "../core/chat.js";
-import type { VoiceTextBridgeContext } from "../discord/liveness.js";
+import { stripLeadingMoodTags, type VoiceTextBridgeContext } from "../discord/liveness.js";
 import type { OverlayUpdate } from "../live2d/overlay.js";
 import {
   SPEECH_LANG_TAG_PROMPT_SECTION,
@@ -725,7 +725,7 @@ export class VoiceChatPipeline {
     let early: { prefix: string; sentence: TaggedSpokenSentence; playback: Promise<boolean>; ready: number; start: number } | undefined;
     const preview = (text: string) => {
       if (!tts || early || signal.aborted) return;
-      const first = firstPlayableSpeech(text, speechEmotions);
+      const first = firstPlayableSpeech(stripLeadingMoodTags(text), speechEmotions);
       if (!first) return;
       const { prefix, sentence } = first;
       const start = Date.now();
@@ -795,6 +795,7 @@ export class VoiceChatPipeline {
         batch.replySpeaker,
         {
           ...preferences,
+          moodOwner: batch.userIds.size === 1 ? owner.userId : null,
           priority: "high",
           ...(tts && useTaggedReply ? { stream: { signal, preview } } : {}),
           ...(transcriptEpoch !== undefined ? { transcriptEpoch } : {}),

@@ -277,6 +277,18 @@ export interface ReplyContext {
   priority?: QueuePriority;
   /** 本次請求略過 Live2D 提示詞注入與動作觸發（例如語音連線中讓文字純回覆，不搶 Live2D）。 */
   skipLive2d?: boolean;
+  /** 僅供本機心情索引。多人同輪傳 null，不共用任何一位成員的情緒。 */
+  moodOwner?: string | null;
+}
+
+export type ReplyHookOptions = Pick<ReplyContext, "skipLive2d" | "moodOwner">;
+
+function replyHookOptions(context?: ReplyContext): ReplyHookOptions | undefined {
+  if (!context?.skipLive2d && context?.moodOwner === undefined) return;
+  return {
+    ...(context.skipLive2d ? { skipLive2d: true } : {}),
+    ...(context.moodOwner !== undefined ? { moodOwner: context.moodOwner } : {}),
+  };
 }
 
 export interface Replier {
@@ -321,14 +333,14 @@ export interface ChatEngineOptions {
   /** 有剩餘預算才放入的背景話題，不排擠人設與互動規則。 */
   getSystemPromptTail?: (budget: number) => string | undefined;
   /** 每次組裝 prompt 時附加於 system prompt 尾端的補充段落（例如 Live2D 可用表情）；內容應跨輪穩定。 */
-  getSystemPromptAddon?: (channelId: string, opts?: { skipLive2d?: boolean }) => string | undefined;
+  getSystemPromptAddon?: (channelId: string, opts?: ReplyHookOptions) => string | undefined;
   /** 每次組裝 prompt 時附加於「本輪脈絡」的變動段落（例如目前時間、心情、Live2D 目前表情）。 */
   getTurnContextAddon?: (
     channelId: string,
-    opts?: { skipLive2d?: boolean },
+    opts?: ReplyHookOptions,
   ) => readonly TurnContextSection[] | undefined;
   /** 在寫入歷史與繁體轉換前處理模型原始回覆（例如剝除內聯 Live2D 標籤並觸發動作）。 */
-  transformReply?: (rawReply: string, channelId: string, opts?: { skipLive2d?: boolean }) => string;
+  transformReply?: (rawReply: string, channelId: string, opts?: ReplyHookOptions) => string;
   formatReply?: (text: string) => string;
   tools?: ToolRegistry;
   maxToolRounds?: number;
@@ -470,12 +482,12 @@ export class ChatEngine implements Replier {
   private readonly budgetPercentages: BudgetPercentages;
   private readonly getSystemPromptTail: ChatEngineOptions["getSystemPromptTail"];
   private readonly getSystemPromptAddon:
-    | ((channelId: string, opts?: { skipLive2d?: boolean }) => string | undefined)
+    | ((channelId: string, opts?: ReplyHookOptions) => string | undefined)
     | undefined;
   private readonly getTurnContextAddon: ChatEngineOptions["getTurnContextAddon"];
   private readonly promptCacheLayout: boolean;
   private readonly transformReply:
-    | ((rawReply: string, channelId: string, opts?: { skipLive2d?: boolean }) => string)
+    | ((rawReply: string, channelId: string, opts?: ReplyHookOptions) => string)
     | undefined;
   private readonly formatReply: ((text: string) => string) | undefined;
   private readonly tools: ToolRegistry | undefined;
@@ -572,7 +584,7 @@ export class ChatEngine implements Replier {
       const finalize: TurnPlan["finalize"] = (rawAnswer, startReaction) => {
         context?.stream?.signal.throwIfAborted();
         const afterContext = context?.onRawReply ? context.onRawReply(rawAnswer) : rawAnswer;
-        const hookOpts = context?.skipLive2d ? { skipLive2d: true } : undefined;
+        const hookOpts = replyHookOptions(context);
         const transformed = this.transformReply
           ? this.transformReply(afterContext, channelId, hookOpts)
           : afterContext;
@@ -920,7 +932,7 @@ export class ChatEngine implements Replier {
     staleContext = false,
   ): BuiltPrompt {
     const images = context?.images ?? [];
-    const hookOpts = context?.skipLive2d ? { skipLive2d: true } : undefined;
+    const hookOpts = replyHookOptions(context);
     const extra = context?.extraSystemPrompt;
     const extraParts: readonly (string | undefined)[] =
       typeof extra === "string" ? [extra] : (extra ?? []);

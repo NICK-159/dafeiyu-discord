@@ -122,7 +122,13 @@ export interface ParsedLivenessReply {
 }
 
 const REACT_TAG_RE = /\[react\s*[:：]\s*([^\]\r\n]*)\]/gi;
-const MOOD_TAG_RE = /\[mood\s*[:：]\s*([^\]\r\n]{1,20})\]/gi;
+const MOOD_TAG_RE = /\[\s*moods?\s*[:：]\s*([^\]\r\n]{1,20})\]/gi;
+const LEADING_MOOD_NOISE = /^\s*(?:\[\s*moo[dl]s?\s*\]\s*)+/i;
+// 只略過串流首句前已完整的心情標記，補話及其他控制指令等完整回覆再處理。
+export function stripLeadingMoodTags(text: string): string {
+  return text.replace(MOOD_TAG_RE, "").replace(LEADING_MOOD_NOISE, "").trimStart();
+}
+
 const FOLLOWUP_TAG_RE = /\[followup\s*[:：]\s*([^\]\r\n]{1,120})\]/gi;
 // 嚴格驗證單一標準 Unicode 表情符號（可含變體選擇符或 ZWJ 組合），拒絕任意字串注入
 // Node 24 的 Unicode 字串屬性包含旗幟、膚色、按鍵、ZWJ 及區域旗標序列。
@@ -139,7 +145,9 @@ export function parseAndStripLivenessTags(raw: string, allowCustom?: (name: stri
   let mood: string | undefined;
   let followup: string | undefined;
 
-  let stripped = raw.replace(REACT_TAG_RE, (_m, val: string) => {
+  // 偶發的角色外旁白不送到聊天室，也不讓旁白裡的標記改變心情。
+  const dialogue = raw.replace(/^\s*\[ooc\][\s\S]*?\[\/ooc\]\s*/i, "");
+  let stripped = dialogue.replace(REACT_TAG_RE, (_m, val: string) => {
     const candidate = val.trim();
     if (!reactionEmoji && isValidReactionEmoji(candidate)) reactionEmoji = candidate;
     else if (!reactionEmoji && allowCustom) {
@@ -166,6 +174,7 @@ export function parseAndStripLivenessTags(raw: string, allowCustom?: (name: stri
   });
 
   const text = stripped
+    .replace(LEADING_MOOD_NOISE, "")
     .replace(/^[ \t]+/gm, (spaces, offset: number) => (offset === 0 ? "" : spaces))
     .replace(/[ \t]{2,}/g, " ")
     .replace(/\n{3,}/g, "\n\n")
@@ -173,7 +182,7 @@ export function parseAndStripLivenessTags(raw: string, allowCustom?: (name: stri
 
   // 模型偶爾把整句包進補話標籤。只送一次正文，不排程第二則或消耗補話冷卻。
   if (!text && followup) return { text: followup, reactionEmoji, mood, followup: undefined };
-  return { text, reactionEmoji, mood, followup };
+  return { text, reactionEmoji, mood, followup: isAnnoyed(mood) ? undefined : followup };
 }
 
 const LIVE2D_MOOD_HINTS: ReadonlyArray<[RegExp, string]> = [
@@ -362,16 +371,25 @@ export class ChannelDiaryStore {
 }
 
 export interface LivenessPromptOptions {
+  moodOwner?: string | null | undefined;
   allowReact: boolean;
   allowFollowup: boolean;
   allowMood?: boolean;
   recentDiaries?: readonly ChannelDiaryEntry[];
 }
 
-/** 追蹤每個頻道的互動時間、情緒慣性、補話冷卻與名字插嘴冷卻。 */
+function isAnnoyed(mood?: string): boolean {
+  return !!mood && /不爽|不耐煩|火大|生氣|惱火|氣噗噗|憤怒|煩躁|暴怒/.test(mood);
+}
+
+// 同一頻道的心情依成員分開，互動間隔與冷卻仍為全頻道共用。
+function moodKey(channelId: string, owner?: string): string {
+  return owner === undefined ? channelId : JSON.stringify([channelId, owner]);
+}
+
 export class LivenessTracker {
   private readonly lastInteractionAt = new Map<string, number>();
-  private readonly channelMoods = new Map<string, { mood: string; updatedAt: number }>();
+  private readonly moods = new Map<string, { mood: string; until: number }>();
   private readonly lastFollowupAt = new Map<string, number>();
   private readonly lastNameTriggerAt = new Map<string, number>();
 
@@ -388,21 +406,28 @@ export class LivenessTracker {
     return this.options.now ? this.options.now() : Date.now();
   }
 
-  getMood(channelId: string): string {
-    const entry = this.channelMoods.get(channelId);
+  getMood(channelId: string, owner?: string | null): string {
+    if (owner === null) return "平靜";
+    const key = moodKey(channelId, owner);
+    const entry = this.moods.get(key);
     if (!entry) return "平靜";
-    const decayMs = this.options.moodDecayMs ?? DEFAULT_MOOD_DECAY_MS;
-    if (this.now() - entry.updatedAt > decayMs) {
-      this.channelMoods.delete(channelId);
+    if (this.now() >= entry.until) {
+      this.moods.delete(key);
       return "平靜";
     }
     return entry.mood;
   }
 
-  setMood(channelId: string, mood: string): void {
+  setMood(channelId: string, mood: string, owner?: string | null): void {
     const cleaned = mood.trim();
-    if (!cleaned) return;
-    this.channelMoods.set(channelId, { mood: cleaned, updatedAt: this.now() });
+    if (!cleaned || owner === null) return;
+    const key = moodKey(channelId, owner);
+    const now = this.now();
+    for (const [id, entry] of this.moods) if (entry.until <= now) this.moods.delete(id);
+    const decay = this.options.moodDecayMs ?? DEFAULT_MOOD_DECAY_MS;
+    const duration = isAnnoyed(cleaned) ? Math.min(decay, 5 * 60_000) : decay;
+    if (cleaned === "平靜") this.moods.delete(key);
+    else this.moods.set(key, { mood: cleaned, until: now + duration });
   }
 
   recordInteraction(channelId: string): void {
@@ -435,12 +460,16 @@ export class LivenessTracker {
   }
 
   /** 狀態行：台灣時間、作息、心情與本頻道互動間隔（每輪都會變）。 */
-  private buildStatusLine(channelId: string): string {
+  private buildStatusLine(channelId: string, owner?: string | null): string {
     const nowMs = this.now();
     const schedule = getTaipeiSchedule(new Date(nowMs));
-    const mood = this.getMood(channelId);
+    const mood = this.getMood(channelId, owner);
     const gap = formatElapsedGap(this.lastInteractionAt.get(channelId), nowMs);
-    return `- 現在台灣時間：${schedule.displayTime}｜你正在：${schedule.activity}｜目前心情：${mood}｜本頻道互動：${gap}`;
+    const note = owner === null ? "多人同輪，各自回應，不遷怒。" :
+      owner === undefined ? "" : isAnnoyed(mood)
+        ? "只在這次又鬧時嗆回去。道歉就收氣。正常問候、換話題請直接恢復親切，完全不提先前的事。"
+        : "只接眼前這位的話，不混用別人的經歷和情緒。若他正對你性騷擾或逼你服從，只回一句兇的，禁止安撫或另開話題。";
+    return `- 現在台灣時間：${schedule.displayTime}｜你正在：${schedule.activity}｜目前心情：${mood}｜本頻道互動：${gap}${note ? "\n- " + note : ""}`;
   }
 
   /**
@@ -461,11 +490,11 @@ export class LivenessTracker {
    */
   buildTurnStateSections(
     channelId: string,
-    opts: Pick<LivenessPromptOptions, "recentDiaries"> = {},
+    opts: Pick<LivenessPromptOptions, "recentDiaries" | "moodOwner"> = {},
   ): { status: string; diary?: string } {
     const diaryLine = buildDiaryLine(opts.recentDiaries);
     return {
-      status: ["## 目前狀態", this.buildStatusLine(channelId)].join("\n"),
+      status: ["## 目前狀態", this.buildStatusLine(channelId, opts.moodOwner)].join("\n"),
       ...(diaryLine ? { diary: diaryLine } : {}),
     };
   }
@@ -475,7 +504,7 @@ export class LivenessTracker {
    * 內容每輪都會變，放進 system prompt 會讓端點的前綴快取失效。
    */
   buildPromptSection(channelId: string, opts: LivenessPromptOptions): string {
-    const lines = ["## 目前狀態與互動節奏", this.buildStatusLine(channelId)];
+    const lines = ["## 目前狀態與互動節奏", this.buildStatusLine(channelId, opts.moodOwner)];
     const diaryLine = buildDiaryLine(opts.recentDiaries);
     if (diaryLine) lines.push(diaryLine);
     lines.push(...buildControlLines(opts));
@@ -503,7 +532,7 @@ function buildControlLines(
   }
   if (opts.allowMood !== false) {
     controls.push(
-      "心情延續（選用）：當對話讓你心情明顯改變時，可在開頭加 `[mood:心情詞]`（如 `[mood:開心]`、`[mood:害羞]`、`[mood:好奇]`、`[mood:小鼓腮]`）。",
+      "心情改變時在開頭加 `[mood:心情詞]`，如 `[mood:開心]`、`[mood:害羞]`。被冒犯用 `[mood:不爽]`，反覆被鬧用 `[mood:火大]`，消氣或恢復正常聊天用 `[mood:平靜]`。",
     );
   }
   if (opts.allowFollowup) {

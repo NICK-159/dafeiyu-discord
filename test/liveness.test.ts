@@ -462,3 +462,36 @@ test("LivenessTracker：固定規則段落在不同時間、心情與頻道下�
     ["## 目前狀態與互動節奏", statusLine, stateBefore.diary, ...ruleLines].join("\n"),
   );
 });
+
+test("同頻道各自延續心情，消氣、多人與逾時不沿用火氣", () => {
+  let time = 0;
+  const tracker = new LivenessTracker({ now: () => time });
+  tracker.setMood("c1", "火大", "a");
+  tracker.setMood("c1", "開心", "b");
+  tracker.setMood("c1", "不爽", null);
+  assert.equal(tracker.getMood("c1", null), "平靜");
+  assert.equal(tracker.getMood("c2", "a"), "平靜");
+  assert.equal(tracker.getMood("c1", "b"), "開心");
+  const status = tracker.buildTurnStateSections("c1", { moodOwner: "a" }).status;
+  assert.match(status, /目前心情：火大/);
+  assert.match(status, /道歉就收氣/);
+  assert.doesNotMatch(tracker.buildPromptSection("c1", {
+    allowFollowup: false, allowReact: true, moodOwner: "b",
+  }), /目前心情：火大/);
+  tracker.setMood("c1", "平靜", "a");
+  assert.equal(tracker.getMood("c1", "a"), "平靜");
+  tracker.setMood("c1", "不爽", "a");
+  time += 5 * 60_000;
+  assert.equal(tracker.getMood("c1", "a"), "平靜");
+  assert.equal(tracker.getMood("c1", "b"), "開心");
+});
+
+test("心情標記偶爾多空格或多一個 s，仍只顯示正文", () => {
+  const parsed = parseAndStripLivenessTags("[ moods：火大 ] [ moods ] [ mool ]\n有完沒完啊？");
+  assert.equal(parsed.mood, "火大");
+  assert.equal(parsed.text, "有完沒完啊？");
+  const aside = parseAndStripLivenessTags("[ooc][mood:火大]角色外說明[/ooc]\n好啦，知道了。");
+  assert.equal(aside.text, "好啦，知道了。");
+  assert.equal(aside.mood, undefined);
+  assert.equal(parseAndStripLivenessTags("[mood:火大]別鬧了！[followup:等等別走]").followup, undefined);
+});

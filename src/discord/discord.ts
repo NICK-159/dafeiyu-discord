@@ -1459,6 +1459,7 @@ async function handleMessage(
 
   let answer: string;
   let repliedOk = false;
+  let pendingMood: string | undefined;
   let pendingReaction: string | undefined;
   let pendingFollowup: string | undefined;
 
@@ -1477,9 +1478,7 @@ async function handleMessage(
       onRawReply: (rawReply) => {
         const parsed = parseAndStripLivenessTags(rawReply, name => !!custom?.resolve(name));
         pendingReaction = parsed.reactionEmoji;
-        if (parsed.mood && tracker && livenessCfg?.moodEnabled !== false) {
-          tracker.setMood(message.channelId, parsed.mood);
-        }
+        pendingMood = parsed.mood;
         if (parsed.followup && livenessCfg?.followupEnabled) {
           pendingFollowup = parsed.followup;
         }
@@ -1493,6 +1492,9 @@ async function handleMessage(
       },
     });
     repliedOk = true;
+    // 明示心情優先於 Live2D 的表情推測，只更新這位發言者。
+    if (pendingMood && livenessCfg?.moodEnabled !== false)
+      tracker?.setMood(message.channelId, pendingMood, message.author.id);
     tracker?.recordInteraction(message.channelId);
     if (message.guildId) {
       options.recentTextBridge?.recordTextTurn(

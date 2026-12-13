@@ -1036,3 +1036,10 @@ test("ChatEngine：語氣標記只經 onFormattedReply 交給語音，回傳值�
     assert.ok(lastCall.some((m) => m.role === "assistant" && m.content === "夠了喔！"));
   }
 });
+
+test("生氣回嗆時心情標記不阻塞語音首句，聲線照用生氣", async () => {
+  const { provider, calls } = makeProvider(sampleEmotions());
+  await runVoiceTurn(provider, "[tone:生氣]有完沒完啊？", "有完沒完啊？",
+    ["[mood:火", "[mood:火大][tone:生氣]有完沒完啊？"]);
+  assert.deepEqual(calls.map(c => [c.text, c.emotion]), [["有完沒完啊？", "生氣"]]);
+});

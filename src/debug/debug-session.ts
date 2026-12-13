@@ -148,10 +148,10 @@ export class DebugChatSession {
       ...(options.budgetPercentages ? { budgetPercentages: options.budgetPercentages } : {}),
       ...(options.promptCacheLayout !== undefined ? { promptCacheLayout: options.promptCacheLayout } : {}),
       // 比照 Discord 文字路徑的 transformReply：兜底剝除殘留的 [react/mood/followup] 標籤。
-      transformReply: (raw, channelId) => {
+      transformReply: (raw, channelId, opts) => {
         const parsed = parseAndStripLivenessTags(raw);
         if (parsed.mood && options.liveness.moodEnabled) {
-          this.tracker.setMood(channelId, parsed.mood);
+          this.tracker.setMood(channelId, parsed.mood, opts?.moodOwner);
         }
         return parsed.text;
       },
@@ -459,7 +459,7 @@ export class DebugChatSession {
         onRawReply: (rawReply) => {
           const parsed = parseAndStripLivenessTags(rawReply);
           if (parsed.reactionEmoji && liveness.reactionsEnabled) reaction = parsed.reactionEmoji;
-          if (parsed.mood && liveness.moodEnabled !== false) this.tracker.setMood(channelId, parsed.mood);
+          if (parsed.mood && liveness.moodEnabled !== false) this.tracker.setMood(channelId, parsed.mood, identity.id);
           if (parsed.followup && liveness.followupEnabled) followup = parsed.followup;
           return parsed.text;
         },
@@ -504,7 +504,7 @@ export class DebugChatSession {
       ...(ok && reaction ? { reaction } : {}),
       ...(ok && followup ? { followup } : {}),
       followupAllowed,
-      mood: this.tracker.getMood(channelId),
+      mood: this.tracker.getMood(channelId, identity.id),
       llmCalls: [...this.calls],
       toolCalls: [...this.toolCalls],
       ...(this.lastLayout ? { promptLayout: this.lastLayout } : {}),

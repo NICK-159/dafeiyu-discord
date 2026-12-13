@@ -269,7 +269,7 @@ test("buildTextReplyContext：記憶頻道完整組裝，system 為 人設 → �
   assert.deepEqual(calls.persona, [GUILD]);
   assert.equal(calls.liveness.length, 1);
   assert.equal(calls.liveness[0]!.channelId, CHANNEL);
-  assert.deepEqual(calls.liveness[0]!.opts, { recentDiaries: ctx.recentDiaries });
+  assert.deepEqual(calls.liveness[0]!.opts, { recentDiaries: ctx.recentDiaries, moodOwner: MING });
   assert.deepEqual(calls.livenessStatic, [{ allowReact: true, allowFollowup: true, allowMood: true }]);
 
   // system 只留穩定段落；每輪變動的日記、活動感知與狀態放 turnContext。
@@ -361,7 +361,7 @@ test("buildTextReplyContext：條件分支（無來源不規劃、空規劃不�
     guildId: GUILD, channelId: CHANNEL, authorId: MING, speaker: "小明", baseText: "早安", isMemoryChannel: true,
   });
   assert.equal(diaryOff.calls.diaries.length, 0);
-  assert.deepEqual(diaryOff.calls.liveness[0]!.opts, { recentDiaries: [] });
+  assert.deepEqual(diaryOff.calls.liveness[0]!.opts, { recentDiaries: [], moodOwner: MING });
   assert.deepEqual(diaryOff.calls.livenessStatic, [
     { allowReact: false, allowFollowup: false, allowMood: false },
   ]);
@@ -778,7 +778,7 @@ test("Debug 迴圈：/who /as /channel /debug /prompt /reset 全流程，跑完�
     );
     const secondTurnContext = textOf(second.at(-2));
     assert.ok(secondTurnContext.startsWith(TURN_CONTEXT_HEADER));
-    assert.match(secondTurnContext, /目前心情：開心/, "心情只在本次模擬內延續");
+    assert.match(secondTurnContext, /目前心情：平靜/, "切換為陌生人後不沿用小明的心情");
     assert.ok(!secondTurnContext.includes("明哥"), "陌生人沒有個人記憶，延續輪不會送出別人的記憶");
     assert.ok(!secondTurnContext.includes("近期深海日記"), "小日記文字沒變，延續輪不重送");
     assert.equal(

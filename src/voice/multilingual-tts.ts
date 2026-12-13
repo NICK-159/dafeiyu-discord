@@ -37,6 +37,7 @@ export function buildSpeechEmotionPromptSection(emotions: readonly string[]): st
     `- 只有當某一句話的情緒明顯是下列其中一種時，才在那句話的最前面加上對應標記：${tags}。`,
     `- 標記從它所在的那一句開始生效，持續到下一個語氣標記或回覆結束；情緒過了、要回到預設語氣時寫 [tone:${SPEECH_EMOTION_RESET_NAME}]。`,
     `- 格式範例：[tone:${first}]第一句話。[tone:${SPEECH_EMOTION_RESET_NAME}]第二句話。`,
+    ...(names.includes("生氣") ? ["- 真的被糾纏到發火時才用 [tone:生氣]，心情標記無法切換聲線。對方道歉或換人就恢復自然語氣。"] : []),
     "- 語氣要符合那句話實際的內容，不要為了有變化而加，也不要整段回覆都用同一種強烈語氣（例如每句都生氣）。",
     "- 只能使用上面列出的名稱，不要自創其他名稱；語氣標記可以和其他標記並用，放在那句話的最前面即可。",
   ].join("\n");

@@ -1118,3 +1118,16 @@ test("ChatCompletionsClient 回報 prompt 與快取 token 用量，欄位不存�
   );
   assert.equal(await throwing.complete(user), "一");
 });
+
+test("回覆前後的心情索引只傳給本機 hook，保留多人同輪的 null", async () => {
+  const completer = new FakeCompleter(() => "嗨");
+  const owners: (string | null | undefined)[] = [];
+  const engine = makeEngine(completer, {
+    getTurnContextAddon: (_channel, opts) => { owners.push(opts?.moodOwner); return []; },
+    transformReply: (raw, _channel, opts) => { owners.push(opts?.moodOwner); return raw; },
+  });
+  await engine.reply("voice:1", "你好", "小明", { moodOwner: "private-user-key" });
+  await engine.reply("voice:1", "哈囉", undefined, { moodOwner: null });
+  assert.deepEqual(owners, ["private-user-key", "private-user-key", null, null]);
+  assert.doesNotMatch(JSON.stringify(completer.calls), /private-user-key/);
+});

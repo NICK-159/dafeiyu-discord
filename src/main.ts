@@ -2,7 +2,7 @@ import { startStudio } from "./studio-start.js";
 import { loadSongRenderer } from "./voice/song-renderer.js";
 import { openWorkingMemory, type WorkingMemory } from "./memory/working.js";
 import { createInterface } from "node:readline";
-import { ChatEngine, type PromptLayoutInfo, type TurnContextSection } from "./core/chat.js";
+import { ChatEngine, type PromptLayoutInfo, type ReplyHookOptions, type TurnContextSection } from "./core/chat.js";
 import { runChatLoop } from "./cli.js";
 import {
   ConfigError,
@@ -153,7 +153,7 @@ async function main(): Promise<void> {
         }),
     // system prompt 補充段：快取友善配置下只放跨輪不變的文字（Live2D 能力說明、心情標籤規則）；
     // 每輪變動的部分（Live2D 目前表情、時間感與心情狀態）改由 getTurnContextAddon 放進「本輪脈絡」。
-    getSystemPromptAddon: (channelId: string, opts?: { skipLive2d?: boolean }) => {
+    getSystemPromptAddon: (channelId: string, opts?: ReplyHookOptions) => {
       const cacheLayout = config.promptCacheLayout;
       const parts: string[] = [];
       if (!opts?.skipLive2d) {
@@ -171,25 +171,25 @@ async function main(): Promise<void> {
         };
         const section = cacheLayout
           ? livenessTracker.buildStaticPromptSection(livenessOpts)
-          : livenessTracker.buildPromptSection(channelId, livenessOpts);
+          : livenessTracker.buildPromptSection(channelId, { ...livenessOpts, moodOwner: opts?.moodOwner });
         if (section) parts.push(section);
       }
       return parts.length > 0 ? parts.join("\n\n") : undefined;
     },
-    getTurnContextAddon: (channelId: string, opts?: { skipLive2d?: boolean }) => {
+    getTurnContextAddon: (channelId: string, opts?: ReplyHookOptions) => {
       if (!config.promptCacheLayout) return undefined;
       const parts: TurnContextSection[] = [];
       if (!opts?.skipLive2d) parts.push({ key: "Live2D 目前表情", text: vts?.getPromptStateSection() });
       if (cliMode || channelId.startsWith("voice:")) {
         parts.push({
           key: "目前狀態",
-          text: livenessTracker.buildTurnStateSections(channelId).status,
+          text: livenessTracker.buildTurnStateSections(channelId, { moodOwner: opts?.moodOwner }).status,
           always: true,
         });
       }
       return parts;
     },
-    transformReply: (raw: string, channelId: string, opts?: { skipLive2d?: boolean }) => {
+    transformReply: (raw: string, channelId: string, opts?: ReplyHookOptions) => {
       let current = raw;
       if ((vts || activityHub) && parseLive2dTags) {
         const parsedLive2d = parseLive2dTags(current);
@@ -205,7 +205,7 @@ async function main(): Promise<void> {
           }
           if (config.liveness.moodEnabled) {
             const inferred = inferMoodFromLive2dDirectives(parsedLive2d.directives);
-            if (inferred) livenessTracker.setMood(channelId, inferred);
+            if (inferred) livenessTracker.setMood(channelId, inferred, opts?.moodOwner);
           }
         }
         current = parsedLive2d.text;
@@ -213,7 +213,7 @@ async function main(): Promise<void> {
       // 兜底剝除可能殘留的 [react/mood/followup] 標籤（例如語音或終端機模式），確保絕不外露
       const parsedLiveness = parseAndStripLivenessTags(current);
       if (parsedLiveness.mood && config.liveness.moodEnabled) {
-        livenessTracker.setMood(channelId, parsedLiveness.mood);
+        livenessTracker.setMood(channelId, parsedLiveness.mood, opts?.moodOwner);
       }
       if (cliMode || channelId.startsWith("voice:")) {
         livenessTracker.recordInteraction(channelId);

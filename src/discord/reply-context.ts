@@ -117,7 +117,7 @@ export interface TextReplyContext {
   /** 可直接展開傳給 Replier.reply() 的選項（只含本函式負責的欄位）。 */
   replyOptions: Pick<
     ReplyContext,
-    "historyOverride" | "formatMemory" | "formatArchive" | "extraSystemPrompt" | "turnContext" | "memoryKey" | "isolateMemory"
+    "historyOverride" | "formatMemory" | "formatArchive" | "extraSystemPrompt" | "turnContext" | "memoryKey" | "isolateMemory" | "moodOwner"
   >;
 }
 
@@ -211,7 +211,7 @@ export async function buildTextReplyContext(
     livenessSection = sources.livenessTracker?.buildStaticPromptSection(livenessOpts);
     extraSystemPrompt = [guildPersonaSection, livenessSection].filter(Boolean).join("\n\n") || undefined;
     // 每輪變動的段落進「本輪脈絡」：小日記 → 呼叫端附加段落（成員活動感知）→ 目前狀態。
-    const state = sources.livenessTracker?.buildTurnStateSections(channelId, { recentDiaries });
+    const state = sources.livenessTracker?.buildTurnStateSections(channelId, { recentDiaries, moodOwner: authorId });
     // 狀態行每輪都送；小日記與附加段落在延續輪只有文字變了才重送。
     turnContext = [
       { key: "近期深海日記", text: state?.diary },
@@ -220,7 +220,7 @@ export async function buildTextReplyContext(
     ].filter((section) => Boolean(section.text));
   } else {
     livenessSection = sources.livenessTracker
-      ? sources.livenessTracker.buildPromptSection(channelId, { ...livenessOpts, recentDiaries })
+      ? sources.livenessTracker.buildPromptSection(channelId, { ...livenessOpts, recentDiaries, moodOwner: authorId })
       : undefined;
     // 舊順序固定：伺服器人設 → 互動節奏 → 呼叫端附加段落。
     extraSystemPrompt =
@@ -240,6 +240,7 @@ export async function buildTextReplyContext(
     extraSystemPrompt,
     turnContext,
     replyOptions: {
+      moodOwner: authorId,
       ...(sources.workingMemory ? { isolateMemory: true } : {}),
       ...(historyOverride !== undefined ? { historyOverride } : {}),
       ...(personalFacts.length > 0
