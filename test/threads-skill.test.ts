@@ -79,6 +79,7 @@ test("4096 預算下切換技能，無關輪次即使偽造呼叫也不能執行
           active ? ["get_current_time", "web_search", "threads"] : ["get_current_time", "web_search"],
         );
         assert.equal(String(messages[0]?.content).includes(threadsInstructions()), active);
+        assert.equal(String(messages[0]?.content).split("## 朋友分享東西時").length, 2);
         if (step++ === 0) {
           assert.ok(!messages.some((m) => m.role === "tool" && String(m.content).includes("reader-sample")));
           return {
@@ -115,17 +116,19 @@ test("貼文預設一次讀取原文與十則留言，明確只看原文時不�
     return Response.json({ data: String(url).endsWith("/conversation") ? data : data.slice(0, 1) });
   })) registry.register(tool);
   const turn = registry.forTurn("https://www.threads.com/@user/post/abc");
-  assert.match(turn.instructions, /朋友只分享連結/);
-  assert.match(turn.instructions, /近期群聊/);
-  assert.doesNotMatch(turn.instructions, /限30字|只對分享者回一句/);
-  assert.match(turn.instructions, /大肥魚自己的口氣/);
-  assert.match(turn.instructions, /無關時只回應貼文本身/);
-  assert.doesNotMatch(registry.forTurn("請摘要 https://www.threads.com/@user/post/abc").instructions, /朋友只分享連結/);
+  assert.equal(turn.sharedLink, true);
+  const summary = registry.forTurn("請摘要 https://www.threads.com/@user/post/abc");
+  assert.equal(summary.sharedLink, false);
+  assert.equal(turn.instructions, summary.instructions);
+  assert.equal(turn.instructions, threadsInstructions());
+  assert.match(turn.instructions, /分享者未必是作者/);
+  assert.doesNotMatch(turn.instructions, /大肥魚|嘴饞|接梗|只回一句|限30字/);
   const run = (action: string) => turn.execute({
     id: "1", name: "threads", arguments: JSON.stringify({ action, value: "abc" }),
   }, 4096);
   const result = await run("post");
   assert.match(result, /原文/);
+  assert.doesNotMatch(result, /接梗|朋友只分享|點評留言/);
   assert.equal(result.match(/回應/g)?.length, 10);
   assert.match(result, /回#1/);
   assert.doesNotMatch(await run("original"), /回應/);

@@ -30,9 +30,8 @@ export class ToolRegistry {
     if (!scoped.length) return this;
     const active = wantsThreads(text);
     const sharedLink = active && /^\s*<?https?:\/\/(?:www\.)?threads\.(?:com|net)\/(?:@[\w.]+\/post|t|share)\/[\w-]+\/?(?:[?#][^\s>]*)?>?\s*$/iu.test(text);
-    const turn = new ToolRegistry(active ? threadsInstructions() + (sharedLink
-      ? "\n朋友只分享連結。近期群聊只作背景，有相關的梗可以接，無關時只回應貼文本身。不要逐人答題。"
-      : "") : "", sharedLink, active && this.tools.has("threads_post") ? directThreadsPost(text) : undefined);
+    const turn = new ToolRegistry(active ? threadsInstructions() : "", sharedLink,
+      active && this.tools.has("threads_post") ? directThreadsPost(text) : undefined);
     for (const tool of this.tools.values()) {
       if (!tool.name.startsWith("threads_")) turn.register(tool);
     }
@@ -196,7 +195,7 @@ export function createToolsFromConfig(
       createWebSearchTool(new ThreadsSearchProvider(config.threads), {
         tool: {
           name: "threads_search",
-          description: "僅在使用者要求查 Threads（脆）時搜尋最新公開貼文。只傳必要關鍵字，不傳私人資料。回答附原文連結，區分個人意見與事實。",
+          description: "僅在使用者要求查 Threads（脆）時搜尋最新公開貼文。只傳必要關鍵字，不傳私人資料。",
         },
         maxResults: config.threads.maxResults,
         ...(options.onSearchError ? { onError: options.onSearchError } : {}),
