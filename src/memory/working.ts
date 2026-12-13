@@ -39,7 +39,8 @@ export interface Observation extends Member {
   confirmationOnly?: boolean;
 }
 export interface ProfileView {
-  facts: MemoryFact[];
+  facts: (MemoryFact & {evidence?:boolean})[];
+  summary?: string;
   pending: MemoryFact[];
 }
 export interface WorkingMemory {
@@ -72,7 +73,13 @@ export function workingFacts(legacy: readonly MemoryFact[], profile: ProfileView
   const keys = new Set(profile.facts.filter(f => f.source === "manual").map(f => f.key));
   const retained = legacy.filter(f => !keys.has(f.key));
   const existing = new Set(retained.map(f => f.key));
-  return [...profile.facts.filter(f => !existing.has(f.key)), ...retained];
+  const visible=profile.facts.filter(f => !f.evidence && !existing.has(f.key));
+  // 舊版手動指定與來源同名時，不用摘要覆蓋手動指定。
+  const conflict=profile.facts.some(f=>f.evidence && existing.has(f.key));
+  if (profile.summary && !conflict && !existing.has("個人摘要")) {
+    visible.push({key:"個人摘要",value:profile.summary,source:"channel"});
+  }
+  return [...visible, ...retained];
 }
 
 // 語音只套用互動偏好。多人同時說話、未指定的頻道及讀取失敗時均不帶個人資料。

@@ -133,7 +133,7 @@ test("Discord 自動記憶只用提案與複核，保留本人原句、停玩、
   const {profiles,learn,requests,changed}=await setup(t);
   await learn(a,"我的星露谷卡到不能動");
   assert.deepEqual(requests,["提案","複核"]);
-  assert.deepEqual((await profiles.view(a)).facts,[{key:"目前遊玩",value:"星露谷",source:"channel"}]);
+  assert.deepEqual((await profiles.view(a)).facts,[{key:"目前遊玩",value:"星露谷",source:"channel",evidence:true}]);
   await learn(a,"我現在在玩原神，星露谷 已經退坑了");
   assert.deepEqual((await profiles.view(a)).facts.map(f=>f.value).sort(),["原神","星露谷"].sort());
   assert.equal((await profiles.view(a)).facts.find(f=>f.value==="星露谷")?.key,"曾經遊玩");
@@ -211,7 +211,7 @@ test("斜線指令使用私人回覆，固定欄位與舊資料一起列出且�
   await command("memories");
   assert.match(replies.at(-1)!, /飲料=烏龍/);
   assert.match(replies.at(-1)!, /偏好語言=日文/);
-  assert.doesNotMatch(replies.at(-1)!, /英文/);
+  assert.match(replies.at(-1)!, /偏好語言=英文/);
   await command("forget","偏好語言");
   await command("memories");
   assert.equal(replies.at(-1), "飲料=烏龍");

@@ -5,7 +5,7 @@ export type Review = { field: Field; value: string; reason: "conflict" | "unclea
 const cues: Partial<Record<Field,RegExp>> = {
   稱呼:/叫我|稱呼|我叫|喊我/, 偏好語言:/語言|文回覆|說中文|講日文/,
   飼養寵物:/養|寵物/, 常用軟體:/常用|瀏覽器|軟體|編輯器/, 最近關注:/關注|研究/, 目前目標:/目標/,
-  回答長度:/回答|回覆/, 聊天風格:/語氣|風格/, 語音偏好:/語音|聲音/,
+  聊天風格:/回答|回覆|語氣|風格/, 語音偏好:/語音|聲音/,
 };
 const gameFields = ["目前遊玩","曾經遊玩","喜愛遊戲","不喜歡的遊戲"] as const;
 const same = (a:string,b:string) => a.normalize("NFKC").toLowerCase().trim()===b.normalize("NFKC").toLowerCase().trim();
@@ -56,7 +56,9 @@ export function needsReview(item:Candidate, profile:Profile, text:string) {
   if (uncertain.test(text) && !(item.field==="目前遊玩" && /陪朋友/.test(text) && !uncertain.test(text.replaceAll("陪朋友","")))) return true;
   const existing=profile[item.field] ?? [];
   if (item.op==="stop") return !existing.some(e=>same(e.value,item.value)) || !/我/.test(text);
-  if (!existing.length || fields[item.field].limit!==1 || existing.some(e=>same(e.value,item.value))) return false;
+  if (!existing.length || existing.some(e=>same(e.value,item.value))) return false;
+  if (item.field==="偏好語言") return !/偏好|喜歡|以後|也|都|改用|換成|改成|練習|時用|目前|現在/.test(text);
+  if (fields[item.field].limit!==1) return false;
   if (item.field==="稱呼") return !/^(?:請|以後)叫我/.test(text);
   return !/現在|目前|以後|改用|偏好/.test(text);
 }

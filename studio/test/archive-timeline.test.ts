@@ -42,7 +42,7 @@ test("Mastra 跨段以成員身分讀寫，同一代號輪替、跨伺服器及�
   } finally {runner.close();}
 });
 
-test("單值變更、停玩和過期從 Mastra 讀回，補讀不覆蓋現況",async()=>{
+test("新增語言、停玩和過期從 Mastra 讀回，補讀不覆蓋現況",async()=>{
   const runner=await timeline(simulated());
   try {
     const send=(text:string,at:number)=>runner.replay([say("one:alice","A",text,at)],ids);
@@ -52,10 +52,10 @@ test("單值變更、停玩和過期從 Mastra 讀回，補讀不覆蓋現況",a
     await send("我最近在玩Hades",day*4);
     await send("我不玩Hades了",day*5);
     const state=await runner.read("one:alice",day*6);
-    assert.equal(state.profile.偏好語言?.[0]?.value,"日文");
+    assert.deepEqual(state.profile.偏好語言?.map(e=>e.value),["中文","日文"]);
     assert.equal(state.profile.目前遊玩,undefined);
     assert.equal(state.profile.曾經遊玩?.[0]?.value,"Hades");
-    assert.equal((await runner.read("one:alice",368*day)).profile.偏好語言?.[0]?.value,"日文");
+    assert.deepEqual((await runner.read("one:alice",368*day)).profile.偏好語言?.map(e=>e.value),["中文","日文"]);
     assert.equal((await runner.read("one:alice",368*day)).profile.曾經遊玩?.[0]?.value,"Hades");
   } finally {runner.close();}
 });

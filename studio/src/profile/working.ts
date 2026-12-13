@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { Memory } from "@mastra/memory";
 import type { MastraCompositeStore } from "@mastra/core/storage";
 import type { ChatCompleter } from "../../../src/core/llm.js";
-import { apply, isField, fieldNames, parseAction, type Profile } from "./schema.ts";
+import { apply, isField, fieldNames, evidenceNames, parseAction, type Profile } from "./schema.ts";
 import { explicitForget } from "./extract.ts";
 import { decide, type Decision } from "./decide.ts";
 import { Dialogue } from "./dialogue.ts";
@@ -11,9 +11,10 @@ import { declaredInteraction, rememberInteraction, type Signal } from "./interac
 import type { BotQuestion } from "../../../src/memory/working.js";
 import { record, purge, restore, changed } from "./journal.ts";
 import type { Review } from "./update.ts";
-import { clock, stateSchema, type State } from "./state.ts";
+import { material, summarize, currentSummary } from "./summary.ts";
+import { clock, serializeState, stateSchema, type State } from "./state.ts";
 
-type Turn={id:string; text:string; at:number; channel?:string; clear?:boolean; auto?:boolean; replay?:boolean; role?:"self"|"assistant"|"other"; question?:BotQuestion;
+type Turn={id:string; text:string; at:number; channel?:string; clear?:boolean; forgetSummary?:boolean; auto?:boolean; replay?:boolean; role?:"self"|"assistant"|"other"; question?:BotQuestion;
   pattern?:Signal; interactionOnly?:boolean};
 
 // 正式 Bot 與評測使用不同資料庫及資源前綴。每次以一筆資源同時提交檔案、刪除時間及待確認項目。
@@ -39,8 +40,10 @@ export class WorkingProfiles {
     return {resourceId,threadId:resourceId};
   }
 
-  private async snapshot(owner:string) {
-    const raw=await this.memory.getWorkingMemory(this.key(owner));
+  resource(owner:string) { return this.key(owner).resourceId; }
+
+  private async snapshot(resourceId:string) {
+    const raw=await this.memory.getWorkingMemory({resourceId,threadId:resourceId});
     const state:State=raw?stateSchema.parse(JSON.parse(raw)):{profile:{},removed:[],pending:[],history:[]};
     const now=this.now();
     for (const field of fieldNames) {
@@ -53,12 +56,30 @@ export class WorkingProfiles {
     state.pending=state.pending.filter(p=>now-p.at<86400000);
     state.history=state.history.filter(entry=>[entry.before,entry.after].every(profile=>
       Object.values(profile).every(list=>list.every(e=>e.expiresAt===null || e.expiresAt>now))));
+    state.summary=currentSummary(state.profile,now,state.summary);
     return {raw,state};
   }
 
   // 讀取最近已提交的版本，不等待背景推論，也不寫回舊快照。
   async read(owner:string) {
-    return (await this.snapshot(owner)).state;
+    return (await this.snapshot(this.resource(owner))).state;
+  }
+
+  // 推論不佔寫入鎖。完成後重新讀取最新資料，證據已異動時丟棄這批輸出。
+  async refreshSummary(resourceId:string,client:ChatCompleter,signal:AbortSignal) {
+    const {state}=await this.snapshot(resourceId);
+    if (state.summary?.mode!=="摘錄") return false;
+    const input=material(state.profile,this.now());
+    if (!input) return false;
+    const summary=await summarize(input,client,this.now());
+    return this.lock(resourceId,async()=>{
+      const {state:current}=await this.snapshot(resourceId);
+      signal.throwIfAborted();
+      if (current.summary?.fingerprint!==input.fingerprint) return false;
+      current.summary=summary;
+      await this.memory.updateWorkingMemory({resourceId,threadId:resourceId,workingMemory:serializeState(current,this.now())});
+      return true;
+    });
   }
 
   // owner 只由受信任的事件處理器提供。
@@ -67,7 +88,7 @@ export class WorkingProfiles {
     const key=this.key(owner);
     const {resourceId}=key;
     const task=async()=>{
-      const {raw,state}=await this.snapshot(owner);
+      const {raw,state}=await this.snapshot(resourceId);
       const changes=new Map(state.removed);
       const {profile}=state;
       const context=turn.channel ? resourceId+":"+turn.channel : resourceId;
@@ -88,7 +109,20 @@ export class WorkingProfiles {
         // 排隊期間已刪除或還原的舊發言連前文都不能留下。
         return {status:"stale",profile:profile as Profile,pending:state.pending,decisions,history:state.history};
       }
-      if (turn.clear && !turn.replay) {
+      if (turn.forgetSummary && !turn.auto && !turn.replay) {
+        status="missing";
+        for (const f of evidenceNames) {
+          const list=profile[f]??[];
+          if (list.some(e=>e.source!=="manual")) status="forgotten";
+          const kept=list.filter(e=>e.source==="manual");
+          if (kept.length) profile[f]=kept;
+          else delete profile[f];
+          changes.set(f,Math.max(changes.get(f)??0,at));
+          state.history=purge(state.history,f,"");
+        }
+        state.pending=state.pending.filter(p=>!evidenceNames.includes(p.field));
+        this.dialogue.clear(resourceId);
+      } else if (turn.clear && !turn.replay) {
         for (const f of fieldNames) {
           delete profile[f];
           changes.set(f, Math.max(changes.get(f)??0,at));
@@ -171,11 +205,15 @@ export class WorkingProfiles {
       state.removed=[...changes.entries()];
       // 訊息進度與該次擷取結果同一筆提交。推論拋錯時不會跳過未完成的訊息。
       if (turn.replay && turn.channel) (state.lastReplay ??= {})[turn.channel] = id;
-      const json=JSON.stringify(stateSchema.parse(state));
+      const json=serializeState(state,this.now());
       if ((raw || status!=="ignored" || state.lastReplay) && json!==raw) await this.memory.updateWorkingMemory({...key,workingMemory:json});
       if (!turn.replay && conversation) this.dialogue.add(context,"self",text,at);
       return {status,profile:profile as Profile,pending:state.pending,decisions,history:state.history};
     };
+    return this.lock(resourceId,task);
+  }
+
+  private async lock<T>(resourceId:string, task:()=>Promise<T>):Promise<T> {
     const job=(this.locks.get(resourceId)??Promise.resolve()).then(task,task);
     this.locks.set(resourceId,job);
     try {return await job;} finally {if(this.locks.get(resourceId)===job)this.locks.delete(resourceId);}

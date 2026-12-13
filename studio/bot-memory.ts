@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import { openProfileStore } from "./src/profile/storage.ts";
 import type { Member, WorkingMemory, WorkingOptions } from "../src/memory/working.js";
-import { fieldNames, isField, valueSchema } from "./src/profile/schema.ts";
+import { evidenceNames, fieldNames, isField, valueSchema } from "./src/profile/schema.ts";
+import { summaryText } from "./src/profile/summary.ts";
 import { WorkingProfiles } from "./src/profile/working.ts";
 
 import { owner, valid, replayArchive, processedMessages, replayProgressLog } from "./src/profile/replay.ts";
@@ -11,7 +12,7 @@ import { declaredInteraction } from "./src/profile/interaction.ts";
 export { owner, openProfileStore };
 
 export async function openProfiles(
-  root: string, options: WorkingOptions, now = Date.now,
+  root: string, options: WorkingOptions, now = Date.now, summaryDelayMs = 15_000,
 ): Promise<WorkingMemory> {
   const archive = options.auto && options.replayEnabled ? options.database : undefined;
   const mark = archive && processedMessages(archive);
@@ -23,6 +24,66 @@ export async function openProfiles(
   let background: AbortController | undefined;
   let tail = Promise.resolve();
   const speakers = new Map<string, { key: string; session: string }>();
+
+  // 依資源合併佇列。只有證據改變才送摘要，排在即時回覆、即時記憶及歷史整理之後。
+  const pendingSummaries=new Map<string,Member|undefined>();
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  let summaryJob:Promise<void>|undefined;
+  let controller:AbortController|undefined;
+  function schedule() {
+    if (closing || timer || summaryJob || !pendingSummaries.size) return;
+    timer=setTimeout(()=>{
+      timer=undefined;
+      summaryJob=drain().finally(()=>{summaryJob=undefined;schedule();});
+    },summaryDelayMs);
+    timer.unref();
+  }
+  function enqueue(key:string,member?:Member) {
+    if (!options.auto || closing) return;
+    pendingSummaries.set(key,member?{guildId:member.guildId,userId:member.userId}:undefined);
+    schedule();
+  }
+  function changed(member:Member) {
+    options.changed(member);
+    enqueue(profiles.resource(owner(member)),member);
+  }
+  const busy=()=>closing || queued>0 || !!replayJob || !options.isIdle();
+  async function drain() {
+    for (const key of [...pendingSummaries.keys()]) {
+      if (busy()) return;
+      const member=pendingSummaries.get(key);
+      pendingSummaries.delete(key);
+      const run=controller=new AbortController();
+      const poll=setInterval(()=>{if (busy()) run.abort();},40);
+      try {
+        const client=options.replayClient?.(run.signal)??options.client;
+        const saved=await profiles.refreshSummary(key,{
+          async complete(messages) {
+            run.signal.throwIfAborted();
+            const reply=await client.complete(messages);
+            run.signal.throwIfAborted();
+            return reply;
+          },
+        },run.signal);
+        const current=member??pendingSummaries.get(key);
+        if (saved && current) options.changed(current);
+      } catch {
+        if (run.signal.aborted) {
+          if (!pendingSummaries.has(key)) enqueue(key,member);
+          return;
+        }
+        console.warn("[memory] 個人摘要未通過整理，保留來源摘錄");
+      } finally {
+        clearInterval(poll);
+        controller=undefined;
+      }
+    }
+  }
+  if (options.auto) {
+    for (const row of options.database.prepare(
+      "SELECT id FROM mastra_resources WHERE id GLOB 'discord:*' AND workingMemory<>'' AND json_extract(workingMemory,'$.summary.mode')='摘錄'"
+    ).all()) enqueue(String(row.id));
+  }
 
   async function runHistory(guilds: ReadonlyMap<string, string>, botId: string, before: number) {
     if (!archive || closing) return;
@@ -53,7 +114,7 @@ export async function openProfiles(
               },
             });
             consecutiveFailures = 0;
-            if (outcome.status === "saved") options.changed(member);
+            if (outcome.status === "saved") changed(member);
             return outcome.status;
           } catch {
             if (controller.signal.aborted) continue;
@@ -73,27 +134,37 @@ export async function openProfiles(
 
   return {
     replay(guilds, botId, before) {
+      controller?.abort();
       replayJob ??= runHistory(guilds, botId, before).finally(() => { replayJob = undefined; });
       return replayJob;
     },
-    hasField: isField,
+    hasField: key => key==="個人摘要" || key==="回答長度" || isField(key),
     async view(member) {
-      const { profile, pending } = await profiles.read(owner(member));
+      const account=owner(member);
+      const { profile, pending, summary } = await profiles.read(account);
+      if (summary?.mode==="摘錄") enqueue(profiles.resource(account),member);
       return {
+        ...(summary?{summary:summaryText(summary)}:{}),
         facts: fieldNames.flatMap(key => (profile[key] ?? []).map(entry => ({
-          key, value: entry.value, source: entry.source === "manual" ? "manual" as const : "channel" as const,
+          key, value: entry.value, ...(entry.source!=="manual" && evidenceNames.includes(key)?{evidence:true}:{}), source: entry.source === "manual" ? "manual" as const : "channel" as const,
         }))),
         pending: pending.map(p => ({ key: p.field, value: p.value })),
       };
     },
     async manage(member, op, key = "", value = "") {
       const account = owner(member);
+      if (key==="回答長度") key="聊天風格";
+      if (key==="個人摘要" && op==="forget") {
+        const result=await profiles.turn(account,{id:randomUUID(),text:"",at:now(),forgetSummary:true});
+        changed(member);
+        return result.status;
+      }
       if (op !== "clear" && op !== "undo" && !isField(key)) return "invalid";
       if (op === "remember" && !valueSchema.safeParse(value).success) return "invalid";
       const text = op === "clear" ? "" : op === "undo" ? "還原上一筆" :
         op === "dismiss" ? "略過 " + key : op === "forget" ? "忘記 " + key : "記住 " + key + "=" + value;
       const result = await profiles.turn(account, { id: randomUUID(), text, at: now(), clear: op === "clear" });
-      if (["saved","forgotten","restored"].includes(result.status)) options.changed(member);
+      if (["saved","forgotten","restored"].includes(result.status)) changed(member);
       return result.status;
     },
     observe(member, channelId) {
@@ -114,13 +185,14 @@ export async function openProfiles(
       const channel = event.session ?? randomUUID();
       queued++;
       background?.abort();
+      controller?.abort();
       const job = tail.then(async () => {
         for (let attempt = 0; !closing && !options.isIdle() && attempt < 50; attempt++) await wait(100);
         if (closing || !options.isIdle()) return;
         const result = await profiles.turn(key, { id: event.id, text: event.text, at: event.at, channel,
           auto: true, question: event.question });
         mark?.(event.channelId, event.id, !!declaredInteraction(event.text,event.at));
-        if (result.status === "saved") options.changed(event);
+        if (result.status === "saved") changed(event);
         if (event.answer && !closing && result.status !== "stale") await profiles.turn(key, {
           id: event.id, text: event.answer, at: event.at, role: "assistant", channel,
         });
@@ -131,7 +203,9 @@ export async function openProfiles(
     async close() {
       closing = true;
       background?.abort();
-      await Promise.allSettled([tail, replayJob]);
+      controller?.abort();
+      clearTimeout(timer);
+      await Promise.allSettled([tail, replayJob,summaryJob]);
       await db.close();
     },
   };

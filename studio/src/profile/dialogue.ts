@@ -43,7 +43,7 @@ export class Dialogue {
 }
 
 // 短答必須由本人先提到相關主題。機器人的問句本身不能當成事實來源。
-export function followup(recent:Message[]) {
+export function followup(recent:Message[]):{field:Field;text:string}|undefined {
   const prev=recent.at(-1);
   const self=prev?.role==="assistant"?recent.at(-2):prev;
   if (!self || self.role!=="self" || !incomplete(self.text) || skip(self.text) || /想|打算|準備|沒|不|朋友|聽|他|她|幫|借|明天|可能|希望|預計|假設/.test(self.text)) return;

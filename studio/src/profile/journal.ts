@@ -35,7 +35,7 @@ export function purge(history:Entry[],field:Field,value:string) {
     (!value || [...entry.before[f]??[],...entry.after[f]??[]].some(e=>norm(e.value)===norm(value)))));
 }
 
-export function restore(history:Entry[],profile:Profile,changes:Changes,id:string,at:number) {
+export function restore(history:Entry[],profile:Profile,changes:Changes,_id:string,at:number) {
   const last=history.at(-1);
   if (!last || last.reason!=="自動" || last.at>=at) return "unavailable";
   for (const f of keys(last)) {
@@ -44,7 +44,8 @@ export function restore(history:Entry[],profile:Profile,changes:Changes,id:strin
   }
   for (const f of keys(last)) {
     const previous=last.before[f];
-    if (previous) profile[f]=previous.map(e=>e.source==="manual"?e:{...e,messageId:id,updatedAt:at});
+    // 還原沿用原始發言與日期。changes 會阻擋舊訊息重播。
+    if (previous) profile[f]=structuredClone(previous);
     else delete profile[f];
     changes.set(f,at);
   }

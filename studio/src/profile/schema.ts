@@ -1,38 +1,34 @@
 import { z } from "zod";
 
-// 欄位、容量與自動資料的有效天數由應用端決定。手動記憶保留直到本人修改。
-export const fields = {
+// 個人檔案只有這九項。其他標籤用於驗證證據與精確刪除，不是新的固定欄位。
+const fixed = {
   稱呼:         { group: "身分", limit: 1 },
-  已確認別名:   { group: "身分", limit: 6 },
-  偏好語言:     { group: "身分", limit: 1 },
-  興趣:         { group: "偏好", limit: 8 },
-  常聊話題:     { group: "偏好", limit: 5 },
-  目前遊玩:     { group: "遊戲", limit: 6, days: 30 },
-  曾經遊玩:     { group: "遊戲", limit: 12 },
-  喜愛遊戲:     { group: "遊戲", limit: 6 },
-  不喜歡的遊戲: { group: "遊戲", limit: 6 },
-  常用角色:     { group: "遊戲", limit: 5 },
-  常玩職業:     { group: "遊戲", limit: 5 },
-  熟悉技術:     { group: "技術與軟體", limit: 6 },
-  常用軟體:     { group: "技術與軟體", limit: 5 },
-  作息偏好:     { group: "生活習慣", limit: 2 },
-  飼養寵物:     { group: "生活習慣", limit: 6 },
-  飲食偏好:     { group: "生活習慣", limit: 4 },
-  回答長度:     { group: "互動偏好", limit: 1 },
-  說話習慣:     { group: "聊天風格", limit: 3 },
-  聊天風格:     { group: "互動偏好", limit: 3 },
-  避免話題:     { group: "互動偏好", limit: 4 },
-  語音偏好:     { group: "互動偏好", limit: 3 },
-  目前目標:     { group: "近況", limit: 3, days: 30 },
-  進行中專案:   { group: "近況", limit: 4, days: 30 },
-  最近關注:     { group: "近況", limit: 4, days: 14 },
-  共同話題:     { group: "與大肥魚的互動", limit: 4 },
-  專屬玩笑:     { group: "與大肥魚的互動", limit: 3 },
-  待關心事項:   { group: "與大肥魚的互動", limit: 3, days: 14 },
+  已確認別名:   { group: "身分", limit: Infinity },
+  偏好語言:     { group: "身分", limit: Infinity },
+  興趣:         { group: "偏好", limit: Infinity },
+  聊天風格:     { group: "互動偏好", limit: Infinity },
+  語音偏好:     { group: "互動偏好", limit: Infinity },
+  避免話題:     { group: "互動偏好", limit: Infinity },
+  說話習慣:     { group: "聊天風格", limit: Infinity },
+  專屬玩笑:     { group: "與大肥魚的互動", limit: Infinity },
+} as const;
+export const fixedNames = Object.keys(fixed) as (keyof typeof fixed)[];
+export const relationship = "與大肥魚的關係";
+const source = { group:"摘要依據", limit:Infinity };
+export const fields = {
+  ...fixed,
+  [relationship]: { group:"與大肥魚的互動", limit:Infinity },
+  個人自述:source, 常聊話題:source, 共同話題:source,
+  目前遊玩:{...source,days:30}, 曾經遊玩:source, 喜愛遊戲:source, 不喜歡的遊戲:source,
+  常用角色:source, 常玩職業:source, 熟悉技術:source, 常用軟體:source, 作息偏好:source,
+  飼養寵物:source, 飲食偏好:source,
+  目前目標:{...source,days:30}, 進行中專案:{...source,days:30},
+  最近關注:{...source,days:14}, 待關心事項:{...source,days:14},
 } as const;
 
 export type Field = keyof typeof fields;
 export const fieldNames = Object.keys(fields) as Field[];
+export const evidenceNames=fieldNames.filter(k=>k!==relationship && !Object.hasOwn(fixed,k));
 export function isField(name: string): name is Field {
   return Object.hasOwn(fields, name);
 }
@@ -53,7 +49,7 @@ export type Profile = Partial<Record<Field, Item[]>>;
 
 // 實際的 JSON Schema 會列出每個允許的欄名，拒絕未知鍵。
 const shape = Object.fromEntries(fieldNames.map(name => [
-  name, z.array(item).max(fields[name].limit).describe(fields[name].group).optional(),
+  name, (name==="稱呼" ? z.array(item).max(1) : z.array(item)).describe(fields[name].group).optional(),
 ])) as Record<Field, z.ZodOptional<z.ZodArray<typeof item>>>;
 export const profileSchema = z.strictObject(shape);
 
@@ -103,7 +99,7 @@ export function parseAction(input: string): Action {
 const norm = (s: string) => s.normalize("NFKC").trim().toLowerCase();
 const opposite: Partial<Record<Field, Field>> = { 喜愛遊戲: "不喜歡的遊戲", 不喜歡的遊戲: "喜愛遊戲" };
 
-export function apply(profile: Profile, action: Action, messageId: string, now: number): Outcome {
+export function apply(profile: Profile, action: Action, messageId: string, now: number, statement = ""): Outcome {
   if (typeof action === "string") return action;
   const { field, value, op } = action;
   const policy = fields[field];
@@ -132,7 +128,11 @@ export function apply(profile: Profile, action: Action, messageId: string, now: 
   }
   const other = opposite[field];
   const conflicts = other ? profile[other]?.filter(same) ?? [] : [];
-  const replaced = policy.limit === 1 ? list : list.filter(same);
+  // 可並存多種語言。只有明說改用才會替換既有的自動偏好。
+  const replaceLanguage=field==="偏好語言" && /改用|改成|換成|換回覆語言|換回答語言/.test(statement);
+  if (field==="偏好語言" && op==="statement" && list.some(e=>e.source==="manual")) return "protected";
+  const replaced = policy.limit === 1 || replaceLanguage ? list :
+    list.filter(e=>same(e) || (field==="偏好語言" && op==="manual" && e.source!=="manual"));
   if (op === "statement" && [...replaced, ...conflicts].some(e => e.source === "manual")) return "protected";
   const keep = list.filter(e => !replaced.includes(e));
   if (keep.length >= policy.limit) return "full";

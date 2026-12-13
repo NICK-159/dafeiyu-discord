@@ -95,12 +95,12 @@ test("共用頻道分開發言者，同一帳號跨伺服器、不同頻道、St
   assert.equal(m.discord({ ...event, author: { ...event.author, bot: true } }, channels), null);
 });
 
-test("同一人並行寫入不丟資料，滿額不靜默覆蓋", async t => {
+test("同一人並行寫入不丟資料，興趣超過八筆也可保留", async t => {
   const m = profiles(t);
   const input = Array.from({ length: 9 }, (_, i) => "記住 興趣=hi" + i);
   const results = await Promise.all(input.map((v, i) => m.studio("thread", String(i), v)));
-  assert.equal(results.at(-1)?.outcome, "full");
-  assert.equal(results.at(-1)?.values.興趣?.length, 8);
+  assert.equal(results.at(-1)?.outcome, "saved");
+  assert.equal(results.at(-1)?.values.興趣?.length, 9);
 });
 
 test("重開 LibSQL 仍能載入，個人記憶受保護，無須保留對話歷史", async t => {

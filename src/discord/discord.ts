@@ -777,6 +777,10 @@ export async function handleSlashCommand(
     if (commandName === "remember") {
       const key = (interaction.getStringOption("名稱") ?? "").trim();
       const value = (interaction.getStringOption("內容") ?? "").trim();
+      if (profiles && key==="個人摘要") {
+        await respond("個人摘要由系統整理。請用 /remember 指定個別資料，或用 /forget 個人摘要 移除自動摘要及其依據。");
+        return;
+      }
       if (profiles?.hasField(key)) {
         const result = await profiles.manage(member, "remember", key, value);
         if (result !== "saved") {
@@ -798,6 +802,10 @@ export async function handleSlashCommand(
       const profile = await profiles?.view(member);
       const facts = profile ? workingFacts(legacy, profile) : legacy;
       const lines = facts.map(f => `${f.key}=${f.value}`);
+      const evidence=profile?.facts.filter(f=>f.evidence)??[];
+      if (evidence.length) {
+        lines.push("摘要依據（可用 /forget 加名稱刪除）",...evidence.map(f=>`${f.key}=${f.value}`));
+      }
       if (profile?.pending.length) {
         lines.unshift("待確認（使用 /remember 確認，/memory-dismiss 略過）",
           ...profile.pending.map(p => `${p.key}=${p.value}`), "已儲存");

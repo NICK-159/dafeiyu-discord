@@ -45,10 +45,10 @@ test("不能把他人、問題、未出現的值或暫緩項寫入",async()=>{
   await assert.rejects(evaluateD([line("我偏好用日文回覆")],model([preference],[1]),0));
 });
 
-test("更換單值不覆寫手動值或較新資料，停用僅移除指定軟體，停玩移至歷史",async()=>{
+test("多語偏好不覆寫手動值或較新資料，停用僅移除指定軟體，停玩移至歷史",async()=>{
   const before=initial();
   const updated=await evaluateD([line("我偏好用日文回覆")],model([preference]),0,before);
-  assert.equal(updated.profiles.get("A")?.偏好語言?.[0]?.value,"日文");
+  assert.deepEqual(updated.profiles.get("A")?.偏好語言?.map(e=>e.value),["中文","日文"]);
   assert.equal(before.get("A")?.偏好語言?.[0]?.value,"中文");
   const old=await evaluateD([line("我偏好用日文回覆","A",5)],model([preference]),0,before);
   assert.deepEqual(old.profiles,before);

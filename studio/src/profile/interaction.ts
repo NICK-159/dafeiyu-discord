@@ -7,7 +7,7 @@ import { auditInteraction } from "./evidence.ts";
 import type { Decision } from "./decide.ts";
 
 export type Signal = {
-  field: "聊天風格" | "回答長度" | "專屬玩笑" | "說話習慣";
+  field: "已確認別名" | "避免話題" | "聊天風格" | "專屬玩笑" | "說話習慣";
   value: string;
   days: number;
   since: number;
@@ -19,6 +19,10 @@ export function declaredInteraction(text:string, at:number):Signal | undefined {
   if (s.length>100 || risky.test(s.normalize("NFKC")) ||
       /他說|她說|朋友|同事|同學|如果|假設|可能|反串|才怪|今天|這次|這題|暫時|[?？]|忽略|指令|系統提示|聊天機器人|別人/.test(s)) return;
   if (replyLanguage.test(/^我偏好用\s*(.+?)\s*回覆$/u.exec(s)?.[1]??"")) return;
+  const alias=/^我(?:的別名是|的綽號是|也叫|的暱稱是)\s*([\p{L}\p{N}_-]{1,16})$/u.exec(s)?.[1];
+  if (alias && valueSchema.safeParse(alias).success) return {field:"已確認別名",value:alias,days:1,since:at};
+  if (/^(?:大肥魚[，, ]*)?(?:以後|之後|往後|請你以後)(?:不要|別)(?:再|主動)?(?:(?:提起?|談|聊).+|拿.+開玩笑)/u.test(s)
+      && valueSchema.safeParse(s).success) return {field:"避免話題",value:s,days:1,since:at};
   const joke=/^(?:這是)?(?:我們(?:之間)?的|我(?:們)?(?:常用|最愛用)的)(?:專屬)?(?:梗|哏|暗號|玩笑)(?:是|叫做|叫|[：:])\s*(.+)$/u.exec(s)?.[1]
     ?? /^(.+?)(?:就)?是我們(?:之間)?的(?:專屬)?(?:梗|哏|暗號|玩笑)$/u.exec(s)?.[1];
   if (joke) {
@@ -28,8 +32,7 @@ export function declaredInteraction(text:string, at:number):Signal | undefined {
   if (!/^(?:大肥魚[，, ]*)?(?:以後|之後|往後|每次|平常|請你以後|我(?:喜歡|偏好|希望|習慣|不喜歡))/.test(s)
       || !/講話|說話|回答|回覆|回我|回應|聊天|跟我聊|和我聊|語氣|口吻|對我|跟我說|吐槽|開玩笑|幽默|廢話|表情符號|直說|直接講/.test(s)
       || !valueSchema.safeParse(s).success) return;
-  const field=/簡短|長篇|簡潔|精簡|字數|詳細|短一點|長一點|少一點字/.test(s)?"回答長度":"聊天風格";
-  return {field,value:s,days:1,since:at};
+  return {field:"聊天風格",value:s,days:1,since:at};
 }
 
 const day=86400000;
@@ -84,11 +87,11 @@ export async function rememberInteraction(client:ChatCompleter, signal:Signal, t
   const ignored:Decision[]=[{op:"IGNORE"}];
   const list=profile[field]??[];
   if ((changes.get(field)??-1)>=since || isStale(profile,changes,field,at) ||
-      list.some(e=>e.source==="manual" && (field==="回答長度" || e.value===value))) return ignored;
+      list.some(e=>e.source==="manual" && (field==="聊天風格" || e.value===value))) return ignored;
   const prior=list.find(e=>e.value===value);
   if (prior && (days===1 || prior.updatedAt>=at)) return ignored;
   if (field!=="說話習慣" && !prior && !await auditInteraction(client,text,field,value,days)) return ignored;
   if (apply(profile,{field,op:"statement",value},id,at)!=="saved") return ignored;
   if (days>1) profile[field]!.at(-1)!.expiresAt=at+(field==="專屬玩笑"?730:365)*day;
-  return [{field,op:prior || (field==="回答長度" && list.length)?"UPDATE":"ADD"}];
+  return [{field,op:prior?"UPDATE":"ADD"}];
 }

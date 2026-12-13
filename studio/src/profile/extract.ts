@@ -4,9 +4,9 @@ import type { ChatCompleter } from "../../../src/core/llm.js";
 import { apply, fields, parseAction, valueSchema, type Profile, type Field } from "./schema.ts";
 
 export const supported = [
-  "稱呼", "偏好語言", "興趣", "目前遊玩", "曾經遊玩", "喜愛遊戲", "不喜歡的遊戲",
+  "個人自述", "與大肥魚的關係", "稱呼", "偏好語言", "興趣", "目前遊玩", "曾經遊玩", "喜愛遊戲", "不喜歡的遊戲",
   "常用角色", "常玩職業", "熟悉技術", "常用軟體",
-  "飼養寵物", "飲食偏好", "回答長度", "聊天風格", "語音偏好", "目前目標", "進行中專案", "最近關注",
+  "飼養寵物", "飲食偏好", "聊天風格", "語音偏好", "目前目標", "進行中專案", "最近關注",
 ] as const satisfies readonly (keyof Profile)[];
 const suggestion = z.strictObject({
   field: z.enum(supported), value: valueSchema, op: z.enum(["set", "stop"]),
@@ -32,6 +32,7 @@ export function deviceValue(value:string) {
 function grounded(item: z.infer<typeof suggestion>, text: string) {
   const { value, field, op, evidence } = item;
   if (field==="常用軟體" && deviceValue(value)) return false;
+  if (field==="與大肥魚的關係" || field==="個人自述") return false; // 僅正式兩階段複核可寫入
   if (!text.includes(evidence) || !evidence.includes(value) || nonSpeaker.test(evidence)
     || /[，。！？；、]|\s和\s|以及|但是|只是|還有|因為|然後|而已|可是|才怪|現在都/u.test(value)) return false;
   if (op === "stop") return field === "目前遊玩" && /退坑|不(?:再)?玩|棄坑|停玩/.test(evidence);
@@ -117,7 +118,7 @@ export async function extractC(client: ChatCompleter, text: string, profile: Pro
       review.push({field:row.field,value:row.value,reason:"unclear"});
       continue;
     }
-    apply(profile, { field: row.field, value: row.value, op: row.op === "stop" ? "stop" : "statement" }, id, now);
+    apply(profile, { field: row.field, value: row.value, op: row.op === "stop" ? "stop" : "statement" }, id, now, text);
   }
   return calls;
 }

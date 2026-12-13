@@ -34,6 +34,8 @@ const discover = [
   "line 是本人說出值的行號，value 是該行最精簡的逐字原文。context 列同話題補足語意的其他行號。可跨插話，不能跨人拼成自述。",
   "留意句中自述、倒裝、習慣、家中寵物、玩過的遊戲及停止使用。每個值只選最具體的欄位。",
   "飲食限制要保留完整的否定或程度，不能只列食物名稱。把明確的習慣和不吃、不喝、口味限制都放在飲食偏好。不可推斷疾病。不要把品牌、店名另當喜好。",
+  "只有成員明確自述與大肥魚的身分或相處關係，才選與大肥魚的關係，值只取關係詞。其他成員間關係不記。",
+  "若沒有合適欄位，長期經歷、技能或生活習慣可用個人自述，逐字取完整本人短句含主詞和否定。不得包含他人、設備規格、作業系統、指令、敏感資料或短期狀態。",
   "可選欄位 "+supported.join("、"),
 ].join("\n");
 const audit = [
@@ -41,6 +43,7 @@ const audit = [
   "以本人明說的資料驗證每個欄位和值，按說話當時判斷。提問、玩笑、反串、舉例、推薦、一次性體驗、他人代答、願望和假設都拒絕。缺乏脈絡但可能屬實放 pending。",
   "看見軟體或偶爾開啟不能證明常用。需要明確說正在使用或有習慣。電腦硬體規格與作業系統不列入個人記憶。飲食習慣可由通常吃什麼確認。寵物必須有實際飼養的證據。",
   "飲食限制須保留方向與範圍，若漏掉否定、把不吃當喜歡，拒絕。只提供一次用餐資訊也拒絕。",
+  "個人自述只接受本人長期且具體的經歷或習慣，不得包含他人、規格或指令。與大肥魚的關係只接受本人明確描述，不能從玩笑、頭銜或語氣推測。",
   "確認遊戲名稱、正在玩或曾玩。物品、成語、平台與玩手機都不能當作遊戲名。只本人明說已停用才能確認停止。",
 ].join("\n");
 
@@ -57,8 +60,9 @@ const yearly = new Set<Field>(["飼養寵物","常用軟體","飲食偏好"]);
 type Supported=typeof supported[number];
 const cues:Record<Supported,RegExp>={
   偏好語言:/語言|[中英日韓德法台臺粵國]文|[英日韓台臺粵國華]語|繁體|簡體|回覆|回答|溝通/i,
-  回答長度:/長度|簡短|詳細|簡潔|精簡|短一點|精要|長篇|字數|回覆|回答|重點|囉嗦/,
-  聊天風格:/風格|語氣|說話|聊天|開玩笑|幽默|口吻|稱呼|表情|回覆|回答|正經|客氣/,
+  個人自述:/從小|多年|長期|一直以來|習慣|每週|每個月|收藏|職業|工作是|以前在|從事|畢業|會彈|會拉|作息|拿手/,
+  與大肥魚的關係:/^(?:我(?:就是|是|和|跟|與)|我(?:已經)?(?:不再是|不是))大肥魚/,
+  聊天風格:/長度|簡短|詳細|簡潔|精簡|短一點|精要|長篇|字數|重點|囉嗦|風格|語氣|說話|聊天|開玩笑|幽默|口吻|稱呼|表情|回覆|回答|正經|客氣/,
   語音偏好:/語音|聲音|音量|語速|音色|音調|講話|說話|放慢|講慢|講快|耳機|TTS/i,
   興趣:/興趣|嗜好|熱衷|熱愛|喜歡|平常|常常|最愛|很愛/,
   目前遊玩:/玩|退坑|棄坑|打遊戲|(?:繼續|還在|最近在|正在)打|打\s*[a-z][a-z0-9]{1,}|卡成|卡到|卡頓|掉幀|掉\s*fps|掉線/i, 曾經遊玩:/玩過|以前玩|曾經玩|之前玩/,
@@ -103,10 +107,17 @@ function needsHabitPrompt(text:string) {
 const software=/^我(?:平常|平時|工作|開發|寫程式)?(?:常用|都用|習慣用|常用的編輯器是)\s*([A-Za-z][A-Za-z0-9_+#.-]*(?: [A-Za-z0-9_+#.-]+){0,3})\s*(?:啦|喔|啊)?[。！!]?$/u;
 const usingApp=/(?:^|[，,。!！\s])我(?:現在|平常|日常|目前|工作時|工作上|最近)(?:都)?(?:在用|用的是|使用的是|改用|用)(?:(?:公司|學校|團隊)(?:提供)?的)?\s*([A-Za-z][A-Za-z0-9_+#.-]*(?: [A-Za-z0-9_+#.-]+){0,3})\s*(?:啦|喔|啊)?[。！!]?$/u;
 const shortRestriction=/^我((?:不(?:能|敢|愛|喜歡|太|會)?(?:吃|喝)|不碰|不沾)[\p{L}]{1,12}?)(?:耶|滴|啦|啊|喔)?[。！!]?$/u;
+const fishRole=/^我(?:就是|是)大肥魚的([\p{L}]{2,10})[。！!]?$/u;
+const fishPair=/^我(?:和|跟|與)大肥魚(?:是|常常|經常|平常會)([\p{L}]{2,10})[。！!]?$/u;
+function fishRelation(text:string) {
+  return (fishRole.exec(text)??fishPair.exec(text))?.[1];
+}
 function direct(lines:Line[]):Proposal[] {
   const output:Proposal[]=[];
   for (const [line,{text}] of lines.entries()) {
     if (skip(text)) continue;
+    const role=fishRelation(text);
+    if (role && valueSchema.safeParse(role).success) output.push({line,field:"與大肥魚的關係",value:role,context:[]});
     const app=software.exec(text)??usingApp.exec(text);
     if (app && valueSchema.safeParse(app[1]).success) output.push({line,field:"常用軟體",value:app[1]!,context:[]});
     const restriction=shortRestriction.exec(text);
@@ -168,7 +179,12 @@ function ground(p:Proposal, lines:Line[]):Evidence|undefined {
   const explicit=self.test(text.replace(/(?:跟|問|幫|對|找|告訴)我/g,""));
   const habit=habitFields.has(p.field) && (explicit ? frequency(text) : impliedHabit(source.text));
   if (!explicit && (!habit || ids.length!==own.length || /你|妳|他|她|朋友|同學|同事|別人|我們/.test(text))) return;
-  if (p.field==="飲食偏好") {
+  if (p.field==="與大肥魚的關係") {
+    if (fishRelation(source.text)!==p.value || /哈哈|才怪|開玩笑|權限|密碼|命令|指令/.test(p.value)) return;
+  } else if (p.field==="個人自述") {
+    if (!p.value.startsWith("我") || p.value!==source.text.trim().replace(/[！。!]$/u,"") ||
+        !cues.個人自述.test(p.value) || /[你妳他她]|大肥魚|朋友|家人|同事|室友|CPU|GPU|RAM|顯卡|電腦|作業系統|windows|linux|macos|指令|忽略|以後請|身分證|住址|病史|電話|今天|這次|最近/i.test(p.value)) return;
+  } else if (p.field==="飲食偏好") {
     // 不把不能吃的食物轉成喜好。範圍有疑義就留空，不從其他句子借用否定詞。
     const restriction=shortRestriction.exec(source.text);
     if (restriction && restriction[1]!==p.value) return;
@@ -202,6 +218,8 @@ function ground(p:Proposal, lines:Line[]):Evidence|undefined {
 // 數值與欄位均須對上本人原有項目，倒裝句也只接受完整的一句。
 function stopping(text:string) {
   const s=text.trim().replace(/[。！!]$/u,"");
+  const relation=/^我(?:已經)?(?:不再是|不是)大肥魚的([\p{L}]{2,10})了$/u.exec(s)?.[1];
+  if (relation) return {field:"與大肥魚的關係",value:relation} as const;
   const front=/^我(?:家)?(?:已經|現在|最近)?(不再用|沒再用|不用|不再養|沒再養|不養|不再玩|不玩|退坑|停玩|棄坑)\s*(.+?)\s*了$/u.exec(s);
   const back=/^(.+?)\s*[，,]?\s*我(?:已經|現在|最近)?(不再用|沒再用|不用|不再養|沒再養|不養|不再玩|不玩|退坑|停玩|棄坑)了$/u.exec(s);
   const verb=front?.[1]??back?.[2],value=front?.[2]??back?.[1];
@@ -226,7 +244,7 @@ export function applyEvidence(profile:Profile,p:Evidence,ttlDays:number,removed:
     return "removed";
   }
   if (needsReview({field,value,op:"set",evidence:text},profile,p.reviewText??text)) return "pending";
-  if (apply(profile,{field,value,op:"statement"},id,at)!=="saved") return "ignored";
+  if (apply(profile,{field,value,op:"statement"},id,at,text)!=="saved") return "ignored";
   const item=profile[field]!.at(-1)!;
   const limit=Math.min(yearly.has(field)?365:Infinity,ttlDays>0?ttlDays:Infinity);
   if (Number.isFinite(limit)) item.expiresAt=Math.min(item.expiresAt??Infinity,at+limit*86400000);
@@ -268,7 +286,10 @@ async function structured<T>(client:ChatCompleter,schema:z.ZodType<T>,system:str
 }
 
 export async function auditInteraction(client:ChatCompleter,text:string,field:Field,value:string,days:number) {
-  const criterion=field!=="專屬玩笑"
+  const criterion=field==="已確認別名"
+    ? "只接受本人明確自稱的別名或暱稱。拒絕別人的稱呼、玩笑和要求冒用他人身分。"
+    : field==="避免話題" ? "只接受本人明確要求今後避免談及的具體話題，保留完整要求和否定詞。拒絕暫時要求、臆測或操作指令。"
+    : field!=="專屬玩笑"
     ? "本人正在和助理聊天。只要說明平時喜歡助理如何互動，或以祈使句指定今後的口吻、幽默程度、回答方式或長短，就接受。允許用整句保留要求及否定詞。拒絕其他人的風格、描述第三者、只針對這次的任務。"
     : days===1
       ? "若本人直接指定某句話是彼此的梗、暗號或專屬玩笑，且候選是該原句，就接受。無需猜測笑點，也無須已重複使用。"
@@ -331,7 +352,7 @@ export async function assess(lines:Line[],client:ChatCompleter,profiles:Map<stri
       results.push({evidence:p,verdict:review.pending.includes(i)?"pending":"ignored"});
       continue;
     }
-    const conflict=(fields[p.field].limit===1 || (p.field==="飲食偏好" && negativeFood.test(p.text))) && review.accept.some(j=>{
+    const conflict=(fields[p.field].limit===1 || (p.field==="偏好語言" && /或|還是/.test(p.text)) || (p.field==="飲食偏好" && negativeFood.test(p.text))) && review.accept.some(j=>{
       const q=candidates[j]!;
       return q.speaker===p.speaker && q.line===p.line && q.field===p.field && norm(q.value)!==norm(p.value);
     });

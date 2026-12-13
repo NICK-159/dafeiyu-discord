@@ -186,13 +186,13 @@ export async function decide(client:ChatCompleter,text:string,profile:Profile,id
     const stopped=moving || r.op==="MOVE" || r.op==="stop";
     if (stopped && (field!=="目前遊玩" || !current)) continue;
     if (current && !stopped) {keep();continue;}
-    const item={field,value,evidence,op:stopped?"stop" as const:"set" as const};
+    const item={field,value,evidence,op:stopped?"stop":"set"} as const;
     if (!validate(JSON.stringify([item]),text).length) continue;
     if (!answer && needsReview(item,profile,text) && !(field==="稱呼" && requestedName(text)===value)) {
       hold("unclear");continue;
     }
     if (field==="飼養寵物" && !/我(?:家|現在|有)?(?:養|有養)/.test(text)) continue;
-    const outcome=apply(profile,{field,value,op:stopped?"stop":"statement"},id,at);
+    const outcome=apply(profile,{field,value,op:stopped?"stop":"statement"},id,at,answer?.text??text);
     if (outcome==="saved") results.push({field,op:stopped||inverse?"MOVE":single && list.length?"UPDATE":"ADD"});
     else if (outcome==="protected") keep();
   }

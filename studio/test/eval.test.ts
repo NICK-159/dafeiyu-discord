@@ -67,9 +67,9 @@ test("停止遊玩只移動對應的目前遊玩，喜好保留。刪除需要�
   assert.deepEqual(Object.keys(profile).sort(),["喜愛遊戲","目前遊玩"].sort());
 });
 
-test("單值競爭、反向偏好、無依據停止和轉述都不自動處理",()=>{
+test("允許明確的多語偏好，反向偏好、無依據停止和轉述都不自動處理",()=>{
   const text="我用英文跟韓文回覆";
-  assert.deepEqual(validate(JSON.stringify([req("偏好語言","英文",text),req("偏好語言","韓文",text)]),text),[]);
+  assert.deepEqual(validate(JSON.stringify([req("偏好語言","英文",text),req("偏好語言","韓文",text)]),text).map(p=>p.value),["英文","韓文"]);
   const like="我喜歡玩也不喜歡玩 Apex";
   assert.deepEqual(validate(JSON.stringify([req("喜愛遊戲","Apex",like),req("不喜歡的遊戲","Apex",like)]),like),[]);
   for(const s of ["我在玩 Apex","我弟不玩 Apex 了","如果我退坑 Apex","我不玩 Apex 了嗎？"]) {
