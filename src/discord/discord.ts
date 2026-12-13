@@ -44,6 +44,7 @@ import {
   type ImageInput,
 } from "../core/vision.js";
 import type { VoiceChatPipeline } from "../voice/voice-chat.js";
+import { confirmSong, mentionedSong, songInputError } from "./song-request.js";
 import type { VoiceController } from "../voice/voice.js";
 import type { VtsAdapter } from "../live2d/vts.js";
 import { activityIntents, getChannelActivityContext } from "./activity.js";
@@ -107,6 +108,12 @@ const PROFILE_COMMANDS = [
 ];
 
 const VOICE_COMMANDS = [
+  new SlashCommandBuilder()
+    .setName("sing")
+    .setDescription("輸入歌名或 YouTube 連結，確認後讓大肥魚在語音頻道唱歌")
+    .addStringOption(opt => opt.setName("歌名").setDescription("歌名、歌手和歌名，或單支 YouTube 影片連結")
+      .setRequired(true).setMinLength(1).setMaxLength(2048))
+    .toJSON(),
   new SlashCommandBuilder()
     .setName("join")
     .setDescription("讓大肥魚加入你目前的語音頻道並播放測試音（僅本人可見回覆）")
@@ -413,6 +420,7 @@ export interface SlashCommandInteraction {
   canManageGuild?: boolean;
   getStringOption(name: string): string | null;
   getMemberVoiceChannel?: () => Promise<VoiceBasedChannel | null>;
+  confirmSong?: (title: string, signal: AbortSignal) => Promise<"yes" | "no" | "expired">;
   deferReply?: (options: { flags: MessageFlags.Ephemeral }) => Promise<unknown>;
   editReply?: (options: { content: string }) => Promise<unknown>;
   reply(options: { content: string; flags: MessageFlags.Ephemeral }): Promise<unknown>;
@@ -430,6 +438,7 @@ export async function handleSlashCommand(
     recentTextBridge?: RecentGuildTextBridge | null;
     voice?: VoiceController | null;
     voiceChat?: (Pick<VoiceChatPipeline, "cancelGuild" | "previewVoices"> & {
+      requestTextSong?: VoiceChatPipeline["requestTextSong"];
       clearGuildContext?: (guildId: string) => void;
       warmUpTts?: () => void;
     }) | null;
@@ -450,6 +459,7 @@ export async function handleSlashCommand(
     "forget-all",
     "memory-dismiss",
     "memory-undo",
+    "sing",
     "join",
     "leave",
     "stop",
@@ -467,6 +477,29 @@ export async function handleSlashCommand(
         : "大肥魚沒有開放私訊使用斜線指令。",
       flags: MessageFlags.Ephemeral,
     });
+    return;
+  }
+
+  if (commandName === "sing") {
+    const title = interaction.getStringOption("歌名")?.trim() ?? "";
+    const chat = options.voiceChat;
+    if (!options.voice || !chat?.requestTextSong || !interaction.confirmSong ||
+        !interaction.deferReply || !interaction.editReply) {
+      await interaction.reply({ content: "目前沒有啟用唱歌功能。", flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const error = songInputError(title);
+    if (error) {
+      await interaction.reply({ content: error, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const result = await chat.requestTextSong(interaction.guildId, interaction.userId, title, {
+      memberChannel: async () => (await interaction.getMemberVoiceChannel?.())?.id,
+      confirm: interaction.confirmSong,
+      update: (content) => interaction.editReply!({ content }),
+    });
+    await interaction.editReply({ content: result });
     return;
   }
 
@@ -895,7 +928,8 @@ export interface DiscordBotOptions {
   /** 正式 Bot 語音控制器（未設定時不啟用語音指令與語音事件）。 */
   voice?: VoiceController | null;
   /** 雙向語音對話閉環管線（選填；提供 /stop 中止與 /voice-preview 試聽）。 */
-  voiceChat?: Pick<VoiceChatPipeline, "cancelGuild" | "previewVoices"> | null;
+  voiceChat?: (Pick<VoiceChatPipeline, "cancelGuild" | "previewVoices"> &
+    Partial<Pick<VoiceChatPipeline, "requestTextSong">>) | null;
   /** VTube Studio Live2D 轉接層（選填；提供 /live2d 狀態、嘴型測試與表情控制）。 */
   vts?: Pick<
     VtsAdapter,
@@ -1315,7 +1349,34 @@ async function handleMessage(
   const channel = message.channel;
   if (!channel.isSendable()) return;
 
-  const rawBaseText = cleanContent(stripBotMention(message.content, botId, botRoleId), channel).trim();
+  const stripped = stripBotMention(message.content, botId, botRoleId);
+  const song = mentionsBot && stripped !== message.content.trim() ? mentionedSong(stripped) : undefined;
+  if (song && message.guildId && options.voiceChat?.requestTextSong) {
+    if (!isCommandChannelAllowed(message.channelId, options.commandChannels ?? DEFAULT_COMMAND_CHANNEL_POLICY)) {
+      await message.reply({ content: "這個頻道沒有開放點歌指令。", allowedMentions: NO_PINGS });
+      return;
+    }
+    const error = songInputError(song);
+    if (error) {
+      await message.reply({ content: error, allowedMentions: NO_PINGS });
+      return;
+    }
+    let prompt: Message | undefined;
+    const update = (content: string) => prompt
+      ? prompt.edit({ content, components: [], allowedMentions: NO_PINGS })
+      : message.reply({ content, allowedMentions: NO_PINGS });
+    const result = await options.voiceChat.requestTextSong(message.guildId, message.author.id, song, {
+      memberChannel: async () => message.guild?.voiceStates.cache.get(message.author.id)?.channelId ?? undefined,
+      confirm: (title, signal) => confirmSong(message.author.id, title, signal, async opts => {
+        prompt = await message.reply(opts);
+        return prompt;
+      }),
+      update,
+    });
+    await update(result);
+    return;
+  }
+  const rawBaseText = cleanContent(stripped, channel).trim();
   const speaker = message.member?.displayName ?? message.author.displayName;
 
   const sendTyping = (): void => {
@@ -1786,7 +1847,8 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
           }
         },
         deferReply: (opts) => interaction.deferReply(opts),
-        editReply: (opts) => interaction.editReply(opts),
+        editReply: (opts) => interaction.editReply({ ...opts, components: [] }),
+        confirmSong: (title, signal) => confirmSong(interaction.user.id, title, signal, opts => interaction.editReply(opts)),
         reply: (opts) => interaction.reply(opts),
       },
       commandChannels,

@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { test } from "node:test";
+import { MessageFlags, type VoiceBasedChannel, type Message } from "discord.js";
+import { handleSlashCommand, type SlashCommandInteraction } from "../src/discord/discord.js";
+import { confirmSong, mentionedSong, songInputError } from "../src/discord/song-request.js";
+import { VoiceChatPipeline } from "../src/voice/voice-chat.js";
+import { GiantRvcRenderer, youtubeVideoId, type SongRenderer } from "../src/voice/song-renderer.js";
+import { FadeablePcmStream, type VoiceController } from "../src/voice/voice.js";
+
+const link = "https://youtu.be/UsjsYMo3O1Q?si=abc";
+const song = { title: "ブレインロット", videoId: "UsjsYMo3O1Q" };
+const policy = { mode: "whitelist" as const, channels: new Set(["text"]) };
+const replier = { async reply() { throw Error("不應呼叫 LLM"); }, resetChannel() {} };
+
+function setup(renderer?: SongRenderer) {
+  const played: Buffer[] = [];
+  const replies: string[] = [];
+  const events: string[] = [];
+  let member = "vc";
+  const voice: VoiceController = {
+    async join() { throw Error("不應自動加入"); },
+    leave: () => true, stopPlayback: () => true, playTestTone: () => false,
+    getStatus: guildId => ({ guildId, channelId: "vc", channelName: "房", connected: true,
+      listening: false, playing: false, daveEnabled: true }),
+    handleBotVoiceStateUpdate() {}, destroyAll() {},
+    async playPcmAndWait(_guild, pcm, signal) {
+      if (signal?.aborted) return false;
+      events.push("play");
+      played.push(pcm);
+      return true;
+    },
+  };
+  const voiceChat = new VoiceChatPipeline({
+    voice, asr: null, tts: null, replier, onLog() {},
+    singing: renderer ?? {
+      local: () => undefined,
+      async find(query) { events.push(query); return song; },
+      async render(selected) { events.push("render:" + selected.title); return Buffer.from("music"); },
+    },
+  });
+  const interaction: SlashCommandInteraction = {
+    guildId: "g", userId: "u", channelId: "text", commandName: "sing",
+    getStringOption: () => link,
+    getMemberVoiceChannel: async () => member ? { id: member } as VoiceBasedChannel : null,
+    async deferReply(opts) { assert.equal(opts.flags, MessageFlags.Ephemeral); events.push("defer"); },
+    async editReply(opts) { replies.push(opts.content); },
+    async reply(opts) { assert.equal(opts.flags, MessageFlags.Ephemeral); replies.push(opts.content); },
+    async confirmSong(title) { events.push("confirm:" + title); return "yes"; },
+  };
+  const run = (override: Partial<SlashCommandInteraction> = {}) =>
+    handleSlashCommand({ ...interaction, ...override }, policy, replier, { voice, voiceChat });
+  return { run, events, played, replies, move: (channel: string) => { member = channel; } };
+}
+
+test("文字 /sing 先顯示曲名再轉唱，關閉 ASR 與 TTS 仍可點歌", async () => {
+  const s = setup();
+  await s.run();
+  assert.deepEqual(s.events, ["defer", link, "confirm:" + song.title, "render:" + song.title, "play"]);
+  assert.match(s.replies.at(-1)!, /唱完/);
+  await s.run({ getStringOption: () => "星座になれたら" });
+  assert.ok(s.events.includes("星座になれたら"));
+});
+
+test("未授權頻道、私訊、非同一語音頻道與無效網址都不搜尋", async () => {
+  const s = setup();
+  await s.run({ channelId: "blocked" });
+  await s.run({ guildId: null });
+  await s.run({ getStringOption: () => "https://example.com/a" });
+  s.move("other");
+  await s.run();
+  assert.deepEqual(s.events, ["defer"]);
+  assert.equal(s.played.length, 0);
+});
+
+test("確認逾時、取消、換頻道或中途 /stop 都不能在稍後開唱", async () => {
+  const s = setup();
+  await s.run({ confirmSong: async () => "expired" });
+  assert.match(s.replies.at(-1)!, /逾時/);
+  await s.run({ confirmSong: async () => "no" });
+  assert.match(s.replies.at(-1)!, /取消/);
+  await s.run({ confirmSong: async () => { s.move("other"); return "yes"; } });
+  assert.match(s.replies.at(-1)!, /同一個/);
+  s.move("vc");
+  await s.run({ confirmSong: async () => { await s.run({ commandName: "stop" }); return "yes"; } });
+  assert.match(s.replies.at(-1)!, /停止/);
+  assert.ok(!s.events.some(e => e.startsWith("render")));
+});
+
+test("文字轉唱時不重複開工，處理途中離開頻道不播音", async () => {
+  const start = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<Buffer>();
+  const s = setup({ local: () => undefined, async find() { return song; },
+    render() { start.resolve(); return finish.promise; } });
+  const job = s.run();
+  await start.promise;
+  await s.run();
+  assert.match(s.replies.at(-1)!, /稍後再試/);
+  s.move("");
+  finish.resolve(Buffer.from("music"));
+  await job;
+  assert.equal(s.played.length, 0);
+});
+
+test("YouTube 只取影片 ID，拒絕純清單、仿冒網域及非影片路徑", () => {
+  const id = song.videoId;
+  for (const url of [link, "<" + link + ">", "https://www.youtube.com/watch?v=" + id + "&list=RD" + id,
+    "music.youtube.com/watch?v=" + id, "https://m.youtube.com/shorts/" + id]) {
+    assert.equal(youtubeVideoId(url), id);
+    assert.equal(songInputError(url), undefined);
+    assert.equal(mentionedSong(url), url);
+  }
+  for (const invalid of ["https://youtube.com.example.com/watch?v=" + id,
+    "https://youtube.com@elsewhere.invalid/watch?v=" + id, "https://youtube.com/playlist?list=" + id,
+    "https://youtu.be/bad", "https://youtu.be/" + id + "/extra", "file:///tmp/song",
+    "https://youtube.com/watch?v=" + id + "&v=" + id]) {
+    assert.equal(youtubeVideoId(invalid), undefined);
+    assert.ok(songInputError(invalid));
+  }
+  assert.equal(mentionedSong("點歌 晚餐歌"), "晚餐歌");
+  assert.equal(mentionedSong("覺得這首歌如何 " + link), undefined);
+});
+
+test("文字確認按鈕只接受原點歌者，且只收一次", async () => {
+  const collector = new EventEmitter();
+  let acknowledged = false;
+  const prompt = {
+    createMessageComponentCollector(opts: { max: number; time: number; filter: (button: object) => boolean }) {
+      assert.equal(opts.max, 1);
+      assert.equal(opts.time, 90000);
+      const button = { user: { id: "u" }, customId: "sing:yes", async deferUpdate() { acknowledged = true; } };
+      assert.ok(opts.filter(button));
+      assert.ok(!opts.filter({ ...button, user: { id: "other" } }));
+      queueMicrotask(() => collector.emit("end", { first: () => button }));
+      return collector;
+    },
+  } as unknown as Message;
+  const answer = await confirmSong("u", song.title, new AbortController().signal, async opts => {
+    assert.match(opts.content, /ブレインロット/);
+    assert.deepEqual(opts.allowedMentions.parse, []);
+    return prompt;
+  });
+  assert.equal(answer, "yes");
+  assert.equal(acknowledged, true);
+});
+
+test("本機 /sing 貼上 YouTube 短連結後沿用原曲，輸出整首 PCM", {
+  skip: !process.env.TEST_TEXT_SONG_CONFIG,
+}, async () => {
+  const renderer = new GiantRvcRenderer(process.env.TEST_TEXT_SONG_CONFIG!);
+  const local = renderer.local(song.title);
+  assert.ok(local);
+  assert.equal(await renderer.find(link, new AbortController().signal), local);
+  const s = setup(renderer);
+  await s.run();
+  assert.ok(s.events.includes("confirm:" + song.title));
+  const pcm = s.played[0]!;
+  assert.equal(pcm.length, 125 * 192000);
+  let bytes = 0;
+  for await (const block of new FadeablePcmStream(pcm)) bytes += block.length;
+  assert.equal(bytes, pcm.length + 3 * 3840);
+});

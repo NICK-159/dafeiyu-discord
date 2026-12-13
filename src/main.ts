@@ -418,14 +418,15 @@ async function main(): Promise<void> {
         );
       });
     }
-    if (asr || tts) {
+    const singing = loadSongRenderer(config.voice.singingConfig);
+    if (asr || tts || singing) {
       voiceChat = new VoiceChatPipeline({
         workingMemory, memoryChannels: discordConfig.memoryChannels,
         voice,
         replier: engine,
         asr,
         tts,
-        singing: asr && tts ? loadSongRenderer(config.voice.singingConfig) : undefined,
+        singing,
         wakeWords: config.voice.wakeWords,
         ...(onVoiceOverlayEvent ? { onOverlayEvent: onVoiceOverlayEvent } : {}),
         getGuildPersonaSection: (guildId) => guildPersonaStore.getPromptSection(guildId),

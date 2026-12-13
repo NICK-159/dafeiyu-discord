@@ -28,6 +28,31 @@ interface Settings {
 const worker = fileURLToPath(new URL("../../scripts/singing/giant_rvc.py", import.meta.url));
 const youtubeArgs = ["--ignore-config", "--no-playlist", "--no-progress", "--socket-timeout", "15", "--retries", "1"];
 const videoId = /^[a-zA-Z0-9_-]{11}$/;
+const videoUrl = (id: string) => "https://www.youtube.com/watch?v=" + id;
+
+/** 只抽出指定影片，絕不把使用者貼的網址、清單或追蹤參數交給下載器。 */
+export function youtubeVideoId(input: string): string | undefined {
+  const text = input.trim().replace(/^<([^<>]+)>$/, "$1");
+  if (text.length > 2048 || /[\s\\\p{C}]/u.test(text)) return;
+  let url: URL;
+  try {
+    url = new URL(/^https?:\/\//i.test(text) ? text : "https://" + text);
+  } catch {
+    return;
+  }
+  if (url.username || url.password || url.port) return;
+  let id: string | undefined;
+  if (url.hostname === "youtu.be") {
+    id = /^\/([^/]+)\/?$/.exec(url.pathname)?.[1];
+  } else if (["youtube.com", "www.youtube.com", "music.youtube.com", "m.youtube.com"].includes(url.hostname)) {
+    if (url.pathname === "/watch" && url.searchParams.getAll("v").length === 1) {
+      id = url.searchParams.get("v") ?? undefined;
+    } else {
+      id = /^\/(?:shorts|embed|live)\/([^/]+)\/?$/.exec(url.pathname)?.[1];
+    }
+  }
+  return id && videoId.test(id) ? id : undefined;
+}
 const key = (name: string) => name.normalize("NFKC").toLowerCase().replace(/[\s\p{P}]/gu, "");
 
 function run(program: string, args: string[], signal: AbortSignal, timeout: number): Promise<string> {
@@ -51,7 +76,7 @@ export function parseSearchResult(line: string): Song | undefined {
   if (!line.trim()) return;
   const hit = JSON.parse(line);
   if (typeof hit?.id !== "string" || !videoId.test(hit.id) || typeof hit.title !== "string" ||
-      hit.live_status === "is_live" || hit.duration > 360) return;
+      hit.live_status === "is_live" || hit.live_status === "is_upcoming" || hit.duration > 360) return;
   const title = hit.title.replace(/[\p{C}<>[\]]/gu, "").trim().slice(0, 100);
   if (title) return { title, videoId: hit.id };
 }
@@ -90,6 +115,16 @@ export class GiantRvcRenderer implements SongRenderer {
   }
 
   async find(title: string, signal: AbortSignal): Promise<Song | undefined> {
+    const id = youtubeVideoId(title);
+    if (id) {
+      // 本機曲庫沿用 <影片 ID>/source.wav，連結和歌名共用同一份原曲與快取。
+      const local = this.settings.songs.find(s => path.basename(path.dirname(s.file)) === id);
+      if (local || this.settings.youtube !== true) return local;
+      const info = await run("yt-dlp", [...youtubeArgs, "--skip-download",
+        "--print", "%(.{id,title,duration,live_status})j", "--", videoUrl(id)], signal, 30000);
+      const hit = parseSearchResult(info);
+      return hit && "videoId" in hit && hit.videoId === id ? hit : undefined;
+    }
     const song = this.local(title);
     if (song || this.settings.youtube !== true) return song;
     if (!title || title.length > 100 || /[:/\\\p{C}]/u.test(title)) return;
@@ -129,7 +164,7 @@ export class GiantRvcRenderer implements SongRenderer {
           source = path.join(job, "source");
           await run("yt-dlp", [...youtubeArgs, "--max-filesize", "80M", "--match-filter",
             "duration <= 360 & !is_live", "-f", "bestaudio/best", "-o", source,
-            "--", "https://www.youtube.com/watch?v=" + song.videoId], signal, 120000);
+            "--", videoUrl(song.videoId)], signal, 120000);
         }
         await run("ffmpeg", ["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
           "-i", source, "-t", "361", "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le",
