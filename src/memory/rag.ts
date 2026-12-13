@@ -1,4 +1,4 @@
-import { TRANSCRIPT_BUDGET_RATIO, TRANSCRIPT_IDLE_TTL_MS } from "../core/chat.js";
+import { groupHistory, type HistoryEntry, TRANSCRIPT_BUDGET_RATIO, TRANSCRIPT_IDLE_TTL_MS } from "../core/chat.js";
 import type { ChatCompleter, ChatMessage } from "../core/llm.js";
 import { estimateMessageTokens } from "../core/text.js";
 
@@ -112,12 +112,26 @@ export async function planRagLookup(
 /** 呼叫端隨檢索判斷一併提供的頻道資訊；有 channelId、entries 與 triggerId 時才可能延續上一輪的判斷逐字稿。 */
 export interface RagPlanMeta {
   channelId: string;
-  /** 帶訊息 ID 的近期頻道訊息（由舊到新，不含本次觸發訊息）；recentHistory 必須是它的尾段。 */
-  entries?: readonly { id: string; role: string; content: string }[] | undefined;
+  /** 由舊到新的 Discord 原始訊息，不含觸發訊息。recentHistory 是尾段依 Discord 規則合併後的文字。 */
+  entries?: readonly HistoryEntry[] | undefined;
   /** 本次觸發訊息的 ID。 */
   triggerId?: string | undefined;
   /** 呼叫端在抓取脈絡前讀到的逐字稿世代；與目前世代不同時本輪不延續也不提交。 */
   epoch?: number | undefined;
+}
+
+// 近期視窗可能從一段連發的中間開始。由最短候選尾段向前找，核對整段後才採用所有原始 ID。
+function matchRecentTail(entries: readonly HistoryEntry[], history: readonly ChatMessage[]) {
+  const recent = history.slice(-RECENT_CONTEXT_LINES);
+  if (!recent.length) return [];
+  for (let start = entries.length - recent.length; start >= 0; start--) {
+    const candidate = entries.slice(start);
+    const grouped = groupHistory(candidate);
+    if (grouped.length > recent.length) break;
+    if (grouped.length === recent.length && grouped.every((m, i) =>
+      m.role === recent[i]!.role && m.content === recent[i]!.content)) return candidate;
+  }
+  return null;
 }
 
 export type PlanRagFn = (
@@ -235,20 +249,12 @@ export function createRagPlanner(options: RagPlannerOptions): RagPlanner {
     const trackable = channelId !== undefined && entries !== undefined && triggerId !== undefined;
     const state = trackable ? states.get(channelId) : undefined;
 
-    // recentHistory 的最後幾則必須就是 entries 的尾段，才知道它們的訊息 ID。
-    const recentTail = recentHistory.slice(-RECENT_CONTEXT_LINES);
-    let tailEntries: readonly { id: string; role: string; content: string }[] | null = null;
-    if (trackable && entries.length >= recentTail.length) {
-      const candidate = recentTail.length > 0 ? entries.slice(-recentTail.length) : [];
-      if (candidate.every((entry, i) => entry.role === recentTail[i]!.role && entry.content === recentTail[i]!.content)) {
-        tailEntries = candidate;
-      }
-    }
+    const tailEntries = trackable ? matchRecentTail(entries, recentHistory) : null;
 
     let messages: ChatMessage[] | undefined;
     let reason: string | undefined;
     let commit = trackable;
-    let newEntries: readonly { id: string; role: string; content: string }[] = [];
+    let newEntries: readonly HistoryEntry[] = [];
     let tokens = 0;
     if (!trackable) {
       reason = "呼叫端未提供訊息 ID";
@@ -276,7 +282,7 @@ export function createRagPlanner(options: RagPlannerOptions): RagPlanner {
         reason = "新增對話過多";
       } else {
         const userContent = [
-          newEntries.length > 0 ? `新增對話：\n${newEntries.map(formatPlannerLine).join("\n")}` : "",
+          newEntries.length > 0 ? `新增對話：\n${groupHistory(newEntries).map(formatPlannerLine).join("\n")}` : "",
           ...formatPlannerQuestion(speaker, userText),
         ]
           .filter(Boolean)

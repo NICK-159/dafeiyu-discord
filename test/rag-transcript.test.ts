@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ChatEngine, TRANSCRIPT_IDLE_TTL_MS } from "../src/core/chat.js";
+import { ChatEngine, groupHistory, type HistoryEntry, TRANSCRIPT_IDLE_TTL_MS } from "../src/core/chat.js";
 import type { ChatCompleter, ChatMessage, LlmMessage } from "../src/core/llm.js";
 import { estimateMessageTokens } from "../src/core/text.js";
 import { buildTextReplyContext } from "../src/discord/reply-context.js";
@@ -62,6 +62,31 @@ function setup(handler?: Handler, overrides: Partial<RagPlannerOptions> = {}): H
   });
   return { planner, calls, layouts, epoch, clock };
 }
+
+test("Discord 連發跨越近期視窗時保留所有 ID，後續只追加未見的合併訊息", async () => {
+  const h = setup();
+  const entries: HistoryEntry[] = [
+    { id: "1", role: "user", content: "小美：視窗外" },
+    { id: "2", role: "user", content: "小美：甲", continuation: { after: "1", bodyStart: 3 } },
+    { id: "3", role: "user", content: "小美：乙", continuation: { after: "2", bodyStart: 3 } },
+  ];
+  const plan = (id: string) => h.planner.plan("小明", "問" + id, groupHistory(entries.slice(1)),
+    { channelId: CH, entries, triggerId: id });
+  await plan("4");
+  entries.push({ id: "4", role: "user", content: "小明：問4" },
+    { id: "5", role: "assistant", content: "答一" },
+    { id: "6", role: "assistant", content: "答二", continuation: { after: "5", bodyStart: 0 } });
+  await plan("7");
+  assert.deepEqual(h.calls[1]!.slice(0, h.calls[0]!.length), h.calls[0]);
+  assert.match(String(h.calls[1]!.at(-1)?.content), /大肥魚：答一\n答二/);
+  assert.doesNotMatch(String(h.calls[1]!.at(-1)?.content), /甲|乙|問4/);
+  entries.push({ id: "7", role: "user", content: "小明：問7" },
+    { id: "8", role: "user", content: "小明：補充", continuation: { after: "7", bodyStart: 3 } });
+  await plan("9");
+  assert.deepEqual(h.layouts.map(l => l.mode), ["rebuild", "continue", "continue"]);
+  assert.match(String(h.calls[2]!.at(-1)?.content), /小明：補充/);
+  assert.doesNotMatch(String(h.calls[2]!.at(-1)?.content), /問7|答一/);
+});
 
 type Entry = { id: string; role: "user" | "assistant"; content: string };
 
