@@ -46,6 +46,7 @@ export interface TurnRunner {
 }
 
 export interface BotRuntime extends TurnRunner {
+  traceTrends?: import("../threads-digest.js").DigestOptions["trace"];
   traceEmoji?: import("../discord/emoji-vision.js").TraceEmoji;
   close(): Promise<void>;
 }

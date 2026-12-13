@@ -122,12 +122,9 @@ async function main(): Promise<void> {
       console.warn("[mastra] 初始化失敗，沿用原對話流程。請檢查 studio 相依套件和本機資料目錄");
     }
   }
-  const trends = cliMode || !config.tools.reader ? undefined :
-    (await import("./threads-trends.js")).startTrends(PROJECT_ROOT, config.tools.reader, {
-      enabled: process.env.THREADS_TRENDS_ENABLED,
-    });
+  let trends: ReturnType<typeof import("./threads-trends.js").startTrends>;
   const engine = new ChatEngine({
-    getSystemPromptTail: trends?.prompt,
+    getSystemPromptTail: () => trends?.prompt(),
     turns: botRuntime,
     persona,
     completer,
@@ -233,6 +230,16 @@ async function main(): Promise<void> {
       : {}),
   });
 
+  trends = cliMode || !config.tools.reader ? undefined :
+    (await import("./threads-trends.js")).startTrends(PROJECT_ROOT, config.tools.reader, {
+      enabled: process.env.THREADS_TRENDS_ENABLED,
+      idle: () => engine.isIdle(),
+      trace: botRuntime?.traceTrends,
+      inputBudget: Math.min(3600, config.llm.contextTokens - 700),
+      client: new ChatCompletionsClient({
+        ...createAuxiliaryLlmConfig(config.llm), temperature: 0, maxOutputTokens: 600, timeoutMs: 30000,
+      }, pool.fetchImpl, usageLogger("熱門摘要")),
+    });
   if (cliMode) {
     const { RememberingChat } = await import("./memory/remembering-chat.js");
     const db = config.memory.enabled ? (await import("./memory/db.js")).openDatabase(config.dbPath) : null;

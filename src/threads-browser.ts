@@ -292,7 +292,8 @@ async function fastRead(lookup: Lookup, env: NodeJS.ProcessEnv) {
 }
 
 export async function readThreads(lookup: Lookup): Promise<unknown[]> {
-  const personal = lookup.kind === "status" || lookup.kind === "feed" || lookup.kind === "trending";
+  const discovery = lookup.background && lookup.kind === "search";
+  const personal = lookup.kind === "status" || lookup.kind === "feed" || lookup.kind === "trending" || discovery;
   const profile = personal ? join(homedir(), ".dafeiyu", "threads", "profile") : "";
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([k]) =>
@@ -305,7 +306,7 @@ export async function readThreads(lookup: Lookup): Promise<unknown[]> {
     const rows = await readPublicPost(lookup.author, lookup.value, !!lookup.preview, {
       onlyRoot: lookup.kind === "post",
     }).catch(() => []);
-    if (rows.length) return rows;
+    if (rows.length || lookup.background) return rows;
   }
   if (lookup.fast && lookup.kind === "conversation" && lookup.value) {
     // 僅替換首次公開導覽的路徑，保留短碼驗證。帳號改名或取得失敗仍以原路徑回退。
@@ -328,6 +329,10 @@ async function fullRead(lookup: Lookup, profile: string, env: NodeJS.ProcessEnv)
   try {
     const page = context.pages()[0] ?? (await context.newPage());
     const rows = await readPage(page, lookup);
+    // 登入搜尋只定位貼文。摘要的文字及留言須另以未登入的公開頁面取得。
+    if (lookup.background && lookup.kind === "search") {
+      return rows.flatMap(row => "id" in row && "username" in row ? [{ id: row.id, username: row.username }] : []).slice(0, 5);
+    }
     if (lookup.preview && lookup.kind === "conversation" && lookup.value && rows.length) {
       const jpeg = await storyboard(page, lookup.value).catch(() => undefined);
       if (jpeg) Object.assign(rows[0]!, { storyboard: jpeg });

@@ -1,3 +1,4 @@
+import { createTrendTracer, trendSpan } from "./trends-trace.mjs";
 import { timingSpan, formatTiming } from "./threads-trace.mjs";
 import { previewWriter } from "./trace-preview.mjs";
 import { captureTurn, createRedactor } from "./trace-content.mjs";
@@ -33,6 +34,10 @@ function safeSpan(span, captures) {
     "rootEntityName", "parentEntityType", "parentEntityId", "parentEntityName", "errorCount", "outcome",
     "provider", "model", "timeToFirstTokenMs", "nestedUnderParent",
   ]) saved[key] = span[key];
+  if (trendSpan(span)) {
+    saved.input = span.input;
+    saved.output = span.output;
+  }
   if (timingSpan(span) && Number.isSafeInteger(span.output?.ms)) saved.output = { ms: span.output.ms };
   if (span.type === SpanType.WORKFLOW_RUN) saved.input = input.safeParse(span.input).data;
   if (reactionSpan(span)) {
@@ -162,7 +167,7 @@ export async function createBotRuntime(root, storage = openTraces(root), traceCo
   const pending = new Map();
   const observability = new Observability({
     configs: { local: { serviceName: "dafeiyu-discord",
-      spanFilter: span => visible.has(span.type) || timingSpan(span) || reactionSpan(span) || emojiSpan(span),
+      spanFilter: span => visible.has(span.type) || timingSpan(span) || reactionSpan(span) || emojiSpan(span) || trendSpan(span),
       exporters: [new MastraStorageExporter({ maxBatchWaitMs: 500, customSpanFormatter: span => safeSpan(span, captures) })] } },
   });
   let mastra;
@@ -182,6 +187,7 @@ export async function createBotRuntime(root, storage = openTraces(root), traceCo
     throw error;
   }
   return {
+    traceTrends: createTrendTracer(observability, clean),
     async traceEmoji(count, work) {
       const run = await mastra.getWorkflow("emojis").createRun();
       const job = { work };

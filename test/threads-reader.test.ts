@@ -88,3 +88,28 @@ test("Threads 內部 HTTP 只接受授權 GET，工具只查預設路徑", async
   assert.match(await search.execute({ q: "a&b" }), /sample/);
   assert.equal(calls, 1);
 });
+
+test("背景搜尋鎖定專屬瀏覽器，但不佔前景貼文讀取名額", async t => {
+  let release!: () => void, ready!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { ready = resolve; });
+  const server = readerServer(key, async lookup => {
+    if (lookup.background) { ready(); await pending; }
+    return [{ id: "abc" }];
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { release(); server.close(); });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = "http://127.0.0.1:" + address.port + "/threads/";
+  const headers = { Authorization: "Bearer " + key };
+  const background = { ...headers, "X-Threads-Background": "trends" };
+  assert.equal((await fetch(url + "feed", { headers: background })).status, 400);
+  const search = fetch(url + "search?q=fruit", { headers: background });
+  await Promise.race([started, search.then(() => assert.fail("背景搜尋未進入 Reader"))]);
+  assert.equal((await fetch(url + "trending", { headers })).status, 429);
+  assert.equal((await fetch(url + "posts/abc/conversation", { headers })).status, 200);
+  release();
+  assert.equal((await search).status, 200);
+});

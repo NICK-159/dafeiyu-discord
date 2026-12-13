@@ -9,6 +9,7 @@ export type Lookup = {
   value?: string;
   preview?: boolean;
   fast?: boolean;
+  background?: boolean;
   author?: string;
 };
 
@@ -37,7 +38,7 @@ export function parseLookup(raw: string): Lookup | null {
 export function readerServer(key: string, read: (lookup: Lookup) => Promise<unknown[]>) {
   if (!/^[a-zA-Z0-9_-]{32,128}$/.test(key)) throw new Error("需要設定有效的 THREADS_READER_KEY");
   const expected = Buffer.from("Bearer " + key);
-  let busy = false;
+  let busy = false, profileBusy = false, backgroundReads = 0;
   return createServer(async (req, res) => {
     const timings: Timing[] = [];
     function reply(status: number, result: object) {
@@ -61,8 +62,18 @@ export function readerServer(key: string, read: (lookup: Lookup) => Promise<unkn
       lookup.author = author;
       lookup.fast = true;
     }
-    if (busy) return reply(429, { error: "busy" });
-    busy = true;
+    // 背景搜尋獨佔登入設定檔；匿名讀取只用原生 HTTP，不阻塞前景貼文。
+    const background = req.headers["x-threads-background"] === "trends";
+    const publicRead = background && lookup.kind === "conversation" && lookup.fast && lookup.author && !lookup.preview;
+    if (background && !publicRead && lookup.kind !== "trending" && lookup.kind !== "search")
+      return reply(400, { error: "invalid_background_lookup" });
+    if (background) lookup.background = true;
+    const profile = ["trending", "status", "feed"].includes(lookup.kind) || (background && lookup.kind === "search");
+    if ((profile && profileBusy) || (publicRead && backgroundReads >= 3) || (!background && busy))
+      return reply(429, { error: "busy" });
+    if (profile) profileBusy = true;
+    if (publicRead) backgroundReads++;
+    if (!background) busy = true;
     try {
       const data = await (lookup.fast ? collectTimings(timings, () => read(lookup)) : read(lookup));
       if (!data.length) return reply(503, { error: "unavailable" });
@@ -70,7 +81,9 @@ export function readerServer(key: string, read: (lookup: Lookup) => Promise<unkn
     } catch {
       reply(503, { error: "unavailable" });
     } finally {
-      busy = false;
+      if (profile) profileBusy = false;
+      if (publicRead) backgroundReads--;
+      if (!background) busy = false;
     }
   });
 }
