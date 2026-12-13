@@ -249,3 +249,61 @@ test("可省略空的待確認清單，仍須顯式接受且不允許越界",asy
   await assert.rejects(review({accept:[2]}));
   await assert.rejects(review({accept:[0],pending:null}));
 });
+
+test("習慣用法不必逐字符合欄位線索，仍交給模型提案和獨立複核",async()=>{
+  for (const [text,value] of [
+    ["我都把 Vim 當筆記本","Vim"],
+    ["我說我會刷 Reddit 刷到內容重複","Reddit"],
+    ["每天用 Vim 整理檔案","Vim"],
+  ] as const) {
+    const candidate={...app,value};
+    const calls:string[]=[];
+    const result=await evaluateD([line(text)],{async complete(messages){
+      const input=JSON.parse(String(messages[1]!.content));
+      if (Array.isArray(input)) {
+        calls.push("提案");
+        assert.equal(input[0].text,text);
+        return JSON.stringify([candidate]);
+      }
+      calls.push("複核");
+      assert.equal(input.candidates[0].speaker,"A");
+      return JSON.stringify({accept:[0]});
+    }},0);
+    assert.deepEqual(calls,["提案","複核"]);
+    assert.equal(result.profiles.get("A")?.常用軟體?.[0]?.value,value);
+    const rejected=await evaluateD([line(text)],model([candidate],[]),0);
+    assert.equal(rejected.profiles.size,0);
+  }
+});
+
+test("省略主詞的飲食頻率須有同人原文，不能省略程度或由他人補充",async()=>{
+  const food={line:1,field:"飲食偏好",value:"很少喝奶茶",context:[2]};
+  const lines=[line("我喜歡喝茶","B"),line("最近很少喝奶茶了"),line("覺得太甜")];
+  const r=await evaluateD(lines,model([food]),0);
+  assert.equal(r.profiles.get("A")?.飲食偏好?.[0]?.value,food.value);
+  assert.equal(r.profiles.has("B"),false);
+  for (const p of [{...food,value:"奶茶"},{...food,value:"不喝奶茶"},
+    {...food,context:[0]},{...food,speaker:"B"},{...food,field:"稱呼"}]) {
+    const bad=await evaluateD(lines,model([p]),0);
+    assert.equal(bad.profiles.size,0);
+  }
+});
+
+test("放寬習慣自述仍排除代答、群體、指令、疑問、單次和含糊的停止",async()=>{
+  for (const text of ["朋友每天都用 Vim","最近他很常用 Vim","平常大家都用 Vim","你跟我說我都用 Vim",
+    "每天請用 Vim","每天用 Vim 嗎？","我朋友說我常用 Vim","剛剛開 Vim 看了一下","最近很少用 Vim 所以不用了"]) {
+    const empty=await evaluateD([line(text)],model([app]),0);
+    assert.equal(empty.profiles.size,0,text);
+    const result=await evaluateD([line(text)],model([app]),0,initial());
+    assert.deepEqual(result.profiles,initial(),text);
+    assert.equal(result.decisions.includes("saved"),false,text);
+  }
+});
+
+test("明確的飲食自述不能替另一句軟體名稱提供使用頻率",async()=>{
+  const lines=[line("我正在看著 Vim 的圖示"),line("我都吃拉麵")];
+  const food={field:"飲食偏好",value:"拉麵",line:1};
+  const r=await evaluateD(lines,model([app,food]),0);
+  assert.equal(r.profiles.get("A")?.常用軟體,undefined);
+  assert.equal(r.profiles.get("A")?.飲食偏好?.[0]?.value,"拉麵");
+});

@@ -48,7 +48,7 @@ function decode(text:string) {
 }
 const norm = (s:string)=>s.normalize("NFKC").trim().toLowerCase();
 const yearly = new Set<Field>(["飼養寵物","常用軟體","CPU","GPU","RAM","作業系統","飲食偏好"]);
-// 篩選和核對共用同一份線索。新增支援欄位時，型別檢查會要求一併指定入口。
+// 明確自述的欄位線索。口語習慣另由模型依原文選擇欄位。
 type Supported=typeof supported[number];
 const cues:Record<Supported,RegExp>={
   偏好語言:/語言|[中英日韓德法台臺粵國]文|[英日韓台臺粵國華]語|繁體|簡體|回覆|回答|溝通/i,
@@ -72,6 +72,31 @@ const cues:Record<Supported,RegExp>={
 // 明確且格式固定的自述也可進入複核，避免第一階段漏掉短句。
 const negativeFood=/(?:不(?:能|敢|愛|喜歡|太|想|會|可以|適合)?|沒(?:有|辦法)?)(?:吃|喝)|忌口|不碰|不沾|忌吃/;
 const self=/我(?!們)/;
+const habitFields=new Set<Supported>(["常用軟體","飲食偏好","興趣","常用角色","常玩職業","目前遊玩","喜愛遊戲","最近關注"]);
+const recurring=/平常|平時|每天|每晚|每週|每次|常常|經常|總是|一向|習慣|很少|很常|幾乎|三不五時|動不動|不常|偶爾/u;
+const repetition=/都(?:會|把|拿|靠|用|在|吃|喝|買|選|打|玩)|反覆|一直|重[複覆]|([刷滑逛看打玩])[^，。！？]{1,30}\1到/u;
+const frequency=(text:string)=>recurring.test(text) || repetition.test(text);
+const reduced=/很少|較少|少吃|少喝|不常|偶爾/;
+const habitPrompt="口語習慣也要列入提案。每天把某工具當作固定用途、反覆滑或刷某平台直到內容重複都支持「常用軟體」，即使沒說「用」也取平台原名。省略主詞只接受有明顯本人習慣的陳述。飲食頻率改變要從程度詞開始逐字複製到食物結尾，保留中間每一字，不要改寫。";
+const habitAudit="判斷省略主詞的口語時，看同一人是否描述持續的自身習慣。飲食頻率的增減也是飲食偏好，若本人補充口味感受且原文保留頻率，應接受。提到別人、單餐或主詞不明仍拒絕。";
+
+// 「我說我」可為本人補述。其他人的轉述、疑問和敏感內容仍走既有排除規則。
+function usable(text:string) {
+  if (!skip(text)) return true;
+  if (!text.includes("我說我") || /[你妳他她]|跟我|對我|問我|幫我|找我|告訴我/.test(text)) return false;
+  return !skip(text.replaceAll("我說我","我"));
+}
+function impliedHabit(text:string) {
+  const clause=text.replace(/^(?:欸|其實|不過|但|現在|最近|這陣子|目前|這幾天|越來越|是|都|已經|[，, ])+/u,"");
+  return clause.search(recurring)===0
+    && !/[我你妳他她它爸媽哥姊姐弟妹說請吧呢叫]|大家|有人|別人|同學|同事|家人|朋友|隊友|老闆|建議|應該|記得|不要|不再|退坑|停玩|不用|棄坑/u.test(text);
+}
+// 原有明確線索已足夠時保留一般提示，避免把同一段的其他名詞引導成使用習慣。
+function needsHabitPrompt(text:string) {
+  if (impliedHabit(text)) return true;
+  if (!frequency(text)) return false;
+  return reduced.test(text) || !supported.some(field=>habitFields.has(field) && cues[field].test(text));
+}
 const software=/^我(?:平常|平時|工作|開發|寫程式)?(?:常用|都用|習慣用|常用的編輯器是)\s*([A-Za-z][A-Za-z0-9_+#.-]*(?: [A-Za-z0-9_+#.-]+){0,3})\s*(?:啦|喔|啊)?[。！!]?$/u;
 const usingApp=/(?:^|[，,。!！\s])我(?:現在|平常|日常|目前|工作時|工作上|最近)(?:都)?(?:在用|用的是|使用的是|改用|用)(?:(?:公司|學校|團隊)(?:提供)?的)?\s*([A-Za-z][A-Za-z0-9_+#.-]*(?: [A-Za-z0-9_+#.-]+){0,3})\s*(?:啦|喔|啊)?[。！!]?$/u;
 const hardware=/^(?:其實|目前|現在|不過)?我(?:的)?(?:電腦|筆電|桌機|記憶體|RAM)(?:的)?(?:記憶體|RAM)?(?:只有|有|是|用|換成)?\s*(\d{1,3}\s*GB?)\s*[。！!]?$/iu;
@@ -100,40 +125,44 @@ function direct(lines:Line[]):Proposal[] {
   return output;
 }
 
-// 同一人拆句時，先集合其全部可用語句判斷話題。不得從其他人的發言借用線索。
+// 每位發言者各自取得提案資格。篩選僅決定是否送出，欄位由模型選，寫入前重新核對。
 // 只有整句都能解析為一個候選才略過提案請求，仍須進行獨立複核。
-function discoveryFields(lines:Line[],edits:Evidence[]) {
+function discovery(lines:Line[],edits:Evidence[]) {
   const actors=new Set<string>();
-  const topics=new Set<Supported>();
+  let propose=false,habits=false;
   const known=new Set(edits.map(e=>e.speaker));
   for (const speaker of new Set(lines.map(l=>l.speaker))) {
     if (known.has(speaker)) continue;
-    const own=lines.filter(l=>l.speaker===speaker && !skip(l.text));
-    if (!own.some(l=>self.test(l.text))) continue;
+    const own=lines.filter(l=>l.speaker===speaker && usable(l.text));
     const text=own.map(l=>l.text).join("，");
-    const fields=supported.filter(field=>cues[field].test(text));
-    if (!fields.length) continue;
+    const explicit=self.test(text);
+    const habit=own.some(l=>impliedHabit(l.text)) || (explicit && frequency(text));
+    if (!habit && !(explicit && supported.some(field=>cues[field].test(text)))) continue;
     actors.add(speaker);
-    if (own.length===1 && (hardware.test(text) || software.test(text) || shortRestriction.test(text))) continue;
-    for (const f of fields) topics.add(f);
+    if (explicit && own.length===1 && (hardware.test(text) || software.test(text) || shortRestriction.test(text))) continue;
+    propose=true;
+    habits ||= habit && own.some(l=>needsHabitPrompt(l.text));
   }
-  return {actors,topics:supported.filter(field=>topics.has(field))};
+  return {actors,propose,habits};
 }
 
 type Evidence = Proposal & { speaker:string; text:string; at:number };
 function ground(p:Proposal, lines:Line[]):Evidence|undefined {
   const source=lines[p.line];
-  if (!source || !source.text.includes(p.value) || skip(source.text)) return;
+  if (!source || !source.text.includes(p.value) || !usable(source.text)) return;
   const ids=[...new Set([...p.context,p.line])].sort((a,b)=>a-b);
   if (ids.some(i=>!lines[i])) return;
   const own=ids.map(i=>lines[i]!).filter(l=>l.speaker===source.speaker);
   if (own.at(-1)!.at-own[0]!.at>120000) return;
-  const text=own.filter(l=>!skip(l.text)).map(l=>l.text).join("，");
-  if (!/我(?!們)/.test(text.replace(/(?:跟|問|幫|對|找|告訴)我/g,""))) return;
+  const text=own.filter(l=>usable(l.text)).map(l=>l.text).join("，");
+  const explicit=self.test(text.replace(/(?:跟|問|幫|對|找|告訴)我/g,""));
+  const habit=habitFields.has(p.field) && (explicit ? frequency(text) : impliedHabit(source.text));
+  if (!explicit && (!habit || ids.length!==own.length || /你|妳|他|她|朋友|同學|同事|別人|我們/.test(text))) return;
   if (p.field==="飲食偏好") {
     // 不把不能吃的食物轉成喜好。範圍有疑義就留空，不從其他句子借用否定詞。
     const restriction=shortRestriction.exec(source.text);
     if (restriction && restriction[1]!==p.value) return;
+    if (reduced.test(source.text) && !reduced.test(p.value)) return;
     if (negativeFood.test(text)) {
       if (!negativeFood.test(p.value) || !/[\p{L}\p{N}]/u.test(p.value.replace(negativeFood,"").replace(/[我都]/g,""))) return;
       if (!restriction && !source.text.startsWith(p.value) && !source.text.startsWith("我"+p.value)) return;
@@ -141,7 +170,7 @@ function ground(p:Proposal, lines:Line[]):Evidence|undefined {
     if (/今天|剛剛|剛才|這次|這餐|這一餐|今晚|現在想|過敏|醫生/.test(text)) return;
   } else if (/我(?:們|也|有|用|是|都|剛|沒|不)|(?:玩過|想買|試玩|我家)|[，。！？]/.test(p.value)) return;
   if (/聽人說|他說|她說|你說|你家|你的|想換|打算|準備買|試玩|開玩笑|才怪|反串|幫.+記住|(?:^|[， ])(?:他|她|你)(?:也|有|用|玩|養)/.test(text)) return;
-  if (!cues[p.field].test(text)) return;
+  if (!habit && !cues[p.field].test(text)) return;
   if (p.field==="常用軟體" && /好用|難用|推薦|聽說|比較/.test(source.text)
       && !/(?:常用|都用|習慣用|在用|改用|每天用|主力|用的是)/.test(source.text)) return;
   if (p.field==="RAM" && !/我(?:的|家|用|現在|目前|剛|已經|還|從|自己|那台|這台|只有|有|也)?[^，]{0,24}(?:電腦|記憶體|筆電|桌機|RAM|換|升|拉|用|\d+G)/i.test(text)) return;
@@ -233,12 +262,12 @@ export async function evaluateD(lines:Line[], client:ChatCompleter, ttlDays:numb
       if (edit) { edits.push(edit); continue; }
     }
   }
-  const {actors,topics}=discoveryFields(lines,edits);
-  const offered=topics.length?await structured(proposals,discover,chat):[];
+  const {actors,propose,habits}=discovery(lines,edits);
+  const offered=propose?await structured(proposals,habits?discover+"\n"+habitPrompt:discover,chat):[];
   const grounded=new Map<string,Evidence>();
   const fromModel:Proposal[]=[];
   for (const {line,field,value,context,speaker} of offered) {
-    if (!topics.includes(field) || (speaker!==undefined && speaker!==lines[line]?.speaker)) continue;
+    if (speaker!==undefined && speaker!==lines[line]?.speaker) continue;
     fromModel.push({line,field,value,context});
   }
   for (const p of [...direct(lines),...fromModel]) {
@@ -251,6 +280,7 @@ export async function evaluateD(lines:Line[], client:ChatCompleter, ttlDays:numb
   const candidates=[...grounded.values()].sort((a,b)=>a.line-b.line);
   if (candidates.length>12) throw new Error("候選過多");
   const guidance=[audit];
+  if (habits && candidates.some(c=>c.field==="飲食偏好")) guidance.push(habitAudit);
   if (candidates.some(c=>c.field==="常用軟體")) guidance.push(
     "常用軟體需本人明言在用、慣用或反覆操作。工具名稱可置於我之前，有頻率詞支持的重複操作也算。只有評價或提到名稱應拒絕。");
   if (candidates.some(c=>c.field==="RAM")) guidance.push(
