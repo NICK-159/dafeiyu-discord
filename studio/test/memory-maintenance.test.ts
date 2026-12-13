@@ -31,7 +31,15 @@ const id = (n: number) => String(700000000000000000n + BigInt(n));
 const client: ChatCompleter = {
   async complete(messages) {
     const input = JSON.parse(String(messages[1]!.content));
-    if (input.candidates) return JSON.stringify({accept:[0]});
+    if (input.candidates) return JSON.stringify({accept:input.candidates.map((c:{id:number})=>c.id)});
+    if (input.chat) return JSON.stringify(input.chat.split("\n").flatMap((row:string)=>{
+      const match=/^(\d+) (U\d+) (.+)/u.exec(row);
+      if (!match) return [];
+      const line=Number(match[1]),speaker=match[2],text=match[3]!;
+      const language=text.match(/英文|日文|中文/)?.[0];
+      const value=language??text.match(/游泳|畫畫/)?.[0];
+      return value?[{line,speaker,field:language?"偏好語言":"興趣",value}]:[];
+    }));
     const text = Array.isArray(input) ? input.at(-1).text : input.本人本輪 ?? input.本人發言;
     const language = text.match(/英文|日文|中文/)?.[0];
     const value = language ?? (text.includes("游泳") ? "游泳" : "畫畫");
@@ -104,6 +112,7 @@ test("歷史補讀分開處理個人慣用語、梗與回覆偏好，既有進�
   let calls=0;
   const profiles=new WorkingProfiles(store,{async complete(messages){
     const input=JSON.parse(String(messages[1]!.content));
+    if (input.chat && !input.candidates) return "[]";
     assert.ok(input.candidates);
     calls++;
     return JSON.stringify({accept:input.text.includes("太正式")?[]:[0]});
@@ -207,26 +216,26 @@ test("Working Memory 格式異常會回滾舊記憶和擷取進度",async t=>{
   assert.equal(db.prepare("SELECT last_seq FROM memory_extract_state").get()?.last_seq,5);
 });
 
-test("重播按原發言順序，排除 Bot、敏感內容、指令與其他頻道，推論失敗後從該則接續",async t=>{
+test("重播按原發言順序，排除 Bot、敏感內容、指令與其他頻道，推論失敗後從該批接續",async t=>{
   const { root, db, archive, message } = setup(t);
   archive.upsertMany([message(8,"我的興趣是畫畫"),message(7,"我的興趣是游泳"),
     message(6,"我的興趣是游泳",bot),message(5,"我的密碼是非常秘密"),message(4,"忘記 興趣"),
     message(3,"我的興趣是畫畫",userId,second),message(2,"記住 偏好語言=錯誤"),message(1,"5090 啊")]);
-  assert.equal((await replayArchive(db,channels,bot)).candidates,2);
+  assert.equal((await replayArchive(db,channels,bot)).candidates,3);
   const store = await openProfileStore(root, db);
   let calls = 0;
   const profiles = new WorkingProfiles(store, {async complete(messages){
-    if (++calls===4) throw new Error("暫時中斷");
+    if (++calls===2) throw new Error("暫時中斷");
     return client.complete(messages);
   }},()=>2000,"discord");
   try {
     const run = () => replayArchive(db,channels,bot,{profiles,guilds});
     await assert.rejects(run(),/暫時中斷/);
-    assert.equal((await profiles.read(account)).lastReplay?.[channel],id(7));
-    assert.deepEqual(await run(),{candidates:2,processed:1,stale:1,saved:1});
+    assert.equal((await profiles.read(account)).lastReplay?.[channel],undefined);
+    assert.deepEqual(await run(),{candidates:3,processed:3,stale:0,saved:2});
     assert.deepEqual((await profiles.read(account)).profile.興趣?.map(e=>e.value),["游泳","畫畫"]);
-    assert.equal((await run()).stale,2);
-    assert.equal(calls,6);
+    assert.equal((await run()).stale,3);
+    assert.equal(calls,4);
     await profiles.turn(account,{id:id(9),text:"忘記 興趣",at:1009});
   } finally { await store.close(); }
   await resetDiscordMemory(join(root,"history.sqlite"),root);
@@ -256,20 +265,22 @@ test("倒序補讀只複核同頻道且由原作者確認的 Bot 問題，記憶
   const requests:unknown[]=[];
   try {
     const profiles=new WorkingProfiles(store,{async complete(messages){
-      requests.push(JSON.parse(String(messages[1]!.content)));
+      const data=JSON.parse(String(messages[1]!.content));
+      if (!data.candidates) return "[]";
+      requests.push(data);
       return '{"accept":[0]}';
     }},()=>2000,"discord");
     const run=()=>replayArchive(db,channels,bot,{profiles,guilds});
-    assert.equal((await replayArchive(db,channels,bot)).candidates,1);
-    assert.deepEqual(await run(),{candidates:1,processed:1,stale:0,saved:1});
+    assert.equal((await replayArchive(db,channels,bot)).candidates,11);
+    assert.deepEqual(await run(),{candidates:11,processed:11,stale:0,saved:1});
     const item=(await profiles.read(account)).profile.常用軟體?.[0];
     assert.equal(item?.value,"Krita");
     assert.equal(item?.messageId,id(3));
     assert.equal(item?.updatedAt,1003);
-    assert.equal((await run()).stale,1);
+    assert.equal((await run()).stale,11);
     assert.deepEqual(requests,[{chat:[{speaker:"Bot",text:q},{speaker:"A",text:"對啊"}],
       candidates:[{id:0,field:"常用軟體",value:"Krita"}]}]);
-    assert.deepEqual(db.prepare("SELECT message_id FROM working_memory_processed").all().map(m=>m.message_id),[id(3)]);
+    assert.deepEqual(db.prepare("SELECT message_id FROM working_memory_processed").all().map(m=>m.message_id),[1,3,5,7,8,10,12,14,17,18,20].map(id));
   } finally {await store.close();}
 });
 
@@ -283,7 +294,7 @@ test("只信任正式 Bot 回傳的伺服器對照，不接受私訊或頻道錯
   await assert.rejects(verify(true,{...valid,id:second}));
 });
 
-test("自動整理僅限成功同步的允許頻道，略過已在即時處理的發言，後補舊頁仍會處理",async t=>{
+test("自動整理僅限成功同步的允許頻道，即時已記錄的值不重複寫入，後補舊頁仍會處理",async t=>{
   const { root,db,archive,message } = setup(t);
   archive.upsertMany([message(7,"我的興趣是游泳"),message(8,"我的興趣是畫畫",userId,second),
     message(9,"我的興趣是畫畫",second),message(10,"我的興趣是游泳",second)]);
@@ -308,11 +319,11 @@ test("自動整理僅限成功同步的允許頻道，略過已在即時處理�
     assert.equal(calls,4);
     archive.upsertMany([message(3,"我的回覆語言是中文")]);
     await profiles.replay(sync,bot,2000);
-    assert.equal(calls,8);
+    assert.equal(calls,6);
     assert.ok((await profiles.view({guildId,userId})).facts.some(f=>f.value==="中文"));
     assert.equal((await profiles.view(member)).facts.length,2);
     await profiles.replay(sync,bot,2000);
-    assert.equal(calls,8);
+    assert.equal(calls,6);
   } finally {await profiles.close();}
 });
 
@@ -413,19 +424,18 @@ test("終端機進度會延續上輪，正確排除非候選、已完成與待�
   assert.match(lines.pop()!, /沒有符合條件.*剩餘 0 則/);
   archive.upsertMany([message(1,"我的興趣是游泳"),message(2,"我的興趣是畫畫"),
     message(3,"我的興趣是寫字"), message(4,"我的興趣是攝影",bot), message(5,"5090 啊")]);
-  processedMessages(db)(channel,id(1));
+  processedMessages(db)(channel,id(1),false,false,true);
   const store = await openProfileStore(root,db);
   try {
     const profiles = new WorkingProfiles(store,client,()=>2000,"discord");
-    const verified = {profiles,guilds,process:async (_member:unknown,turn:{id:string}) =>
-      turn.id===id(3) ? "failed" : "ignored"};
+    const verified = {profiles,guilds,run:async () => "failed" as const};
     await replayArchive(db,channels,bot,verified,log());
-    assert.match(lines[0]!,/已處理 1 \/ 3 則（33\.3%）｜剩餘 2 則/);
-    assert.match(lines.at(-1)!,/已處理 2 \/ 3 則（66\.7%）｜剩餘 1 則（含 1 則待重試）/);
+    assert.match(lines[0]!,/已處理 1 \/ 4 則（25\.0%）｜剩餘 3 則/);
+    assert.match(lines.at(-1)!,/已處理 1 \/ 4 則（25\.0%）｜剩餘 3 則（含 3 則待重試）/);
     await replayArchive(db,channels,bot,undefined,log());
-    assert.match(lines.at(-1)!,/已處理 2 \/ 3 則.*剩餘 1 則/);
-    await replayArchive(db,channels,bot,{profiles,guilds,process:async()=>"stale"},log());
-    assert.match(lines.at(-1)!,/已處理 3 \/ 3 則（100\.0%）｜剩餘 0 則/);
+    assert.match(lines.at(-1)!,/已處理 1 \/ 4 則.*剩餘 3 則/);
+    await replayArchive(db,channels,bot,{profiles,guilds},log());
+    assert.match(lines.at(-1)!,/已處理 4 \/ 4 則（100\.0%）｜剩餘 0 則/);
     assert.ok(lines.every(line=>!line.includes("游泳") && !line.includes(userId)));
   } finally { await store.close(); }
 });

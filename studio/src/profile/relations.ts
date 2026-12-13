@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { ChatCompleter } from "../../../src/core/llm.js";
 import type { Member } from "../../../src/memory/working.js";
-import { approveRelations, parseRelations, relationCue, validPeer, type Candidate, type Peer } from "./relation-extract.ts";
+import { approveRelations, parseRelations, relationCue, tokenize, validPeer, type Candidate, type Peer } from "./relation-extract.ts";
 
 export const pairKey="成員關係", groupKey="群組關係";
 const dimensions="guild,channel,area,a,b,tag,scope";
@@ -124,6 +124,17 @@ export class Relations {
       .all(channel,bot).map(r=>({id:String(r.author_id),name:String(r.speaker)}));
     if (cache) this.cache.set(channel,people);
     return people;
+  }
+  // 僅允許由本機目錄唯一解析的對象。代號限當行使用，模型無法指定帳號。
+  mask(event:RelationTurn) {
+    const mentions=(event.memberRefs??[]).filter(p=>p.id!==event.botId && validPeer.safeParse(p).success);
+    return tokenize(event.text,this.people(event.channelId,event.botId??"",true),mentions,event.userId,true);
+  }
+  confirmedPair(event:RelationTurn,label:string) {
+    const {text,refs}=this.mask(event);
+    if (refs.length!==1 || !text.includes(label) || !symmetric.has(aliases.get(label)??label) ||
+        /不是|不再|以前|曾經|別人|他|她|聽說|如果|反串|開玩笑|[?？]/u.test(text)) return false;
+    return this.write(event,[{area:"pair",peer:refs[0],label,scope:"",role:"",side:"together",end:false}]);
   }
   prepare(event:RelationTurn,cache=false) {
     if (!relationCue(event.text)) return;

@@ -15,6 +15,7 @@ const names=["","小白","阿明","小黑","阿明"];
 const client:ChatCompleter={async complete(messages) {
   const {candidates}=JSON.parse(String(messages[1]!.content));
   assert.doesNotMatch(String(messages[1]!.content),/阿明|小白|小黑|\d{17}/);
+  if (!candidates) return "[]";
   return JSON.stringify({accept:candidates.map((p:{id:number})=>p.id)});
 }};
 async function setup(t:TestContext) {

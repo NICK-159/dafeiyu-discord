@@ -2,11 +2,21 @@ import { evaluateD } from "./archive-d.ts";
 import { z } from "zod";
 import type { ChatCompleter } from "../../src/core/llm.js";
 import type { Line } from "./archive.ts";
-import { candidateText } from "../src/profile/replay.ts";
 import { skip, supported, validate } from "../src/profile/extract.ts";
 import { apply, fieldNames, valueSchema, type Field, type Profile } from "../src/profile/schema.ts";
 import type { WorkingProfiles } from "../src/profile/working.ts";
 import { needsReview } from "../src/profile/update.ts";
+
+import { hasMemoryCue } from "../src/profile/evidence.ts";
+import { declaredInteraction } from "../src/profile/interaction.ts";
+// 此報表保留舊版的篩選基準。
+export function candidateText(content: unknown) {
+  if (typeof content !== "string") return;
+  const text = content.trim();
+  if (text.length>400 || /^(?:請)?(?:記住|忘記|略過|還原上一筆|待確認|記憶歷史)/u.test(text)) return;
+  if (declaredInteraction(text,0) || hasMemoryCue(text)) return text;
+  if (/^(?:我(?!們)|(?:以後|請|可以)?叫我|(?:請)?用.{1,12}回[覆答]我)/u.test(text) && !skip(text)) return text;
+}
 
 export type Plan = "A" | "B" | "C" | "D";
 export type Fact = { speaker:string; field:Field; value:string; expiresAt:number|null };

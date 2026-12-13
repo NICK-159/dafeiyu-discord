@@ -2,12 +2,12 @@ import type { DatabaseSync } from "node:sqlite";
 import { setImmediate as yieldLoop } from "node:timers/promises";
 import type { Member } from "../../../src/memory/working.js";
 import type { WorkingProfiles } from "./working.ts";
-import { skip } from "./extract.ts";
-import { hasMemoryCue } from "./evidence.ts";
-import { Relations } from "./relations.ts";
-import { relationCue,validPeer } from "./relation-extract.ts";
+import type { ChatCompleter } from "../../../src/core/llm.js";
+import { judgeBatch, batchSize, safeText, type BatchLine } from "./batch.ts";
+import { Relations, type RelationTurn } from "./relations.ts";
+import { validPeer } from "./relation-extract.ts";
 import { affirmative, confirmation } from "./confirmation.ts";
-import { declaredInteraction, InteractionHistory, type Signal } from "./interaction.ts";
+import { declaredInteraction, InteractionHistory } from "./interaction.ts";
 
 export function valid(id: string) { return /^\d{17,20}$/.test(id); }
 export function owner(member: Member) {
@@ -15,13 +15,12 @@ export function owner(member: Member) {
   return member.guildId + ":" + member.userId;
 }
 
-type ReplayTurn = Parameters<WorkingProfiles["turn"]>[1];
 type Verified = {
   profiles: WorkingProfiles;
   guilds: ReadonlyMap<string, string>;
   before?: number;
   invalidate?:(member:Member)=>void;
-  process?: (member: Member, turn: ReplayTurn) => Promise<string>;
+  run?: (task:(client:ChatCompleter)=>Promise<void>) => Promise<"done"|"failed"|"interrupted">;
   stopped?: () => boolean;
 };
 
@@ -33,11 +32,15 @@ export function processedMessages(db: DatabaseSync) {
   ) WITHOUT ROWID`);
   if (!hasInteraction(db)) db.exec("ALTER TABLE working_memory_processed ADD COLUMN interaction INTEGER NOT NULL DEFAULT 0");
   if (!hasRelations(db)) db.exec("ALTER TABLE working_memory_processed ADD COLUMN relations INTEGER NOT NULL DEFAULT 0");
-  const mark = db.prepare(`INSERT INTO working_memory_processed(channel_id,message_id,interaction,relations) VALUES (?,?,?,?)
-    ON CONFLICT(channel_id,message_id) DO UPDATE SET interaction=max(interaction,excluded.interaction),relations=max(relations,excluded.relations)`);
-  return (channel: string, messageId: string, interaction=false,relations=false) => mark.run(channel,messageId,Number(interaction),Number(relations));
+  if (!hasBatch(db)) db.exec("ALTER TABLE working_memory_processed ADD COLUMN batch INTEGER NOT NULL DEFAULT 0");
+  const mark = db.prepare(`INSERT INTO working_memory_processed(channel_id,message_id,interaction,relations,batch) VALUES (?,?,?,?,?)
+    ON CONFLICT(channel_id,message_id) DO UPDATE SET interaction=max(interaction,excluded.interaction),relations=max(relations,excluded.relations),batch=max(batch,excluded.batch)`);
+  return (channel: string, messageId: string, interaction=false,relations=false,batch=false) => mark.run(channel,messageId,Number(interaction),Number(relations),Number(batch));
 }
 
+function hasBatch(db:DatabaseSync) {
+  return db.prepare("PRAGMA table_info(working_memory_processed)").all().some(c=>c.name==="batch");
+}
 function hasRelations(db:DatabaseSync) {
   return db.prepare("PRAGMA table_info(working_memory_processed)").all().some(c=>c.name==="relations");
 }
@@ -68,7 +71,7 @@ export function replayProgressLog(write: (line: string) => void = console.log, n
     lastTime = time;
     const remaining = total - done;
     const percent = remaining ? Math.min(99.9, done / total * 100) : 100;
-    let text = total ? `已處理 ${done} / ${total} 則（${percent.toFixed(1)}%）` : "沒有符合條件的歷史自述";
+    let text = total ? `已處理 ${done} / ${total} 則（${percent.toFixed(1)}%）` : "沒有符合條件的歷史對話";
     text += `｜剩餘 ${remaining} 則`;
     if (failed) text += `（含 ${failed} 則待重試）`;
     const completed = done - baseline;
@@ -80,17 +83,9 @@ export function replayProgressLog(write: (line: string) => void = console.log, n
   };
 }
 
-export function candidateText(content: unknown) {
-  if (typeof content !== "string") return;
-  const text = content.trim();
-  if (text.length>400 || /^(?:請)?(?:記住|忘記|略過|還原上一筆|待確認|記憶歷史)/u.test(text)) return;
-  if (declaredInteraction(text,0) || hasMemoryCue(text)) return text;
-  if (/^(?:我(?!們)|(?:以後|請|可以)?叫我|(?:請)?用.{1,12}回[覆答]我)/u.test(text) && !skip(text)) return text;
-}
-
 // 短答只查看同頻道前一則，並透過 Bot 的 Discord 回覆 ID 查證原發言者。
 // 由後往前回填的封存不能以 seq 判斷相鄰。舊資料庫的唯讀預覽也不能執行遷移。
-function replayCandidate(db: DatabaseSync, botId: string) {
+function confirmedAnswer(db: DatabaseSync, botId: string) {
   const linked = db.prepare("PRAGMA table_info(channel_messages)").all().some(c => c.name === "reply_to_id");
   const previous = linked ? db.prepare(`
     SELECT q.content, q.created_at
@@ -105,13 +100,11 @@ function replayCandidate(db: DatabaseSync, botId: string) {
       AND (length(origin.message_id),origin.message_id)<(length(q.message_id),q.message_id)
       AND (a.reply_to_id IS NULL OR a.reply_to_id=q.message_id)`) : undefined;
   return (row: Record<string,unknown>) => {
-    const text = candidateText(row.content);
-    if (text) return { text, question: undefined };
     if (!previous || typeof row.content !== "string" || !affirmative(row.content)) return;
     const q = previous.get(Number(row.seq), botId);
     if (!q || typeof q.content !== "string") return;
     const question = { text:q.content, at:Number(q.created_at) };
-    if (confirmation(question,row.content,Number(row.created_at))) return { text:row.content.trim(), question };
+    if (confirmation(question,row.content,Number(row.created_at))) return question;
   };
 }
 
@@ -125,108 +118,120 @@ export async function replayArchive(
     if (!valid(id) || (verified && !valid(verified.guilds.get(id) ?? ""))) throw new Error("缺少頻道歸屬");
   }
   const stats = { candidates: 0, processed: 0, stale: 0, saved: 0 };
-  // 舊訊息回填的 seq 可能反序。Discord ID 以長度、數字字串排序，跨頻道依發言先後處理。
-  // 分頁讀完即釋放 SQLite 讀取鎖，等待推論時不占用長交易。
-  const mark = verified ? processedMessages(db) : undefined;
-  // 分頁查詢使用相同的排序鍵，避免每 500 筆都重排整份歷史。純預覽不修改資料庫。
-  if (verified) db.exec("CREATE INDEX IF NOT EXISTS idx_wm_replay_order ON channel_messages(length(message_id), message_id)");
-  const hasMarks = verified || db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='working_memory_processed'").get();
-  const ids = [...channels];
-  // 共用進度表，舊版已讀的訊息只需補判新增的互動線索。
-  const candidates=new Map<number,{id:string; done:boolean; interaction:boolean; relation?:boolean; pattern?:Signal}>();
+  const mark=verified && processedMessages(db);
+  const relations=new Relations(db,!!verified,verified?.invalidate);
   const history=new InteractionHistory();
-  const candidate = replayCandidate(db,botId);
-  const doneSQL=hasMarks?`(SELECT ${hasInteraction(db)?"p.interaction":"0"} FROM working_memory_processed p
-    WHERE p.channel_id=m.channel_id AND p.message_id=m.message_id)`:"NULL";
-  const relationStore=new Relations(db,!!verified,verified?.invalidate);
-  const refSQL=db.prepare("PRAGMA table_info(channel_messages)").all().some(c=>c.name==="member_refs")?"member_refs":"NULL";
-  const relationSQL=hasMarks && hasRelations(db)?`(SELECT p.relations FROM working_memory_processed p
-    WHERE p.channel_id=m.channel_id AND p.message_id=m.message_id)`:"NULL";
-  const relationFor=(row:Record<string,unknown>)=>{
-    const text=String(row.content),channelId=String(row.channel_id);
-    if (!relationCue(text)) return;
-    const refs=row.refs?validPeer.array().parse(JSON.parse(String(row.refs))):[];
-    return relationStore.prepare({text,channelId,guildId:verified?.guilds.get(channelId)??"",userId:String(row.author_id),
-      at:Number(row.created_at),id:String(row.message_id),botId,memberRefs:refs},true);
-  };
-  const page = db.prepare(`
-    SELECT seq, channel_id, message_id, created_at, author_id, content, ${doneSQL} AS processed,${refSQL} AS refs,${relationSQL} AS rel_done
-    FROM channel_messages m ${verified ? "INDEXED BY idx_wm_replay_order" : ""}
-    WHERE channel_id IN (${ids.map(() => "?").join(",")}) AND author_id <> ?
-      AND message_id NOT GLOB '*[^0-9]*'
-      AND created_at < ? AND (length(message_id), message_id) > (?, ?)
-    ORDER BY length(message_id), message_id LIMIT 500`);
-  let after = "";
-  const now = Date.now();
+  const questionFor=confirmedAnswer(db,botId);
+  const columns=db.prepare("PRAGMA table_info(channel_messages)").all().map(c=>c.name);
+  const progress=hasBatch(db)?`(SELECT p.batch FROM working_memory_processed p
+    WHERE p.channel_id=m.channel_id AND p.message_id=m.message_id)`:"0";
+  const ids=[...channels];
+  if (verified) db.exec("CREATE INDEX IF NOT EXISTS idx_wm_replay_order ON channel_messages(length(message_id),message_id)");
+  const page=db.prepare(`SELECT seq,channel_id,message_id,author_id,created_at,content,
+    ${columns.includes("member_refs")?"member_refs":"NULL"} AS refs,
+    ${columns.includes("reply_to_id")?"reply_to_id":"NULL"} AS reply,${progress} AS done
+    FROM channel_messages m WHERE channel_id IN (${ids.map(()=>"?").join(",")})
+    AND created_at<? AND message_id NOT GLOB '*[^0-9]*' AND (length(message_id),message_id)>(?,?)
+    ORDER BY length(message_id),message_id LIMIT 500`);
+  type Row={seq:number;event:RelationTurn;raw:string;masked:string;reply:string;done:boolean};
+  const rows:Row[]=[];
+  const now=Date.now();
+  let after="";
   while (true) {
     await yieldLoop();
     if (verified?.stopped?.()) return stats;
-    const rows = page.all(...ids, botId, verified?.before ?? now + 1, after.length, after);
-    if (!rows.length) break;
-    for (const row of rows) {
-      after = String(row.message_id);
-      const at = Number(row.created_at);
-      if (!valid(after) || !valid(String(row.author_id)) ||
-          !Number.isSafeInteger(at) || at <= 0 || at > now || typeof row.content !== "string") continue;
-      const seq=Number(row.seq);
-      if (row.rel_done===1 || relationFor(row)) {
-        candidates.set(seq,{id:after,done:row.rel_done===1,interaction:false,relation:true});
-        continue;
-      }
-      const declared=!!declaredInteraction(row.content,at);
-      if (!declared) history.add(row.channel_id+":"+row.author_id,row.content,at,seq,after,row.processed===1);
-      if (candidate(row)) candidates.set(seq,{id:after,done:declared?row.processed===1:row.processed!==null,interaction:declared});
+    const items=page.all(...ids,verified?.before??now+1,after.length,after);
+    if (!items.length) break;
+    for (const r of items) {
+      after=String(r.message_id);
+      const seq=Number(r.seq),at=Number(r.created_at),channelId=String(r.channel_id),userId=String(r.author_id);
+      if (!valid(after) || !valid(userId) || !Number.isSafeInteger(at) || at<=0 || at>now ||
+          typeof r.content!=="string" || r.content.includes("§")) continue;
+      const raw=r.content,text=raw.replace(/[\r\n\t]+/g," ").trim();
+      if (!text || text.length>400) continue;
+      let memberRefs;
+      try { memberRefs=r.refs?validPeer.array().parse(JSON.parse(String(r.refs))):[]; }
+      catch { continue; }
+      const event={channelId,userId,at,id:after,text,botId,guildId:verified?.guilds.get(channelId)??"",memberRefs};
+      const masked=safeText(relations.mask(event).text);
+      if (!masked || !safeText(text.replaceAll("@",""))) continue;
+      const done=r.done===1;
+      rows.push({seq,event,masked,raw,reply:String(r.reply??""),done});
+      if (userId===botId) continue;
+      stats.candidates++;
+      if (done) stats.stale++;
+      if (!declaredInteraction(text,at)) history.add(channelId+":"+userId,text,at,seq,after,done);
     }
   }
-  for (const {last,signal} of history.results(now)) {
-    candidates.set(last.seq,{id:last.id,done:last.done,interaction:true,pattern:signal});
-  }
-  stats.candidates=candidates.size;
-  const pending=[...candidates].filter(([,job])=>!job.done).sort(([,a],[,b])=>
-    a.id.length-b.id.length || (a.id<b.id?-1:a.id>b.id?1:0));
-  stats.stale=stats.candidates-pending.length;
-  let failed = 0;
-  const report = (final: boolean) => onProgress?.({
-    total: stats.candidates, done: stats.stale + stats.processed, failed, final,
-  });
-  report(!pending.length);
-  if (!verified || !mark || !pending.length) return stats;
+  let failed=0;
+  const report=(final:boolean)=>onProgress?.({total:stats.candidates,done:stats.stale+stats.processed,failed,final});
+  report(stats.candidates===stats.stale);
+  if (!verified || !mark || stats.candidates===stats.stale) return stats;
 
-  const read = db.prepare(`SELECT seq, channel_id, message_id, author_id, created_at, content,
-    ${doneSQL} AS processed,${refSQL} AS refs,${relationSQL} AS rel_done
-    FROM channel_messages m WHERE seq=?`);
+  const signals=new Map([...history.results(now)].map(({last,signal})=>[last.seq,signal]));
+  const current=db.prepare(`SELECT 1 FROM channel_messages m WHERE seq=? AND channel_id=? AND message_id=?
+    AND author_id=? AND content=? AND created_at=?`);
+  const unchanged=({seq,event:e,raw}:Row)=>!!current.get(seq,e.channelId,e.id,e.userId,raw,e.at);
+  const run=verified.run??(async task=>{await task(verified.profiles.client);return "done" as const;});
+  // 依 Discord 時序分批。同頻道前後各三行只供理解跨邊界的問答，不重複寫入。
+  const prior=new Map<string,Row[]>();
   try {
-    for (const [seq,job] of pending) {
-      if (verified.stopped?.()) break;
-      const row = read.get(seq);
-      const match = row && candidate(row);
-      const relation=job.relation && row?relationFor(row):undefined;
-      if (!row || String(row.message_id)!==job.id || (job.relation?!relation:!match && !job.pattern) ||
-          (job.relation?row.rel_done===1:job.interaction?row.processed===1:row.processed!==null)) {
-        // 排隊期間可能已完成、被刪除或編輯成不再符合條件的內容。
-        stats.stale++;
-        report(false);
-        continue;
-      }
-      const channel = String(row.channel_id);
-      const member = { guildId: verified.guilds.get(channel)!, userId: String(row.author_id) };
-      const turn = { id: String(row.message_id), at: Number(row.created_at), text:match?.text??String(row.content),
-        question:match?.question,relation,channel,auto:true,replay:true,pattern:job.pattern,
-        interactionOnly:row.processed!==null || !match };
-      const status = verified.process ? await verified.process(member, turn)
-        : (await verified.profiles.turn(owner(member), turn)).status;
-      if (status === "interrupted") break;
-      if (status === "failed") failed++;
-      else {
-        mark(channel,turn.id,job.interaction,job.relation);
-        if (status === "stale") stats.stale++;
-        else stats.processed++;
-        if (status === "saved") stats.saved++;
-      }
+    for (let start=0;start<rows.length && !verified.stopped?.();) {
+      const channel=rows[start]!.event.channelId;
+      let end=start;
+      while (end<rows.length && end-start<batchSize && rows[end]!.event.channelId===channel) end++;
+      const chunk=rows.slice(start,end);
+      const before=prior.get(channel)??[];
+      prior.set(channel,[...before,...chunk].slice(-3));
+      start=end;
+      const targets=new Set(chunk.filter(r=>!r.done && r.event.userId!==botId));
+      if (!targets.size) continue;
+      const batch=[...before,...chunk,...rows.slice(end,end+3).filter(r=>r.event.channelId===channel)];
+      const result=await run(async client=>{
+        const active=batch.filter(unchanged);
+        const names=new Map<string,string>([[botId,"Bot"]]);
+        const chat:BatchLine[]=active.map(row=>{
+          const {userId,at}=row.event;
+          if (!names.has(userId)) names.set(userId,"U"+names.size);
+          const reply=active.findIndex(r=>r.event.id===row.reply);
+          return {speaker:names.get(userId)!,at,text:row.masked,target:targets.has(row),...(reply<0?{}:{reply})};
+        });
+        const findings=await judgeBatch(chat,client);
+        if (!active.every(unchanged)) throw Error("歷史發言已變更");
+        for (const [line,row] of active.entries()) {
+          if (!targets.has(row)) continue;
+          if (verified.stopped?.()) return;
+          const e=row.event,member={guildId:e.guildId,userId:e.userId};
+          const account=owner(member);
+          const found=findings.get(line);
+          const relation=relations.prepare(e,true)??(found?.pair?async()=>relations.confirmedPair(e,found.pair!):undefined);
+          const question=questionFor({seq:row.seq,content:row.raw,created_at:e.at});
+          const pattern=signals.get(row.seq);
+          const declared=declaredInteraction(e.text,e.at);
+          const base={channel,auto:true,replay:true,id:e.id,text:e.text,at:e.at};
+          let status="ignored";
+          if (question || pattern || declared || found?.facts.length) {
+            const assessed=question || declared?undefined:found?.facts.filter(f=>e.text.includes(f.evidence.value));
+            const outcome=await verified.profiles.turn(account,{...base,question,pattern,assessed,
+              interactionOnly:!question && !declared && !assessed},client);
+            status=outcome.status;
+          }
+          if (relation && (await verified.profiles.turn(account,{...base,relation},client)).status==="saved") status="saved";
+          mark(channel,e.id,!!(pattern || declared),!!relation,true);
+          targets.delete(row);
+          if (status==="stale") stats.stale++;
+          else stats.processed++;
+          if (status==="saved") {
+            stats.saved++;
+            verified.invalidate?.(member);
+          }
+        }
+      });
+      if (result==="interrupted") break;
+      if (result==="failed") failed+=targets.size;
+      else stats.stale+=targets.size;
       report(false);
     }
-  } finally {
-    report(true);
-  }
+  } finally { report(true); }
   return stats;
 }

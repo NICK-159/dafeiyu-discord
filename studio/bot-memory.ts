@@ -94,12 +94,12 @@ export async function openProfiles(
     if (!channels.size) return;
     let failed = 0;
     let consecutiveFailures = 0;
-    console.log(`[memory] 開始背景整理 ${channels.size} 個頻道的歷史自述`);
+    console.log(`[memory] 開始背景整理 ${channels.size} 個頻道的歷史對話`);
     const result = await replayArchive(archive, channels, botId, {
-      profiles, guilds, before, invalidate:m=>options.changed(m), stopped: () => closing,
-      async process(member, turn) {
+      profiles, guilds, before, invalidate:changed, stopped: () => closing,
+      async run(task) {
         while (!closing) {
-          // 不占用 ChatEngine 的對話佇列。有新語音、文字對話或即時記憶工作時中止並重試同一則。
+          // 不占用 ChatEngine 的對話佇列。有新語音、文字對話或即時記憶工作時中止並重試同一批。
           if (queued || !options.isIdle()) { await wait(100); continue; }
           const controller = new AbortController();
           background = controller;
@@ -108,7 +108,7 @@ export async function openProfiles(
           }, 40);
           try {
             const client = options.replayClient?.(controller.signal) ?? options.client;
-            const outcome = await profiles.turn(owner(member), turn, {
+            await task({
               async complete(messages) {
                 controller.signal.throwIfAborted();
                 const reply = await client.complete(messages);
@@ -117,8 +117,7 @@ export async function openProfiles(
               },
             });
             consecutiveFailures = 0;
-            if (outcome.status === "saved") changed(member);
-            return outcome.status;
+            return "done";
           } catch {
             if (controller.signal.aborted) continue;
             failed++;
@@ -132,7 +131,7 @@ export async function openProfiles(
         return "interrupted";
       },
     }, replayProgressLog());
-    if (!closing) console.log(`[memory] ${failed ? "本輪整理結束" : "歷史整理完成"}｜新處理 ${result.processed} 則｜略過 ${result.stale} 則｜更新 ${result.saved} 次｜待重試 ${failed} 則`);
+    if (!closing) console.log(`[memory] ${failed ? "本輪整理結束" : "歷史整理完成"}｜新處理 ${result.processed} 則｜略過 ${result.stale} 則｜更新 ${result.saved} 次｜待重試 ${failed} 批`);
   }
 
   return {

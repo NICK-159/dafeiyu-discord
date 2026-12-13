@@ -1,3 +1,4 @@
+import { applyAssessments, type Assessment } from "./evidence.ts";
 import { createHash } from "node:crypto";
 import { Memory } from "@mastra/memory";
 import type { MastraCompositeStore } from "@mastra/core/storage";
@@ -15,14 +16,14 @@ import { material, summarize, currentSummary } from "./summary.ts";
 import { clock, serializeState, stateSchema, type State } from "./state.ts";
 
 type Turn={id:string; text:string; at:number; channel?:string; clear?:boolean; forgetSummary?:boolean; auto?:boolean; replay?:boolean; role?:"self"|"assistant"|"other"; question?:BotQuestion;
-  pattern?:Signal; relation?:(client:ChatCompleter)=>Promise<boolean>; interactionOnly?:boolean};
+  assessed?:Assessment[]; pattern?:Signal; relation?:(client:ChatCompleter)=>Promise<boolean>; interactionOnly?:boolean};
 
 // 正式 Bot 與評測使用不同資料庫及資源前綴。每次以一筆資源同時提交檔案、刪除時間及待確認項目。
 export class WorkingProfiles {
   private readonly memory:Memory;
   private readonly dialogue=new Dialogue();
   private readonly locks=new Map<string,Promise<unknown>>();
-  private readonly client: ChatCompleter;
+  readonly client: ChatCompleter;
   private readonly now: () => number;
   private readonly prefix: string;
   private readonly ttlDays: number;
@@ -103,8 +104,8 @@ export class WorkingProfiles {
       let status="ignored";
       const dismiss=/^略過\s+(.+)$/.exec(text)?.[1];
       const cursor = turn.replay && turn.channel ? state.replayed?.[turn.channel] : undefined;
-      if ((!turn.relation && cursor && BigInt(id) <= BigInt(cursor)) ||
-          (turn.replay && turn.channel && state.lastReplay?.[turn.channel] === id && !turn.interactionOnly && !turn.relation) ||
+      if ((!turn.assessed && !turn.relation && cursor && BigInt(id) <= BigInt(cursor)) ||
+          (!turn.assessed && turn.replay && turn.channel && state.lastReplay?.[turn.channel] === id && !turn.interactionOnly && !turn.relation) ||
           ((turn.auto || turn.replay) && at <= Math.max(-1,...changes.values()))) {
         // 排隊期間已刪除或還原的舊發言連前文都不能留下。
         return {status:"stale",profile:profile as Profile,pending:state.pending,decisions,history:state.history};
@@ -176,7 +177,8 @@ export class WorkingProfiles {
       else if (action!=="invalid") {
         conversation=true;
         const declared=turn.auto && declaredInteraction(text,at);
-        if (declared) decisions=await rememberInteraction(client,declared,text,profile,changes,id,at);
+        if (turn.assessed) decisions=applyAssessments(turn.assessed,profile,id,at,changes,review,this.ttlDays);
+        else if (declared) decisions=await rememberInteraction(client,declared,text,profile,changes,id,at);
         else if (!turn.interactionOnly) {
           decisions=await decide(client,text,profile,id,at,changes,review,
             turn.replay?[]:this.dialogue.read(context,at),

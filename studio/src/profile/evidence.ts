@@ -112,7 +112,7 @@ const fishPair=/^我(?:和|跟|與)大肥魚(?:是|常常|經常|平常會)([\p{
 function fishRelation(text:string) {
   return (fishRole.exec(text)??fishPair.exec(text))?.[1];
 }
-function direct(lines:Line[]):Proposal[] {
+export function direct(lines:Line[]):Proposal[] {
   const output:Proposal[]=[];
   for (const [line,{text}] of lines.entries()) {
     if (skip(text)) continue;
@@ -166,7 +166,7 @@ function singleTask(source:string,value:string,context:string) {
     /^(?:來|去|看|聽|打開|寫|做|查|改|讀|剪|編輯|處理|測試|試|一下)/.test(tail);
 }
 
-type Evidence = Proposal & { speaker:string; text:string; at:number; reviewText?:string };
+type Evidence = Omit<Proposal,"field"> & {field:Field} & { speaker:string; text:string; at:number; reviewText?:string };
 function ground(p:Proposal, lines:Line[]):Evidence|undefined {
   const source=lines[p.line];
   if (!source || !source.text.includes(p.value) || !usable(source.text)) return;
@@ -273,8 +273,8 @@ export function hasMemoryCue(text:string) {
     (frequency(text) || supported.some(field=>cues[field].test(text)))));
 }
 
-type Assessment={evidence:Evidence; verdict:"accepted"|"ignored"|"pending"|"conflict"};
-async function structured<T>(client:ChatCompleter,schema:z.ZodType<T>,system:string,input:unknown) {
+export type Assessment={evidence:Evidence; verdict:"accepted"|"ignored"|"pending"|"conflict"};
+export async function structured<T>(client:ChatCompleter,schema:z.ZodType<T>,system:string,input:unknown) {
   async function ask(system:string,input:unknown) {
     return decode(await client.complete([{role:"system",content:system},{role:"user",content:JSON.stringify(input)}]));
   }
@@ -385,6 +385,10 @@ export async function decideMemory(client:ChatCompleter,text:string,profile:Prof
   const assessed=confirmed
     ? await reviewConfirmation(client,lines.at(-1)!,confirmed)
     : await assess(lines,client,new Map([[speaker,profile]]),{follow});
+  return applyAssessments(assessed,profile,id,at,changes,review,ttlDays);
+}
+
+export function applyAssessments(assessed:Assessment[],profile:Profile,id:string,at:number,changes:Map<Field,number>,review:Review[],ttlDays:number):Action[] {
   const actions:Action[]=[];
   for (const {evidence:p,verdict} of assessed) {
     const {field,value}=p;

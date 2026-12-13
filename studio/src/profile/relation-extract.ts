@@ -20,7 +20,8 @@ export function relationCue(text:string) {
 }
 
 // 只用一次出現的身分對應。顯示名稱不送到模型，也不拿模型輸出的名字找帳號。
-function tokenize(text:string,people:Peer[],mentions:Peer[],author:string) {
+export function tokenize(text:string,people:Peer[],mentions:Peer[],author:string,mask=false) {
+  const original=text;
   const all=new Map<string,Map<string,Peer>>(),explicit=new Map<string,Map<string,Peer>>();
   for(const [directory,peers] of [[all,people],[explicit,mentions]] as const) for(const p of peers) {
     if (!validPeer.safeParse(p).success || risky.test(p.name) || p.name==="我") continue;
@@ -38,15 +39,15 @@ function tokenize(text:string,people:Peer[],mentions:Peer[],author:string) {
       if (!prefix && (s[offset-1]==="@" || /^[a-z0-9]/i.test(key) && /[a-z0-9_]/i.test(s[offset-1]??"") ||
         /[a-z0-9]$/i.test(key) && /[a-z0-9_]/i.test(s[offset+raw.length]??""))) return raw;
       const ids=prefix?explicit.get(key)??all.get(key):all.get(key);
-      if (!ids || ids.size!==1) return raw;
+      if (!ids || ids.size!==1) return mask?"§?":raw;
       const peer=[...ids.values()][0]!;
-      if (peer.id===author) return raw;
+      if (peer.id===author) return mask?"§本人":raw;
       let i=refs.findIndex(p=>p.id===peer.id);
       if (i<0) i=refs.push(peer)-1;
       return "§"+i;
     });
   }
-  return {text,refs};
+  return {text:mask && !text.includes("§")?original:text,refs};
 }
 
 const group=/^(.{1,24}?(?:固定團|公會|戰隊|社團|小隊|樂團|工作室|讀書會))(?:的|擔任|當)?([\p{L}\p{N}]{0,10})$/u;
