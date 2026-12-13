@@ -1,4 +1,5 @@
 import { startStudio } from "./studio-start.js";
+import { loadSongRenderer } from "./voice/song-renderer.js";
 import { openWorkingMemory, type WorkingMemory } from "./memory/working.js";
 import { createInterface } from "node:readline";
 import { ChatEngine, type PromptLayoutInfo, type TurnContextSection } from "./core/chat.js";
@@ -424,6 +425,7 @@ async function main(): Promise<void> {
         replier: engine,
         asr,
         tts,
+        singing: asr && tts ? loadSongRenderer(config.voice.singingConfig) : undefined,
         wakeWords: config.voice.wakeWords,
         ...(onVoiceOverlayEvent ? { onOverlayEvent: onVoiceOverlayEvent } : {}),
         getGuildPersonaSection: (guildId) => guildPersonaStore.getPromptSection(guildId),

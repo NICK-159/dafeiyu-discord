@@ -1,0 +1,169 @@
+"""方案③。兩階段分開執行，讓 Giant 在 RVC 載入前釋放顯存。"""
+import json
+import os
+from pathlib import Path
+import random
+import sys
+
+os.environ.update(OMP_NUM_THREADS="4", OPENBLAS_NUM_THREADS="2", RVC_CUDA_GRAPH="0")
+import numpy as np
+import soundfile as sf
+import torch
+
+RATE = 48000
+
+
+def separate(cfg, job):
+    sys.path[:0] = cfg["giantImports"]
+    import yaml
+    from scipy.signal import resample_poly
+    from models.bs_roformer.bs_roformer import BSRoformer
+
+    audio, sr = sf.read(job / "input.wav", dtype="float32", always_2d=True)
+    if sr != RATE or audio.shape[1] != 2 or not RATE <= len(audio) <= 360 * RATE:
+        raise ValueError("unsupported audio")
+    (job / "frames").write_text(str(len(audio)))
+    mix = resample_poly(audio, 147, 160)
+    del audio
+    params = yaml.safe_load(Path(cfg["giantYaml"]).read_text(encoding="utf8").replace("!!python/tuple", ""))
+    opts = params["model"]
+    for key in ("freqs_per_bands", "multi_stft_resolutions_window_sizes"):
+        opts[key] = tuple(opts[key])
+    if opts["num_stems"] != 3:
+        raise ValueError("expected Giant three-stem model")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    net = BSRoformer(**opts)
+    net.load_state_dict(torch.load(cfg["giantWeights"], weights_only=True, map_location="cpu"))
+    net.eval().cuda()
+    chunk = params["audio"]["chunk_size"]
+    step = chunk // params["inference"]["num_overlap"]
+    pad = chunk - step
+    n = len(mix)
+    x = np.pad(mix.T, ((0, 0), (pad, chunk)), mode="reflect")
+    del mix
+    window = np.hanning(chunk).astype("f")
+    out = np.zeros((3, 2, x.shape[1]), "f")
+    weight = np.zeros(x.shape[1], "f")
+    with torch.inference_mode():
+        for start in range(0, pad + n, step):
+            if not job.exists():
+                raise InterruptedError()
+            block = slice(start, start + chunk)
+            stems = net(torch.from_numpy(x[:, block].copy()).cuda()[None])[0].float().cpu().numpy()
+            out[:, :, block] += stems * window
+            weight[block] += window
+    out = out[:, :, pad:pad + n]
+    out /= weight[pad:pad + n]
+    for name, stem in zip(("lead", "backing", "music"), out):
+        if not np.isfinite(stem).all():
+            raise ValueError("invalid stem")
+        sf.write(job / (name + ".wav"), stem.T, 44100, subtype="FLOAT")
+    sf.write(job / "vocals.wav", (out[0] + out[1]).T, 44100, subtype="FLOAT")
+
+
+def rms(audio, size):
+    # 最後不足 10 ms 也要保留，讓各取樣率有相同幀數。
+    if len(audio) % size:
+        audio = np.pad(audio, ((0, -len(audio) % size), (0, 0)))
+    return np.sqrt(np.mean(audio.reshape(len(audio) // size, -1) ** 2, axis=1) + 1e-12)
+
+
+def activity(model, vocals, music):
+    import soxr
+    from scipy.ndimage import binary_closing, gaussian_filter1d, maximum_filter1d, uniform_filter1d
+
+    v = 20 * np.log10(1e-8 + rms(vocals, 441))
+    b = 20 * np.log10(1e-8 + rms(music, 441))
+    audio = soxr.resample(vocals.mean(1), 44100, 16000)
+    confidence = []
+    for k in range(0, len(v), 2000):
+        start = max(0, k - 50)
+        part = audio[start * 160:(k + 2050) * 160]
+        h = model.mel2hidden(model.extract_mel(part)).squeeze(0).amax(-1).float().cpu().numpy()
+        confidence.append(h[k - start:k - start + min(2000, len(v) - k)])
+    high = np.percentile(v, 90)
+    pitched = (np.concatenate(confidence) > .13) & (v > high - 22) & (v > b - 15)
+    primary = (v > high - 16) & (v > b - 11)
+    core = (uniform_filter1d(pitched.astype(float), 21) > .48) | (uniform_filter1d(primary.astype(float), 26) > .68)
+    core |= (v > high - 9) & (v > b - 9)
+    core |= binary_closing(core, np.ones(125))
+    return gaussian_filter1d(maximum_filter1d(core.astype(float), 81, origin=6), 5)
+
+
+def convert(cfg, job):
+    import soxr
+    from scipy.ndimage import gaussian_filter1d
+
+    repo = Path(cfg["rvcRoot"])
+    os.chdir(repo)
+    sys.path.insert(0, str(repo))
+    sys.argv = ["infer"]
+    os.environ.update(weight_root=str(repo / "assets/weights"), index_root=str(repo / "logs"),
+                      outside_index_root=str(repo / "assets/indices"), rmvpe_root=str(repo / "assets/rmvpe"))
+    from configs.config import Config
+    from infer.vc.modules import VC, load_hubert
+    from infer.rmvpe import RMVPE
+
+    vc = VC(Config())
+    vc.get_vc("dfyUV100.pth")
+    vc.hubert_model = load_hubert(vc.config)
+    model = RMVPE(str(repo / "assets/rmvpe/rmvpe.pt"), is_half=vc.pipeline.is_half, device=vc.pipeline.device)
+
+    def unvoiced_f0(x, p_len, f0_up_key, f0_method):
+        # C 訓練時無聲區的連續 F0 為零，不跨空白補音高。粗音高仍依 RVC 的 50–1100 Hz 編碼。
+        f0 = model.infer_from_audio(x, thred=.03)
+        lo, hi = 1127 * np.log(1 + np.array([50, 1100]) / 700)
+        mel = 1127 * np.log(1 + f0 / 700)
+        bins = np.clip(1 + (mel - lo) * 254 / (hi - lo), 1, 255)
+        return np.rint(bins).astype(np.int32), f0
+
+    vc.pipeline.get_f0 = unvoiced_f0
+    n = int((job / "frames").read_text())
+
+    def fit(x, rate=44100):
+        y = soxr.resample(x, rate, RATE)
+        if len(y) < n:
+            y = np.pad(y, [(0, n - len(y))] + [(0, 0)] * (y.ndim - 1))
+        return y[:n]
+
+    def stem(name):
+        return sf.read(job / (name + ".wav"), dtype="float32")[0]
+
+    vocals, music = stem("vocals"), stem("music")
+    with torch.no_grad():
+        gate = activity(model, vocals, music)
+        torch.manual_seed(42)
+        np.random.seed(42)
+        random.seed(42)
+        _, (sr, samples) = vc.vc_single(0, str(job / "vocals.wav"), 0, "rmvpe", cfg["rvcIndex"], .35, 0, .25, .33)
+    if samples is None or abs(len(samples) / sr - n / RATE) > .15:
+        raise ValueError("RVC conversion failed")
+    y = fit(samples.astype("f") / 32768, sr)
+    # 保護側聲道和聲。合成後只混入 Giant 伴奏，避免原唱疊回。
+    lead = rms(fit(stem("lead")), 480)
+    backing = rms(fit(stem("backing")), 480)
+    rel = 20 * np.log10((backing + 1e-7) / (np.percentile(lead, 90) + 1e-7))
+    support = gaussian_filter1d(np.clip((rel + 31) / 10, 0, 1), 3)
+    vocals = fit(vocals)
+    ref = max(1e-7, np.std(vocals.mean(1)))
+    mask = gaussian_filter1d(np.clip((rms(vocals, 480) / (.012 * ref) - .5) / 1.5, 0, 1), 1.5)
+    del vocals
+    gain = np.maximum(gate[:len(support)], support) * mask
+    y *= np.interp(np.arange(n) / 480, np.arange(len(gain)), gain).astype("f")
+    y *= min(10., ref / max(1e-7, np.std(y)))
+    mix = fit(music) * .75 + .85 * y[:, None]
+    fade = np.linspace(0, 1, 1200, dtype="f")[:, None]
+    mix[:1200] *= fade
+    mix[-1200:] *= fade[::-1]
+    peak = np.abs(mix).max()
+    if not np.isfinite(peak) or peak < .001:
+        raise ValueError("invalid mix")
+    mix *= min(1, .9 / peak)
+    sf.write(job / "mix.wav", mix, RATE, subtype="PCM_16")
+
+
+if __name__ == "__main__":
+    stage, config_path, folder = sys.argv[1:]
+    torch.set_num_threads(4)
+    settings = json.loads(Path(config_path).read_text(encoding="utf-8-sig"))
+    {"giant": separate, "rvc": convert}[stage](settings, Path(folder).resolve())

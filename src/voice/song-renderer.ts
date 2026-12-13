@@ -1,0 +1,162 @@
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rename, rm, stat } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+type LocalSong = { title: string; aliases?: string[]; file: string; language?: "ja" | "en" | "zh" };
+export type Song = LocalSong | { title: string; videoId: string };
+export interface SongRenderer {
+  local(title: string): Song | undefined;
+  find(title: string, signal: AbortSignal): Promise<Song | undefined>;
+  render(song: Song, signal: AbortSignal): Promise<Buffer>;
+}
+
+interface Settings {
+  giantPython: string;
+  giantImports: string[];
+  giantYaml: string;
+  giantWeights: string;
+  rvcPython: string;
+  rvcRoot: string;
+  rvcIndex: string;
+  songs: LocalSong[];
+  youtube?: boolean;
+}
+
+const worker = fileURLToPath(new URL("../../scripts/singing/giant_rvc.py", import.meta.url));
+const youtubeArgs = ["--ignore-config", "--no-playlist", "--no-progress", "--socket-timeout", "15", "--retries", "1"];
+const videoId = /^[a-zA-Z0-9_-]{11}$/;
+const key = (name: string) => name.normalize("NFKC").toLowerCase().replace(/[\s\p{P}]/gu, "");
+
+function run(program: string, args: string[], signal: AbortSignal, timeout: number): Promise<string> {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    execFile(program, args, { signal, windowsHide: true, timeout, maxBuffer: 1024 * 1024, encoding: "utf8",
+      env: {
+        PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, USERPROFILE: process.env.USERPROFILE,
+        APPDATA: process.env.APPDATA, LOCALAPPDATA: process.env.LOCALAPPDATA, HOME: process.env.HOME,
+        TEMP: process.env.TEMP, TMP: process.env.TMP, CUDA_VISIBLE_DEVICES: process.env.CUDA_VISIBLE_DEVICES,
+        PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1", HF_HUB_OFFLINE: "1",
+      },
+    }, (error, stdout) => {
+      if (error) reject(new Error("唱歌子程序失敗或已中止"));
+      else resolve(stdout);
+    });
+  });
+}
+
+export function parseSearchResult(line: string): Song | undefined {
+  if (!line.trim()) return;
+  const hit = JSON.parse(line);
+  if (typeof hit?.id !== "string" || !videoId.test(hit.id) || typeof hit.title !== "string" ||
+      hit.live_status === "is_live" || hit.duration > 360) return;
+  const title = hit.title.replace(/[\p{C}<>[\]]/gu, "").trim().slice(0, 100);
+  if (title) return { title, videoId: hit.id };
+}
+
+function decodeMix(wav: Buffer): Buffer {
+  // soundfile 產生的標準 PCM16 WAV，送進 Discord 前移除 44 bytes 標頭。
+  if (wav.length < 44 + 192000 || wav.length > 44 + 360 * 192000 ||
+      wav.toString("ascii", 0, 4) !== "RIFF" || wav.toString("ascii", 8, 16) !== "WAVEfmt " ||
+      wav.readUInt16LE(20) !== 1 || wav.readUInt16LE(22) !== 2 || wav.readUInt32LE(24) !== 48000 ||
+      wav.readUInt16LE(34) !== 16 || wav.toString("ascii", 36, 40) !== "data" ||
+      wav.readUInt32LE(40) !== wav.length - 44 || wav.length % 4) throw new Error("混音格式不符");
+  return wav.subarray(44);
+}
+
+export class GiantRvcRenderer implements SongRenderer {
+  private busy = false;
+  private readonly cache: string;
+  private readonly settings: Settings;
+
+  constructor(private readonly config: string) {
+    this.cache = path.join(path.dirname(config), "cache");
+    const cfg: Settings = JSON.parse(readFileSync(config, "utf8").replace(/^\uFEFF/, ""));
+    if (!Array.isArray(cfg.songs) || !Array.isArray(cfg.giantImports) ||
+        cfg.songs.some(s => typeof s.title !== "string" || !s.title.trim() ||
+          (s.aliases !== undefined && (!Array.isArray(s.aliases) || s.aliases.some(a => typeof a !== "string")))) ||
+        ![cfg.giantPython, cfg.giantYaml, cfg.giantWeights, cfg.rvcPython, cfg.rvcRoot, cfg.rvcIndex,
+          ...cfg.giantImports, ...cfg.songs.map(s => s.file)].every(p => typeof p === "string" && path.isAbsolute(p))) {
+      throw new Error("唱歌設定需要完整路徑");
+    }
+    this.settings = cfg;
+  }
+
+  local(title: string): Song | undefined {
+    const name = key(title);
+    if (name) return this.settings.songs.find(s => [s.title, ...(s.aliases ?? [])].some(a => key(a) === name));
+  }
+
+  async find(title: string, signal: AbortSignal): Promise<Song | undefined> {
+    const song = this.local(title);
+    if (song || this.settings.youtube !== true) return song;
+    if (!title || title.length > 100 || /[:/\\\p{C}]/u.test(title)) return;
+    const line = await run("yt-dlp", [...youtubeArgs, "--flat-playlist", "--dump-json",
+      "--playlist-end", "1", "--", "ytsearch1:" + title], signal, 30000);
+    return parseSearchResult(line);
+  }
+
+  private async cachePath(song: Song): Promise<string> {
+    const cfg = this.settings;
+    const files = [worker, cfg.giantYaml, cfg.giantWeights, cfg.rvcIndex,
+      ...["weights/dfyUV100.pth", "hubert_base/pytorch_model.bin", "rmvpe/rmvpe.pt"].map(f => path.join(cfg.rvcRoot, "assets", f))];
+    if ("file" in song) files.push(song.file);
+    const hash = createHash("sha256").update("giant-rvc-c-v1").update("videoId" in song ? song.videoId : "local");
+    for (const file of files) {
+      const info = await stat(file);
+      hash.update(JSON.stringify([file, info.size, info.mtimeMs]));
+    }
+    return path.join(this.cache, hash.digest("hex") + ".wav");
+  }
+
+  async render(song: Song, signal: AbortSignal): Promise<Buffer> {
+    if (this.busy) throw new Error("正在處理其他歌曲");
+    this.busy = true;
+    try {
+      signal.throwIfAborted();
+      const output = await this.cachePath(song);
+      if (existsSync(output)) return decodeMix(await readFile(output, { signal }));
+      await mkdir(this.cache, { recursive: true });
+      const job = await mkdtemp(path.join(this.cache, "render-"));
+      try {
+        let source: string;
+        if ("file" in song) {
+          source = song.file;
+        } else {
+          if (!this.settings.youtube || !videoId.test(song.videoId)) throw new Error("無效歌曲");
+          source = path.join(job, "source");
+          await run("yt-dlp", [...youtubeArgs, "--max-filesize", "80M", "--match-filter",
+            "duration <= 360 & !is_live", "-f", "bestaudio/best", "-o", source,
+            "--", "https://www.youtube.com/watch?v=" + song.videoId], signal, 120000);
+        }
+        await run("ffmpeg", ["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
+          "-i", source, "-t", "361", "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le",
+          path.join(job, "input.wav")], signal, 60000);
+        for (const [python, stage] of [[this.settings.giantPython, "giant"], [this.settings.rvcPython, "rvc"]] as const) {
+          await run(python, [worker, stage, this.config, job], signal, 600000);
+        }
+        const mix = path.join(job, "mix.wav");
+        const pcm = decodeMix(await readFile(mix, { signal }));
+        signal.throwIfAborted();
+        await rename(mix, output);
+        return pcm;
+      } finally {
+        await rm(job, { recursive: true, force: true, maxRetries: 4 });
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+}
+
+export function loadSongRenderer(config?: string): SongRenderer | undefined {
+  if (!config || !existsSync(config)) return;
+  try {
+    return new GiantRvcRenderer(config);
+  } catch {
+    console.warn("[voice] 無法讀取唱歌設定，已停用點歌。");
+    return;
+  }
+}

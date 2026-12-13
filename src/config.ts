@@ -336,6 +336,7 @@ export interface TtsConfig {
 
 export interface VoiceConfig {
   enabled: boolean;
+  singingConfig?: string;
   silenceMs: number;
   vadModel?: string;
   maxSegmentSec: number;
@@ -792,6 +793,7 @@ function loadVoiceConfig(env: Env): VoiceConfig {
       : undefined,
     maxSegmentSec,
     wakeWords,
+    singingConfig: resolvePersonaPath(env.VOICE_SINGING_CONFIG?.trim() || "data/singing/config.json"),
     asr: {
       provider: rawAsr,
       modelDir: resolvePersonaPath(env.ASR_MODEL_DIR?.trim() || "data/models/sense-voice"),

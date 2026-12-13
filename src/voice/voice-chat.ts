@@ -1,5 +1,7 @@
 import { voicePreferences, type WorkingMemory } from "../memory/working.js";
 import type { AsrProvider } from "./asr.js";
+import type { SongRenderer } from "./song-renderer.js";
+import { SingingSession } from "./singing.js";
 import { sanitizeSpeaker, type Replier } from "../core/chat.js";
 import type { VoiceTextBridgeContext } from "../discord/liveness.js";
 import type { OverlayUpdate } from "../live2d/overlay.js";
@@ -348,6 +350,7 @@ export interface VoiceChatPipelineOptions {
   replier: Replier;
   asr: AsrProvider | null;
   tts: TtsProvider | null;
+  singing?: SongRenderer;
   wakeWords?: readonly string[];
   /** 多人同時講話或有其他 ASR 正在執行時的聚合等待上限（毫秒，預設 800；單人無其他人講話時為 0）。 */
   multiSpeakerCoalesceMs?: number;
@@ -379,9 +382,11 @@ interface AmbientUtterance {
 interface ActiveTurn {
   gen: number;
   userIds: Set<string>;
+  singing?: boolean;
 }
 
 interface GuildTurnState {
+  songs?: SingingSession;
   generation: number;
   abortController: AbortController | null;
   activeTurn: ActiveTurn | null;
@@ -430,6 +435,8 @@ export class VoiceChatPipeline {
     let state = this.guildStates.get(guildId);
     if (!state) {
       state = {
+        songs: this.options.singing && this.options.tts
+          ? new SingingSession(this.options.singing, this.wakeWords, this.now) : undefined,
         generation: 0,
         abortController: null,
         activeTurn: null,
@@ -511,6 +518,7 @@ export class VoiceChatPipeline {
   /** 立即中止該伺服器進行中的生成、TTS 合成、語音播放與待聚合佇列（供 /stop 或插話呼叫）。 */
   cancelGuild(guildId: string): void {
     const state = this.getState(guildId);
+    state.songs?.clear();
     this.clearCoalesceTimer(state);
     state.pendingUtterances = [];
     state.generation += 1;
@@ -535,7 +543,7 @@ export class VoiceChatPipeline {
   private startNewGeneration(
     guildId: string,
     userIds: Set<string>,
-  ): { gen: number; signal: AbortSignal } {
+  ): { gen: number; signal: AbortSignal; turn: ActiveTurn } {
     const state = this.getState(guildId);
     state.generation += 1;
     if (state.abortController) {
@@ -546,7 +554,7 @@ export class VoiceChatPipeline {
     const controller = new AbortController();
     state.abortController = controller;
     state.activeTurn = { gen: state.generation, userIds };
-    return { gen: state.generation, signal: controller.signal };
+    return { gen: state.generation, signal: controller.signal, turn: state.activeTurn };
   }
 
   private isStale(guildId: string, gen: number, signal: AbortSignal): boolean {
@@ -572,7 +580,12 @@ export class VoiceChatPipeline {
     const asrMs = Date.now() - asrStart;
 
     const wake = matchWakeWord(transcript, this.wakeWords);
-    if (!wake.matched) {
+    // 唱歌期間只處理明確的停止要求，避免閒聊或跟唱蓋掉整首歌。
+    if (state.activeTurn?.singing) {
+      if (state.songs?.isStop(wake.text)) this.cancelGuild(segment.guildId);
+      return;
+    }
+    if (!wake.matched && !state.songs?.isFollowup(segment, wake.text)) {
       if (wake.text) {
         this.recordAmbient(state, segment.speaker, wake.text, segment.startedAt);
         this.log(`旁聽 ${segment.speaker}（未含喚醒詞，ASR ${asrMs}ms）：「${wake.text}」`);
@@ -643,7 +656,7 @@ export class VoiceChatPipeline {
     const ids = batchItems.flatMap(item => item.speechId ? ["#" + item.speechId] : []);
     const trace = ids.length ? ids.join(",") + " " : "";
     const lastEnd = Math.max(...batchItems.map(item => item.endedAt));
-    const { gen, signal } = this.startNewGeneration(guildId, batch.userIds);
+    const { gen, signal, turn } = this.startNewGeneration(guildId, batch.userIds);
 
     this.options.onOverlayEvent?.({
       state: "thinking",
@@ -653,6 +666,51 @@ export class VoiceChatPipeline {
       guildId,
       channelId: batch.channelId,
     });
+
+    const owner = batchItems[0]!;
+    const songs = state.songs;
+    const action = batch.userIds.size === 1 && batchItems.every(item => item.channelId === owner.channelId)
+      ? songs?.action(owner, batch.combinedText) : undefined;
+    if (songs && action && tts) {
+      turn.singing = true;
+      const show = (replyText: string, mode: "speaking" | "thinking") => {
+        this.options.onOverlayEvent?.({
+          state: mode, speaker: batch.overlaySpeaker, userText: batch.overlayUserText,
+          replyText, guildId, channelId: batch.channelId,
+        });
+      };
+      const say = async (text: string, taggedText = text) => {
+        const pcm = await tts.synthesizeToPcm48k(tts.speechLangTags ? taggedText : text, { signal });
+        if (signal.aborted) return false;
+        show(text, "speaking");
+        return voice.playPcmAndWait(guildId, pcm, signal);
+      };
+      try {
+        let renderStart = 0;
+        const announce = async (text: string, taggedText?: string) => {
+          const ok = await say(text, taggedText);
+          if (ok && !signal.aborted && action.kind === "sing") {
+            show("正在準備伴奏和歌聲…", "thinking");
+            renderStart = Date.now();
+          }
+          return ok;
+        };
+        await songs.perform(action, owner, signal, announce, async (title, pcm) => {
+          this.log("Giant + RVC C 歌曲準備耗時 " + (Date.now() - renderStart) + " ms");
+          show("♪ " + title, "speaking");
+          await voice.playPcmAndWait(guildId, pcm, signal);
+        });
+      } catch {
+        if (!signal.aborted) {
+          this.log("點歌或轉唱失敗，已結束本次請求。");
+          await say("這次沒辦法準備好這首歌，等一下再試吧。").catch(() => false);
+        }
+      } finally {
+        if (!signal.aborted) this.options.onOverlayEvent?.({ state: "idle", guildId, channelId: batch.channelId });
+        this.finishTurnAndContinue(guildId, state, gen);
+      }
+      return;
+    }
 
     // 會自行依語系標記分段的 Provider（fish-rvc、gpt-sovits）：請主模型輸出 [ja]／[en] 標記
     const useSpeechLangTags = tts?.speechLangTags === true;

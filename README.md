@@ -99,6 +99,7 @@ cp .env.example .env
 | `VOICE_SILENCE_MS` | 語音停頓多久判定為一句話結束（毫秒，200～5000） | `1000` |
 | `VOICE_MAX_SEGMENT_SEC` | 單段收音最長秒數（5～120，僅記憶體處理不存檔） | `30` |
 | `VOICE_WAKE_WORDS` | 語音喚醒詞，逗號分隔（留空為開口直聊，例如 `大肥魚,肥魚`） | 留空（直聊） |
+| `VOICE_SINGING_CONFIG` | 選用的本機點歌設定，檔案不存在時停用 | `data/singing/config.json` |
 | `GEMINI_API_KEY` | 選用 `gemini-live` 時必填。每段發話會透過 FFmpeg SoXR 轉成 16 kHz 單聲道，串流傳送至 Google Gemini Transcribe Live 1，自動辨識語言。連線失敗或未取得定稿時改用本機 Qwen3-ASR，需備妥模型並設定 `ASR_QWEN3_MODEL_DIR`。 | 空 |
 | `GEMINI_ASR_DYNAMIC_VOCABULARY` | Gemini 每次發話會附上同語音頻道真人暱稱、已啟用活動感知時的可見遊戲名稱，以及同伺服器近 10 分鐘文字互動命中的內建遊戲詞彙。僅在本機比對聊天文字。設為 `false` 只送手動詞彙。 | `true` |
 | `GEMINI_ASR_CUSTOM_VOCABULARY` | 以逗號分隔遊戲術語與暱稱，最多 1,000 個，會隨連線送至 Google。 | `大肥魚,Discord` |
@@ -547,6 +548,10 @@ npm run debug:chat -- --bot-id 123456789012345678
 - `/voice-test`：在目前語音頻道播放測試提示音並顯示連線與收音狀態（啟用 `VOICE_ENABLED` 時可用）。
 - `/voice-preview`：在目前語音頻道試聽三組台灣中文聲線或指定單一聲線（啟用 `VOICE_ENABLED` 時可用）。
 - `/live2d`：查看 VTube Studio 連線與模型表情清單、測試嘴型動畫、切換或重設表情（啟用 `VTS_ENABLED` 時可用）。
+
+## 語音點歌
+
+啟用語音、ASR 和 TTS，備妥[唱歌設定與模型](scripts/singing/README.md)後，可以說「大肥魚，點歌 晚餐歌」或「大肥魚，唱一首歌」，等她問歌名再回答。直聊模式可以直接說本機曲庫裡的歌名。只有點歌者本人能在同一個語音頻道於 90 秒內說「對」或「確認」開始轉唱。說「取消」放棄這次點歌。準備或播放時說「停一下」或使用 `/stop` 中止。
 
 ## 測試與建置
 
