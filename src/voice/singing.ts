@@ -78,6 +78,7 @@ export class SingingSession {
     action: Action, speaker: Speaker, signal: AbortSignal,
     say: (text: string, taggedText?: string) => Promise<boolean>,
     play: (title: string, pcm: Buffer) => Promise<void>,
+    progress?: (stage: string) => void,
   ): Promise<void> {
     if (action.kind === "cancel") {
       await say("好，這次先不唱。");
@@ -85,7 +86,7 @@ export class SingingSession {
     }
     if (action.kind === "sing") {
       if (!await say("好，我來準備這首歌。") || signal.aborted) return;
-      const pcm = await this.renderer.render(action.song, signal);
+      const pcm = await this.renderer.render(action.song, signal, progress);
       if (!signal.aborted) await play(action.song.title, pcm);
       return;
     }

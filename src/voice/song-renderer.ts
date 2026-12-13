@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, stat } from "node:fs/promises";
@@ -10,7 +11,7 @@ export type Song = LocalSong | { title: string; videoId: string };
 export interface SongRenderer {
   local(title: string): Song | undefined;
   find(title: string, signal: AbortSignal): Promise<Song | undefined>;
-  render(song: Song, signal: AbortSignal): Promise<Buffer>;
+  render(song: Song, signal: AbortSignal, progress?: (stage: string) => void): Promise<Buffer>;
 }
 
 interface Settings {
@@ -55,10 +56,22 @@ export function youtubeVideoId(input: string): string | undefined {
 }
 const key = (name: string) => name.normalize("NFKC").toLowerCase().replace(/[\s\p{P}]/gu, "");
 
-function run(program: string, args: string[], signal: AbortSignal, timeout: number): Promise<string> {
+// 子程序的其他輸出可能含路徑或第三方訊息，僅接受這幾個固定的進度事件。
+export function workerProgress(line: string): string | undefined {
+  if (line === "DFY:activity") return "③ 偵測人聲活動";
+  if (line === "DFY:convert") return "④ RVC C 合併主唱與和聲換聲";
+  if (line === "DFY:mix") return "⑤ 混合伴奏與歌聲";
+  const match = /^DFY:split:(\d{1,4}):(\d{1,4})$/.exec(line);
+  if (!match) return;
+  const done = Number(match[1]), total = Number(match[2]);
+  if (done < 1 || done > total) return;
+  return "② Giant 三軌分離 " + Math.floor(100 * done / total) + "%（" + done + "/" + total + " 段）";
+}
+
+function run(program: string, args: string[], signal: AbortSignal, timeout: number, progress?: (stage: string) => void): Promise<string> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    execFile(program, args, { signal, windowsHide: true, timeout, maxBuffer: 1024 * 1024, encoding: "utf8",
+    const child = execFile(program, args, { signal, windowsHide: true, timeout, maxBuffer: 1024 * 1024, encoding: "utf8",
       env: {
         PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, USERPROFILE: process.env.USERPROFILE,
         APPDATA: process.env.APPDATA, LOCALAPPDATA: process.env.LOCALAPPDATA, HOME: process.env.HOME,
@@ -69,6 +82,12 @@ function run(program: string, args: string[], signal: AbortSignal, timeout: numb
       if (error) reject(new Error("唱歌子程序失敗或已中止"));
       else resolve(stdout);
     });
+    if (progress && child.stdout) {
+      createInterface({ input: child.stdout }).on("line", line => {
+        const stage = workerProgress(line);
+        if (stage && !signal.aborted) progress(stage);
+      });
+    }
   });
 }
 
@@ -146,13 +165,16 @@ export class GiantRvcRenderer implements SongRenderer {
     return path.join(this.cache, hash.digest("hex") + ".wav");
   }
 
-  async render(song: Song, signal: AbortSignal): Promise<Buffer> {
+  async render(song: Song, signal: AbortSignal, progress?: (stage: string) => void): Promise<Buffer> {
     if (this.busy) throw new Error("正在處理其他歌曲");
     this.busy = true;
     try {
       signal.throwIfAborted();
       const output = await this.cachePath(song);
-      if (existsSync(output)) return decodeMix(await readFile(output, { signal }));
+      if (existsSync(output)) {
+        progress?.("讀取已轉唱的快取");
+        return decodeMix(await readFile(output, { signal }));
+      }
       await mkdir(this.cache, { recursive: true });
       const job = await mkdtemp(path.join(this.cache, "render-"));
       try {
@@ -162,15 +184,18 @@ export class GiantRvcRenderer implements SongRenderer {
         } else {
           if (!this.settings.youtube || !videoId.test(song.videoId)) throw new Error("無效歌曲");
           source = path.join(job, "source");
+          progress?.("① 下載 YouTube 原曲");
           await run("yt-dlp", [...youtubeArgs, "--max-filesize", "80M", "--match-filter",
             "duration <= 360 & !is_live", "-f", "bestaudio/best", "-o", source,
             "--", videoUrl(song.videoId)], signal, 120000);
         }
+        progress?.("① 轉換原曲音訊格式");
         await run("ffmpeg", ["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
           "-i", source, "-t", "361", "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le",
           path.join(job, "input.wav")], signal, 60000);
         for (const [python, stage] of [[this.settings.giantPython, "giant"], [this.settings.rvcPython, "rvc"]] as const) {
-          await run(python, [worker, stage, this.config, job], signal, 600000);
+          progress?.(stage === "giant" ? "② 載入 Giant 分軌模型" : "③ 載入 RVC C 和音高模型");
+          await run(python, [worker, stage, this.config, job], signal, 600000, progress);
         }
         const mix = path.join(job, "mix.wav");
         const pcm = decodeMix(await readFile(mix, { signal }));

@@ -590,6 +590,7 @@ export class VoiceChatPipeline {
     if (state.textRequest || state.activeTurn?.singing) return busy;
     const request = new AbortController();
     state.textRequest = request;
+    let stage = "";
     try {
       if (!await together()) return moved;
       request.signal.throwIfAborted();
@@ -607,16 +608,39 @@ export class VoiceChatPipeline {
       const { gen, signal, turn } = this.startNewGeneration(guildId, new Set([userId]));
       turn.singing = true;
       try {
-        await ui.update("正在準備伴奏和歌聲，可以用 /stop 中止。");
+        stage = "檢查歌曲快取";
+        await ui.update(stage + "，可以用 /stop 中止。");
         signal.throwIfAborted();
-        const pcm = await singing.render(song, signal);
+        const started = Date.now();
+        const elapsed = () => Math.floor((Date.now() - started) / 1000) + " 秒";
+        // 每三秒只編輯一次原訊息。若 Discord 尚未回應，跳過本次更新。
+        let editing: Promise<void> | undefined;
+        const timer = setInterval(() => {
+          if (signal.aborted || editing) return;
+          editing = ui.update(stage + "｜已用 " + elapsed() + "｜/stop 中止")
+            .then(() => undefined, () => undefined).finally(() => { editing = undefined; });
+        }, 3000);
+        let pcm: Buffer;
+        try {
+          pcm = await singing.render(song, signal, step => {
+            if (signal.aborted) return;
+            stage = step;
+            this.log("唱歌 " + stage + "｜" + elapsed());
+            this.options.onOverlayEvent?.({ state: "thinking", replyText: stage, guildId, channelId });
+          });
+        } finally {
+          clearInterval(timer);
+          await editing;
+        }
         signal.throwIfAborted();
+        const summary = stage === "讀取已轉唱的快取" ? "已讀取快取" : "轉唱完成，用時 " + elapsed();
+        stage = "播放歌曲";
         if (!await together()) return moved;
         signal.throwIfAborted();
         this.options.onOverlayEvent?.({ state: "speaking", replyText: "♪ " + song.title, guildId, channelId });
         const [played] = await Promise.all([
           voice.playPcmAndWait(guildId, pcm, signal),
-          ui.update("正在語音頻道唱歌，可以用 /stop 中止。").catch(() => undefined),
+          ui.update(summary + "。正在語音頻道唱歌，可以用 /stop 中止。").catch(() => undefined),
         ]);
         return signal.aborted ? stopped : played ? "唱完了！" : "播放失敗，請檢查語音連線。";
       } finally {
@@ -624,7 +648,8 @@ export class VoiceChatPipeline {
         this.finishTurnAndContinue(guildId, state, gen);
       }
     } catch {
-      return request.signal.aborted ? stopped : "這次無法完成點歌，請稍後再試。";
+      if (request.signal.aborted) return stopped;
+      return stage ? "「" + stage + "」失敗，請稍後再試。" : "這次無法完成點歌，請稍後再試。";
     } finally {
       if (state.textRequest === request) state.textRequest = undefined;
     }
@@ -768,6 +793,10 @@ export class VoiceChatPipeline {
           this.log("Giant + RVC C 歌曲準備耗時 " + (Date.now() - renderStart) + " ms");
           show("♪ " + title, "speaking");
           await voice.playPcmAndWait(guildId, pcm, signal);
+        }, stage => {
+          if (signal.aborted) return;
+          this.log("唱歌 " + stage);
+          show(stage, "thinking");
         });
       } catch {
         if (!signal.aborted) {

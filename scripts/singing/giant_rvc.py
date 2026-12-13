@@ -45,13 +45,15 @@ def separate(cfg, job):
     out = np.zeros((3, 2, x.shape[1]), "f")
     weight = np.zeros(x.shape[1], "f")
     with torch.inference_mode():
-        for start in range(0, pad + n, step):
+        blocks = range(0, pad + n, step)
+        for done, start in enumerate(blocks, 1):
             if not job.exists():
                 raise InterruptedError()
             block = slice(start, start + chunk)
             stems = net(torch.from_numpy(x[:, block].copy()).cuda()[None])[0].float().cpu().numpy()
             out[:, :, block] += stems * window
             weight[block] += window
+            print(f"DFY:split:{done}:{len(blocks)}", flush=True)
     out = out[:, :, pad:pad + n]
     out /= weight[pad:pad + n]
     for name, stem in zip(("lead", "backing", "music"), out):
@@ -131,13 +133,16 @@ def convert(cfg, job):
 
     vocals, music = stem("vocals"), stem("music")
     with torch.no_grad():
+        print("DFY:activity", flush=True)
         gate = activity(model, vocals, music)
         torch.manual_seed(42)
         np.random.seed(42)
         random.seed(42)
+        print("DFY:convert", flush=True)
         _, (sr, samples) = vc.vc_single(0, str(job / "vocals.wav"), 0, "rmvpe", cfg["rvcIndex"], .35, 0, .25, .33)
     if samples is None or abs(len(samples) / sr - n / RATE) > .15:
         raise ValueError("RVC conversion failed")
+    print("DFY:mix", flush=True)
     y = fit(samples.astype("f") / 32768, sr)
     # 保護側聲道和聲。合成後只混入 Giant 伴奏，避免原唱疊回。
     lead = rms(fit(stem("lead")), 480)
