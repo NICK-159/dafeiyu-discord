@@ -116,10 +116,10 @@ test("單一 Threads 分享先預讀一次，只發一次 Strata 請求並保留
       assert.equal(defs, undefined);
       assert.equal(messages.at(-1)?.role, "tool");
       assert.match(String(messages.at(-1)?.content), /分享測試/);
-      return { type: "text", content: "好" };
+      return { type: "text", content: "[curl_1]好" };
     },
   } });
-  await engine.reply("test", "https://www.threads.com/@abc/post/code", "Nick");
+  assert.equal(await engine.reply("test", "https://www.threads.com/@abc/post/code", "Nick"), "好");
   assert.deepEqual(events, ["http://localhost/threads/posts/code/conversation", "model"]);
   const spans = await read(1);
   assert.ok(spans.some(s => s.spanType === "processor_run"));

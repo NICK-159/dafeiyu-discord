@@ -710,7 +710,15 @@ export class ChatEngine implements Replier {
     } : undefined;
     const content = await this.turns.run({
       prepareInput,
-      info, question, finalize,
+      info, question,
+      finalize: (raw, trace) => {
+        // 僅移除本輪 Threads 工具回答開頭的虛構引用，保留模型原始 Trace 與使用者指定的字面值。
+        const usedThreads = prepared || messages.slice(initialMessages.length).some(m =>
+          m.role === "assistant" && "tool_calls" in m && m.tool_calls.some(c => c.function.name === "threads"));
+        const clean = info.source === "text" && usedThreads && !/\[curl_\d+\]/i.test(question)
+          ? raw.replace(/^(?:\s*\[curl_\d+\])+\s*/i, "") : raw;
+        return finalize(clean, trace);
+      },
       instructions: messages[0]?.role === "system" ? messages[0].content : this.persona,
       input: input || "（圖片）",
       toolNames: tools?.names ?? [],

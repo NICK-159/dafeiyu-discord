@@ -73,7 +73,8 @@ export function previewWriter(root) {
     if (!Array.isArray(messages)) return previews;
     for (const msg of messages) {
       if (msg?.role !== "user" || !Array.isArray(msg.content)) continue;
-      let video = msg.content.some(p => p?.type === "text" && p.text?.includes?.("第一張是影片六格抽樣"));
+      let videos = msg.content.reduce((count, p) => count + (p?.type === "text" && typeof p.text === "string"
+        ? (p.text.match(/第(?:一|\d+)張是影片六格抽樣/g)?.length ?? 0) : 0), 0);
       for (const part of msg.content) {
         if (queue.length >= 32 || previews.length >= 20) break;
         let data = part?.type === "image_url" ? part.image_url?.url : part?.type === "file" ? part.data :
@@ -88,8 +89,8 @@ export function previewWriter(root) {
         if (queuedBytes + encoded.length > 32 * 1024 * 1024) break;
         queuedBytes += encoded.length;
         const id = randomUUID().replaceAll("-", "");
-        previews.push({ id, kind: video ? "frames" : "photo" });
-        video = false;
+        previews.push({ id, kind: videos > 0 ? "frames" : "photo" });
+        if (videos > 0) videos--;
         queue.push(async () => {
           queuedBytes -= encoded.length;
           const jpeg = await thumbnail(Buffer.from(encoded, "base64"), decoders[mime]);

@@ -10,7 +10,12 @@ export type PhotoMedia = {
   carousel_media?: PhotoMedia[];
 };
 export type Photo = { index: number; dataUrl: string };
-export type Album = { total: number; photos: Photo[]; storyboardUrl?: string };
+export type Album = {
+  total: number;
+  photos: Photo[];
+  storyboardUrl?: string;
+  ancestors?: { label: string; album: Album }[];
+};
 
 function select(media: PhotoMedia, target: number) {
   const list = media.image_versions2?.candidates;
@@ -21,14 +26,14 @@ function select(media: PhotoMedia, target: number) {
     .sort((a, b) => Math.abs(a.width - target) - Math.abs(b.width - target))[0]?.url;
 }
 
-export function downloadAlbum(root: PhotoMedia, request = fetch): Promise<Album | undefined> | undefined {
+export function downloadAlbum(root: PhotoMedia, request = fetch, limit = MAX_THREADS_PHOTOS): Promise<Album | undefined> | undefined {
   const items = Array.isArray(root.carousel_media) ? root.carousel_media : [root];
   const images = items.filter(m => m?.media_type === 1);
   if (!images.length) return;
   return timed("image-download", async () => {
     const signal = AbortSignal.timeout(3000);
     const photos: Photo[] = [];
-    const queue = images.slice(0, MAX_THREADS_PHOTOS).map((item, i) => ({
+    const queue = images.slice(0, limit).map((item, i) => ({
       index: i + 1, url: select(item, images.length > 4 ? 320 : 640),
     }));
     async function worker() {

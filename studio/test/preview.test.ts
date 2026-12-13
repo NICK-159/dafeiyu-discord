@@ -15,7 +15,8 @@ test("Input 只參照同一輪的本機預覽，不含原圖，過期後不能�
   const capture = captureTurn({ question: "預覽" }, createRedactor({}), preview);
   const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
   const input = [{ role: "user", content: [
-    { type: "text", text: "第一張是影片六格抽樣" },
+    { type: "text", text: "第一張是影片六格抽樣（上文1）。第2張是影片六格抽樣（上文2）。" },
+    { type: "image_url", image_url: { url: "data:image/png;base64," + png } },
     { type: "image_url", image_url: { url: "data:image/png;base64," + png } },
     { type: "image_url", image_url: { url: "https://example.org/a.jpg" } },
   ] }];
@@ -23,8 +24,7 @@ test("Input 只參照同一輪的本機預覽，不含原圖，過期後不能�
   const saved: any = {};
   capture.attach({type: SpanType.MODEL_INFERENCE, attributes: {stepIndex: 0}}, saved);
   const items = saved.metadata.dafeiyuPreviews;
-  assert.equal(items.length, 1);
-  assert.equal(items[0].kind, "frames");
+  assert.deepEqual(items.map((item: {kind: string}) => item.kind), ["frames", "frames"]);
   assert.ok(!JSON.stringify(saved).includes(png));
   const other: any = {};
   capture.beginStep().request([{role:"user", content:"下一輪"}]);

@@ -1,7 +1,6 @@
 /// <reference lib="dom" />
 import { timed, markStage } from "./threads-timing.js";
-import { readPublicPost, parsePublicThread } from "./threads-html.js";
-import { downloadAlbum } from "./threads-images.js";
+import { readPublicPost, parsePublicThread, previewJobs } from "./threads-html.js";
 import { storyboard } from "./threads-video.js";
 import { chromium, type Page } from "playwright";
 import { homedir } from "node:os";
@@ -277,16 +276,13 @@ async function fastRead(lookup: Lookup, env: NodeJS.ProcessEnv) {
     const res = await navigate(page, lookup, true);
     if (!res?.ok() || !canonicalPage(lookup, page.url())) return [];
     const html = await timed("html-body", () => res.text());
-    let album: ReturnType<typeof downloadAlbum>;
-    const rows = await timed("parse", async () => parsePublicThread(html, lookup.value!, m => {
-      if (lookup.preview) album = downloadAlbum(m);
-    }));
-    if (rows.length && lookup.preview) {
+    const jobs = previewJobs();
+    const rows = await timed("parse", async () => parsePublicThread(html, lookup.value!, lookup.preview ? jobs.add : undefined));
+    await jobs.attach(rows);
+    if (rows.length && lookup.preview && !("storyboard" in rows[0]!)) {
       await page.waitForLoadState("domcontentloaded", {timeout: 2000});
       const jpeg = await storyboard(page, lookup.value!).catch(() => undefined);
       if (jpeg) Object.assign(rows[0]!, { storyboard: jpeg });
-      const images = await album;
-      if (images) Object.assign(rows[0]!, { album: images });
     }
     return rows;
   } finally {

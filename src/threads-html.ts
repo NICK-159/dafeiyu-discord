@@ -2,7 +2,7 @@ import { timed } from "./threads-timing.js";
 import { renderVideoUrls, videoUrls } from "./threads-video.js";
 import { idPattern, userPattern } from "./tools/threads-reader.js";
 
-import { downloadAlbum, type PhotoMedia } from "./threads-images.js";
+import { downloadAlbum, MAX_THREADS_PHOTOS, type PhotoMedia } from "./threads-images.js";
 
 // 只讀取公開頁面內的 JSON，不執行內嵌程式，不把推薦貼文當成留言。
 type Media = PhotoMedia & {
@@ -20,11 +20,14 @@ class Posts extends Map<string, Media> {
   readonly continuations = new Map<string, Set<string>>();
 }
 
-export function parsePublicThread(html: string, code: string, onRoot?: (media: Media) => void) {
+export function parsePublicThread(html: string, code: string, onMedia?: (media: Media) => void) {
   const posts = new Posts();
   collectPosts(html, posts);
   const root = Array.from(posts.values()).find(m => m.code === code);
-  if (root) onRoot?.(root);
+  if (root && onMedia) {
+    onMedia(root);
+    ancestry(posts, root).parents.forEach(onMedia);
+  }
   return linkedPosts(posts, code);
 }
 
@@ -48,7 +51,7 @@ function collectPosts(html: string, posts: Posts, onPost?: (m: Media) => void) {
           typeof m.code === "string" && /^[\w-]{1,48}$/.test(m.code) &&
           typeof m.user?.username === "string" && /^[\w.]{1,30}$/.test(m.user.username) &&
           ((typeof m.caption?.text === "string" && m.caption.text.trim()) ||
-           (m.media_type === 1 || m.media_type === 8) && !m.caption?.text)) {
+           (m.media_type === 1 || m.media_type === 2 || m.media_type === 8) && !m.caption?.text)) {
         posts.set(m.pk, m);
         onPost?.(m);
       }
@@ -58,34 +61,77 @@ function collectPosts(html: string, posts: Posts, onPost?: (m: Media) => void) {
   }
 }
 
+const parentId = (m: Media) => String(m.text_post_app_info?.reply_to_post_id ?? "").split("_")[0]!;
+
+// 只沿明確的回覆關係回溯，不採用頁面排序或推薦內容。
+function ancestry(posts: Posts, root: Media) {
+  const parents: Media[] = [];
+  const visited = new Set([root.pk]);
+  let id = parentId(root);
+  while (id && parents.length < 5 && !visited.has(id)) {
+    const parent = posts.get(id);
+    if (!parent) return { parents, missing: true };
+    visited.add(id);
+    parents.push(parent);
+    id = parentId(parent);
+  }
+  return { parents, missing: false };
+}
+
 function linkedPosts(posts: Posts, code: string, onlyRoot = false) {
   const root = Array.from(posts.values()).find(p => p.code === code);
   if (!root) return [];
+  const parents = onlyRoot ? [] : ancestry(posts, root).parents;
   const linked = new Map([[root.pk!, root]]);
   for (let depth = 0; !onlyRoot && depth < 5; depth++) {
     const before = linked.size;
     for (const [id, item] of posts) {
-      const parent = String(item.text_post_app_info?.reply_to_post_id ?? "").split("_")[0]!;
-      if (linked.has(parent)) linked.set(id, item);
+      const parent = parentId(item);
+      if (linked.has(parent) && !parents.includes(item)) linked.set(id, item);
     }
     if (linked.size === before) break;
   }
-  if (!onlyRoot && linked.size === 1 && root.text_post_app_info?.direct_reply_count !== 0) return [];
+  if (!onlyRoot && !parents.length && linked.size === 1 && root.text_post_app_info?.direct_reply_count !== 0) return [];
   const ids = root.id && posts.continuations.get(root.id);
   const followups = ids ? Array.from(ids).filter(id => id !== root.pk && linked.get(id)?.user?.username === root.user?.username) : [];
-  const ordered = [root, ...followups.map(id => linked.get(id)!),
+  const ordered = [root, ...parents.reverse(), ...followups.map(id => linked.get(id)!),
     ...Array.from(linked.values()).filter(m => m !== root && !followups.includes(m.pk!))];
-  return ordered.slice(0, 11).map(m => {
-    const parent = linked.get(String(m.text_post_app_info?.reply_to_post_id ?? "").split("_")[0]!);
+  return ordered.slice(0, 11 + parents.length).map(m => {
+    const parent = onlyRoot ? undefined : posts.get(parentId(m));
     const username = m.user!.username!;
     return {
       id: m.code!, username, text: m.caption?.text?.slice(0, 700) ?? "",
-      level: m === root ? "post" : followups.includes(m.pk!) ? "continuation" : parent === root ? "reply" : "nested",
-      groupId: parent && parent !== root ? parent.code : undefined,
+      level: m === root ? "post" : parents.includes(m) ? "ancestor" : followups.includes(m.pk!) ? "continuation" : parent === root ? "reply" : "nested",
+      groupId: parent && parent !== root && ordered.includes(parent) ? parent.code : undefined,
       permalink: "https://www.threads.com/@" + username + "/post/" + m.code,
       timestamp: m.taken_at && Number.isFinite(m.taken_at) ? new Date(m.taken_at * 1000).toISOString() : undefined,
     };
   });
+}
+
+// 同一串共用下載額度，優先指定貼文，其次由近到遠。各層與留言讀取並行。
+export function previewJobs(request = fetch, render = renderVideoUrls) {
+  let photos = MAX_THREADS_PHOTOS, videos = 3;
+  const jobs = new Map<string, Promise<{ album: Awaited<ReturnType<typeof downloadAlbum>>; storyboard: string | undefined }>>();
+  function add(m: Media) {
+    if (!m.code || jobs.has(m.code)) return;
+    const count = (Array.isArray(m.carousel_media) ? m.carousel_media : [m]).filter(x => x?.media_type === 1).length;
+    const urls = videoUrls(m);
+    if (!count && !urls.length) return;
+    const album = photos && count ? downloadAlbum(m, request, photos) : undefined;
+    photos = Math.max(0, photos - count);
+    const frames = videos && urls.length ? render(urls).catch(() => undefined) : undefined;
+    if (frames) videos--;
+    jobs.set(m.code, Promise.all([album, frames]).then(([album, storyboard]) => ({ album, storyboard })));
+  }
+  async function attach(rows: ReturnType<typeof linkedPosts>) {
+    await Promise.all(rows.map(async row => {
+      const result = await jobs.get(row.id);
+      if (result?.album) Object.assign(row, { album: result.album });
+      if (result?.storyboard) Object.assign(row, { storyboard: result.storyboard });
+    }));
+  }
+  return { add, attach };
 }
 
 // 只讀固定來源的公開 HTML。以完整 script 為單位解析，影片與後續留言下載並行。
@@ -104,8 +150,7 @@ export async function readPublicPost(author: string, code: string, preview: bool
     return [];
   }
   const posts = new Posts();
-  let album: ReturnType<typeof downloadAlbum>;
-  let frames: Promise<string | undefined> | undefined;
+  const jobs = previewJobs(request, render);
   let root: Media | undefined;
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -123,18 +168,18 @@ export async function readPublicPost(author: string, code: string, preview: bool
         collectPosts(pending.slice(0, end + 9), posts, m => {
           if (m.code !== code) return;
           root = m;
-          if (preview && !onlyRoot) album ??= downloadAlbum(m, request);
-          if (!preview || onlyRoot || frames) return;
-          const urls = videoUrls(m);
-          if (urls.length) frames = render(urls).catch(() => undefined);
+          if (preview && !onlyRoot) jobs.add(m);
         });
         pending = pending.slice(end + 9);
         if (root) {
           if (onlyRoot) return true;
+          const { parents, missing } = ancestry(posts, root);
+          if (preview) parents.forEach(jobs.add);
+          if (missing) continue;
           const count = root.text_post_app_info?.direct_reply_count;
           const rows = linkedPosts(posts, code);
           // 大量留言可能先於作者續文抵達，保留後續 JSON。
-          if (rows.length >= 11 && (!root.id || rows.some(r => r.level === "continuation"))) return true;
+          if (rows.length >= 11 + parents.length && (!root.id || rows.some(r => r.level === "continuation"))) return true;
           if (Number.isSafeInteger(count) && count! >= 0 &&
               rows.filter(r => r.level === "reply" || r.level === "continuation").length >= count!) return true;
         }
@@ -143,8 +188,6 @@ export async function readPublicPost(author: string, code: string, preview: bool
   });
   if (!complete) return [];
   const rows = await timed("parse", async () => linkedPosts(posts, code, onlyRoot));
-  const [jpeg, images] = await Promise.all([frames, album]);
-  if (images && rows.length) Object.assign(rows[0]!, { album: images });
-  if (jpeg && rows.length) Object.assign(rows[0]!, { storyboard: jpeg });
+  await jobs.attach(rows);
   return rows;
 }
