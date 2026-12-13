@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { SongEstimate, SongTimings, type SongProgress } from "./song-eta.js";
 import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -11,7 +12,7 @@ export type Song = LocalSong | { title: string; videoId: string };
 export interface SongRenderer {
   local(title: string): Song | undefined;
   find(title: string, signal: AbortSignal): Promise<Song | undefined>;
-  render(song: Song, signal: AbortSignal, progress?: (stage: string) => void): Promise<Buffer>;
+  render(song: Song, signal: AbortSignal, progress?: SongProgress): Promise<Buffer>;
 }
 
 interface Settings {
@@ -68,7 +69,7 @@ export function workerProgress(line: string): string | undefined {
   return "② Giant 三軌分離 " + Math.floor(100 * done / total) + "%（" + done + "/" + total + " 段）";
 }
 
-function run(program: string, args: string[], signal: AbortSignal, timeout: number, progress?: (stage: string) => void): Promise<string> {
+function run(program: string, args: string[], signal: AbortSignal, timeout: number, progress?: (line: string) => void): Promise<string> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const child = execFile(program, args, { signal, windowsHide: true, timeout, maxBuffer: 1024 * 1024, encoding: "utf8",
@@ -84,8 +85,7 @@ function run(program: string, args: string[], signal: AbortSignal, timeout: numb
     });
     if (progress && child.stdout) {
       createInterface({ input: child.stdout }).on("line", line => {
-        const stage = workerProgress(line);
-        if (stage && !signal.aborted) progress(stage);
+        if (!signal.aborted) progress(line);
       });
     }
   });
@@ -165,7 +165,9 @@ export class GiantRvcRenderer implements SongRenderer {
     return path.join(this.cache, hash.digest("hex") + ".wav");
   }
 
-  async render(song: Song, signal: AbortSignal, progress?: (stage: string) => void): Promise<Buffer> {
+  private readonly timings = new SongTimings();
+
+  async render(song: Song, signal: AbortSignal, progress?: SongProgress): Promise<Buffer> {
     if (this.busy) throw new Error("正在處理其他歌曲");
     this.busy = true;
     try {
@@ -193,14 +195,28 @@ export class GiantRvcRenderer implements SongRenderer {
         await run("ffmpeg", ["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
           "-i", source, "-t", "361", "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le",
           path.join(job, "input.wav")], signal, 60000);
+        // 上一步固定輸出 48 kHz 雙聲道 float32，WAV 標頭不足一毫秒。
+        const seconds = (await stat(path.join(job, "input.wav"))).size / (48000 * 2 * 4);
+        const estimate = new SongEstimate(this.timings, seconds);
         for (const [python, stage] of [[this.settings.giantPython, "giant"], [this.settings.rvcPython, "rvc"]] as const) {
-          progress?.(stage === "giant" ? "② 載入 Giant 分軌模型" : "③ 載入 RVC C 和音高模型");
-          await run(python, [worker, stage, this.config, job], signal, 600000, progress);
+          let readyAt = stage === "giant" ? estimate.initial() : estimate.beginRvc();
+          progress?.(stage === "giant" ? "② 載入 Giant 分軌模型" : "③ 載入 RVC C 和音高模型", readyAt);
+          await run(python, [worker, stage, this.config, job], signal, 600000, line => {
+            const label = workerProgress(line);
+            if (!label) return;
+            if (line.startsWith("DFY:split:")) {
+              const [, , done, total] = line.split(":");
+              readyAt = estimate.block(Number(done), Number(total));
+            }
+            if (line === "DFY:mix") readyAt = Date.now() + 3000;
+            progress?.(label, readyAt);
+          });
         }
         const mix = path.join(job, "mix.wav");
         const pcm = decodeMix(await readFile(mix, { signal }));
         signal.throwIfAborted();
         await rename(mix, output);
+        estimate.finish();
         return pcm;
       } finally {
         await rm(job, { recursive: true, force: true, maxRetries: 4 });

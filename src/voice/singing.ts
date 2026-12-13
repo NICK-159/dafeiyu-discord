@@ -1,4 +1,5 @@
 import type { Song, SongRenderer } from "./song-renderer.js";
+import type { SongProgress } from "./song-eta.js";
 
 interface Speaker {
   userId: string;
@@ -78,7 +79,7 @@ export class SingingSession {
     action: Action, speaker: Speaker, signal: AbortSignal,
     say: (text: string, taggedText?: string) => Promise<boolean>,
     play: (title: string, pcm: Buffer) => Promise<void>,
-    progress?: (stage: string) => void,
+    progress?: SongProgress,
   ): Promise<void> {
     if (action.kind === "cancel") {
       await say("好，這次先不唱。");

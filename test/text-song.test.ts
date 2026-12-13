@@ -5,6 +5,7 @@ import { MessageFlags, type VoiceBasedChannel, type Message } from "discord.js";
 import { handleSlashCommand, type SlashCommandInteraction } from "../src/discord/discord.js";
 import { confirmSong, mentionedSong, songInputError } from "../src/discord/song-request.js";
 import { VoiceChatPipeline } from "../src/voice/voice-chat.js";
+import { SongEstimate, SongTimings, remainingTime } from "../src/voice/song-eta.js";
 import { GiantRvcRenderer, workerProgress, youtubeVideoId, type SongRenderer } from "../src/voice/song-renderer.js";
 import { FadeablePcmStream, type VoiceController } from "../src/voice/voice.js";
 
@@ -153,19 +154,34 @@ test("只將分軌實際完成段數轉成比例，不轉送子程序的其他�
   assert.match(workerProgress("DFY:mix")!, /伴奏/);
 });
 
+test("剩餘時間包含換聲，依分軌速度修正，成功後校正下一首", () => {
+  const history = new SongTimings();
+  const job = new SongEstimate(history, 100, 0);
+  assert.equal(job.initial(), 41000);
+  assert.ok(job.block(1, 10, 8000) > 8000 + 15000);
+  assert.ok(job.block(5, 10, 22000) > 41000);
+  assert.equal(job.block(10, 10, 35000), 50000);
+  assert.equal(job.beginRvc(36000), 51000);
+  job.finish(60000);
+  assert.ok(new SongEstimate(history, 100, 0).initial() > 41000);
+  assert.equal(remainingTime(65000, 0), "預估還要 1 分 5 秒");
+  assert.match(remainingTime(500, 1000), /超過預估/);
+  assert.match(remainingTime(undefined), /估算/);
+});
+
 test("合成中只編輯最新進度，失敗時指出步驟，結束後停止更新", async t => {
   t.mock.timers.enable({ apis: ["setInterval"] });
   const s = setup({ local: () => undefined, async find() { return song; },
     async render(_, __, report) {
       report!("② Giant 三軌分離 40%");
-      report!("② Giant 三軌分離 50%");
+      report!("② Giant 三軌分離 50%", Date.now() + 30000);
       t.mock.timers.tick(3000);
       report!("④ RVC C 換聲");
       throw Error("internal");
     },
   });
   await s.run();
-  assert.match(s.replies[1]!, /分離 50%.*已用/);
+  assert.match(s.replies[1]!, /預估還要 .*秒.*已用.*\n.*分離 50%/);
   assert.match(s.replies.at(-1)!, /換聲.*失敗/);
   const count = s.replies.length;
   t.mock.timers.tick(6000);
@@ -184,6 +200,7 @@ test("本機 /sing 貼上 YouTube 短連結後沿用原曲，輸出整首 PCM", 
   assert.ok(s.events.includes("confirm:" + song.title));
   assert.ok(s.replies.some(text => /轉唱完成|已讀取快取/.test(text)));
   if (s.replies.some(text => text.includes("轉唱完成"))) {
+    assert.ok(s.replies.some(text => text.includes("預估還要")));
     assert.ok(s.replies.some(text => text.includes("三軌分離")));
   }
   const pcm = s.played[0]!;

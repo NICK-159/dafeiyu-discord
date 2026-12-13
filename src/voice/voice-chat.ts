@@ -2,6 +2,7 @@ import { voicePreferences, type WorkingMemory } from "../memory/working.js";
 import type { AsrProvider } from "./asr.js";
 import type { SongRenderer } from "./song-renderer.js";
 import { SingingSession } from "./singing.js";
+import { remainingTime } from "./song-eta.js";
 import { sanitizeSpeaker, type Replier } from "../core/chat.js";
 import { stripLeadingMoodTags, type VoiceTextBridgeContext } from "../discord/liveness.js";
 import type { OverlayUpdate } from "../live2d/overlay.js";
@@ -615,18 +616,21 @@ export class VoiceChatPipeline {
         const elapsed = () => Math.floor((Date.now() - started) / 1000) + " 秒";
         // 每三秒只編輯一次原訊息。若 Discord 尚未回應，跳過本次更新。
         let editing: Promise<void> | undefined;
+        let readyAt: number | undefined;
         const timer = setInterval(() => {
           if (signal.aborted || editing) return;
-          editing = ui.update(stage + "｜已用 " + elapsed() + "｜/stop 中止")
+          editing = ui.update(remainingTime(readyAt) + "｜已用 " + elapsed() + "\n" + stage + "｜/stop 中止")
             .then(() => undefined, () => undefined).finally(() => { editing = undefined; });
         }, 3000);
         let pcm: Buffer;
         try {
-          pcm = await singing.render(song, signal, step => {
+          pcm = await singing.render(song, signal, (step, eta) => {
             if (signal.aborted) return;
             stage = step;
-            this.log("唱歌 " + stage + "｜" + elapsed());
-            this.options.onOverlayEvent?.({ state: "thinking", replyText: stage, guildId, channelId });
+            readyAt = eta;
+            const status = stage + "｜" + remainingTime(eta);
+            this.log("唱歌 " + status + "｜已用 " + elapsed());
+            this.options.onOverlayEvent?.({ state: "thinking", replyText: status, guildId, channelId });
           });
         } finally {
           clearInterval(timer);
@@ -793,10 +797,11 @@ export class VoiceChatPipeline {
           this.log("Giant + RVC C 歌曲準備耗時 " + (Date.now() - renderStart) + " ms");
           show("♪ " + title, "speaking");
           await voice.playPcmAndWait(guildId, pcm, signal);
-        }, stage => {
+        }, (stage, eta) => {
           if (signal.aborted) return;
-          this.log("唱歌 " + stage);
-          show(stage, "thinking");
+          const status = stage + "｜" + remainingTime(eta);
+          this.log("唱歌 " + status);
+          show(status, "thinking");
         });
       } catch {
         if (!signal.aborted) {

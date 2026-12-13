@@ -1,0 +1,62 @@
+export type SongProgress = (stage: string, readyAt?: number) => void;
+
+export function remainingTime(readyAt: number | undefined, now = Date.now()): string {
+  if (readyAt === undefined) return "正在估算";
+  const left = Math.ceil((readyAt - now) / 1000);
+  if (left <= 0) return "超過預估時間，仍在處理";
+  const minutes = Math.floor(left / 60);
+  return "預估還要 " + (minutes ? minutes + " 分 " : "") + (left % 60) + " 秒";
+}
+
+// 秒數包括模型載入、分軌和後續換聲混音。下載與快取不參與校正。
+export class SongTimings {
+  private load = 8;
+  private splitRate = .18;
+  private rvcRate = .09;
+
+  estimate(seconds: number) {
+    return { load: this.load, split: seconds * this.splitRate, rvc: 6 + seconds * this.rvcRate };
+  }
+
+  record(seconds: number, load: number, split: number, rvc: number) {
+    if (seconds < 30 || split <= 0 || rvc <= 0) return;
+    const smooth = (old: number, sample: number) => .6 * old + .4 * Math.min(2 * old, Math.max(old / 2, sample));
+    this.load = smooth(this.load, load);
+    this.splitRate = smooth(this.splitRate, split / seconds);
+    this.rvcRate = smooth(this.rvcRate, (rvc - 6) / seconds);
+  }
+}
+
+export class SongEstimate {
+  private firstBlock?: number;
+  private rvcStart?: number;
+  private readonly expected;
+
+  constructor(private readonly timings: SongTimings, private readonly seconds: number, private readonly start = Date.now()) {
+    this.expected = timings.estimate(seconds);
+  }
+
+  initial() {
+    const { load, split, rvc } = this.expected;
+    return this.start + (load + split + rvc) * 1000;
+  }
+
+  block(done: number, total: number, now = Date.now()) {
+    this.firstBlock ??= now;
+    // 第一段包含 GPU 暖機。從第二段起以實際速度估算剩餘段數。
+    const prior = this.expected.split * 1000 / total;
+    const perBlock = (now - this.firstBlock + 2 * prior) / (done + 1);
+    return now + (total - done) * perBlock + this.expected.rvc * 1000;
+  }
+
+  beginRvc(now = Date.now()) {
+    this.rvcStart = now;
+    return now + this.expected.rvc * 1000;
+  }
+
+  finish(now = Date.now()) {
+    if (this.firstBlock === undefined || this.rvcStart === undefined) return;
+    this.timings.record(this.seconds, (this.firstBlock - this.start) / 1000,
+      (this.rvcStart - this.firstBlock) / 1000, (now - this.rvcStart) / 1000);
+  }
+}
