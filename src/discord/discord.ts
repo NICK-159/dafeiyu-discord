@@ -777,6 +777,10 @@ export async function handleSlashCommand(
     if (commandName === "remember") {
       const key = (interaction.getStringOption("名稱") ?? "").trim();
       const value = (interaction.getStringOption("內容") ?? "").trim();
+      if (profiles?.relations && (key==="成員關係" || key==="群組關係")) {
+        await respond("請在記憶頻道用自己的話說明關係，並標記對方或寫出群組名稱。可用 /forget 移除本人提供的該類關係。");
+        return;
+      }
       if (profiles && key==="個人摘要") {
         await respond("個人摘要由系統整理。請用 /remember 指定個別資料，或用 /forget 個人摘要 移除自動摘要及其依據。");
         return;
@@ -802,6 +806,7 @@ export async function handleSlashCommand(
       const profile = await profiles?.view(member);
       const facts = profile ? workingFacts(legacy, profile) : legacy;
       const lines = facts.map(f => `${f.key}=${f.value}`);
+      for (const f of profiles?.relations?.(member)??[]) lines.push(`${f.key}=${f.value}`);
       const evidence=profile?.facts.filter(f=>f.evidence)??[];
       if (evidence.length) {
         lines.push("摘要依據（可用 /forget 加名稱刪除）",...evidence.map(f=>`${f.key}=${f.value}`));
@@ -927,6 +932,19 @@ function extractAttachments(msg: Message | null | undefined): AttachmentCandidat
   return list;
 }
 
+// 只保留原文真的提到的使用者。回覆自動附帶的收件人、Bot 和角色不算。
+function memberReferences(item:Message,botId:string) {
+  const refs:{id:string;name:string}[]=[];
+  for (const match of item.content.matchAll(/<@!?(\d{17,20})>/g)) {
+    const id=match[1]!;
+    const user=item.mentions?.users?.get(id);
+    if (!user || user.bot || id===botId || id===item.author.id) continue;
+    const name=cleanContent(match[0],item.channel).replace(/^@/,"").trim();
+    if (name && !refs.some(r=>r.id===id)) refs.push({id,name});
+  }
+  return refs;
+}
+
 function toArchivedMessage(
   item: Message,
   botId: string,
@@ -943,6 +961,7 @@ function toArchivedMessage(
     createdAt: item.createdTimestamp,
     authorId: item.author.id,
     speaker: item.member?.displayName ?? item.author.displayName,
+    memberRefs:memberReferences(item,botId),
     content,
   };
 }
@@ -1244,13 +1263,21 @@ async function handleMessage(
   });
   if (allowed && !recentIds.markIfNew(message.id)) return;
   if (!allowed || !cooldown.allow(message.author.id)) {
-    // 未標記或仍在回覆冷卻時，只在背景判斷明確確認，不主動發送訊息。
+    // 未標記或仍在回覆冷卻時，確認短答與關係自述只在背景整理。
     if (question && message.guildId && options.workingMemory) {
       void options.workingMemory.learn({
         guildId: message.guildId, userId: message.author.id, channelId: message.channelId,
         id: message.id, at: message.createdTimestamp, text: stripBotMention(message.content, botId, botRoleId), answer: "",
         question, session: memorySession, confirmationOnly: true,
       }).catch(() => console.warn("[memory] 略過無效的確認事件"));
+    }
+    if (memorySession && message.guildId && options.workingMemory?.relations) {
+      void options.workingMemory.learn({
+        guildId:message.guildId,userId:message.author.id,channelId:message.channelId,
+        id:message.id,at:message.createdTimestamp,session:memorySession,answer:"",relationOnly:true,
+        text:cleanContent(stripBotMention(message.content,botId,botRoleId),message.channel).trim(),
+        memberRefs:memberReferences(message,botId),botId,
+      }).catch(()=>console.warn("[memory] 本輪關係未完成整理"));
     }
     if (allowed) return;
     // 若大肥魚正在同伺服器語音房中、且成員直接把圖片貼進大肥魚看得到且可運作的文字頻道（未 @ 大肥魚），
@@ -1543,6 +1570,7 @@ async function handleMessage(
     void options.workingMemory.learn({
       guildId: message.guildId, userId: message.author.id, channelId: message.channelId,
       id: message.id, at: message.createdTimestamp, text: rawBaseText, answer, session: memorySession, question,
+      memberRefs:memberReferences(message,botId),botId,
     }).catch(() => console.warn("[memory] 略過無效的成員事件"));
   } else if (repliedOk && isMemoryChannel && options.autoMemory && message.guildId) {
     void options.autoMemory.schedule(

@@ -7,6 +7,7 @@ export interface ArchivedMessage {
   channelId: string;
   messageId: string;
   replyToId?: string;
+  memberRefs?: {id:string;name:string}[];
   createdAt: number;
   authorId: string;
   speaker: string;
@@ -285,6 +286,9 @@ export class ChannelArchiveStore {
       if (!this.db.prepare("PRAGMA table_info(channel_messages)").all().some(c => c.name === "reply_to_id")) {
         this.db.exec("ALTER TABLE channel_messages ADD COLUMN reply_to_id TEXT");
       }
+      if (!this.db.prepare("PRAGMA table_info(channel_messages)").all().some(c => c.name === "member_refs")) {
+        this.db.exec("ALTER TABLE channel_messages ADD COLUMN member_refs TEXT");
+      }
     } catch (error) {
       if (this.ownsDb) this.db.close();
       throw error;
@@ -294,10 +298,11 @@ export class ChannelArchiveStore {
   upsertMany(messages: readonly ArchivedMessage[]): number {
     if (messages.length === 0) return 0;
     const stmt = this.db.prepare(`
-      INSERT INTO channel_messages (channel_id, message_id, created_at, author_id, speaker, content, reply_to_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO channel_messages (channel_id, message_id, created_at, author_id, speaker, content, reply_to_id,member_refs)
+      VALUES (?, ?, ?, ?, ?, ?, ?,?)
       ON CONFLICT (channel_id, message_id) DO UPDATE SET
         reply_to_id = COALESCE(excluded.reply_to_id, channel_messages.reply_to_id),
+        member_refs = excluded.member_refs,
         speaker = excluded.speaker,
         content = excluded.content
     `);
@@ -315,6 +320,7 @@ export class ChannelArchiveStore {
           cleanSpeaker(msg.speaker),
           content,
           msg.replyToId ?? null,
+          msg.memberRefs?.length ? JSON.stringify(msg.memberRefs) : null,
         );
         count += 1;
       }

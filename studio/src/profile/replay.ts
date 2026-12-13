@@ -4,6 +4,8 @@ import type { Member } from "../../../src/memory/working.js";
 import type { WorkingProfiles } from "./working.ts";
 import { skip } from "./extract.ts";
 import { hasMemoryCue } from "./evidence.ts";
+import { Relations } from "./relations.ts";
+import { relationCue,validPeer } from "./relation-extract.ts";
 import { affirmative, confirmation } from "./confirmation.ts";
 import { declaredInteraction, InteractionHistory, type Signal } from "./interaction.ts";
 
@@ -18,6 +20,7 @@ type Verified = {
   profiles: WorkingProfiles;
   guilds: ReadonlyMap<string, string>;
   before?: number;
+  invalidate?:(member:Member)=>void;
   process?: (member: Member, turn: ReplayTurn) => Promise<string>;
   stopped?: () => boolean;
 };
@@ -29,11 +32,15 @@ export function processedMessages(db: DatabaseSync) {
     PRIMARY KEY(channel_id, message_id)
   ) WITHOUT ROWID`);
   if (!hasInteraction(db)) db.exec("ALTER TABLE working_memory_processed ADD COLUMN interaction INTEGER NOT NULL DEFAULT 0");
-  const mark = db.prepare(`INSERT INTO working_memory_processed(channel_id,message_id,interaction) VALUES (?,?,?)
-    ON CONFLICT(channel_id,message_id) DO UPDATE SET interaction=max(interaction,excluded.interaction)`);
-  return (channel: string, messageId: string, interaction=false) => mark.run(channel, messageId, Number(interaction));
+  if (!hasRelations(db)) db.exec("ALTER TABLE working_memory_processed ADD COLUMN relations INTEGER NOT NULL DEFAULT 0");
+  const mark = db.prepare(`INSERT INTO working_memory_processed(channel_id,message_id,interaction,relations) VALUES (?,?,?,?)
+    ON CONFLICT(channel_id,message_id) DO UPDATE SET interaction=max(interaction,excluded.interaction),relations=max(relations,excluded.relations)`);
+  return (channel: string, messageId: string, interaction=false,relations=false) => mark.run(channel,messageId,Number(interaction),Number(relations));
 }
 
+function hasRelations(db:DatabaseSync) {
+  return db.prepare("PRAGMA table_info(working_memory_processed)").all().some(c=>c.name==="relations");
+}
 function hasInteraction(db:DatabaseSync) {
   return db.prepare("PRAGMA table_info(working_memory_processed)").all().some(c=>c.name==="interaction");
 }
@@ -126,13 +133,24 @@ export async function replayArchive(
   const hasMarks = verified || db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='working_memory_processed'").get();
   const ids = [...channels];
   // 共用進度表，舊版已讀的訊息只需補判新增的互動線索。
-  const candidates=new Map<number,{id:string; done:boolean; interaction:boolean; pattern?:Signal}>();
+  const candidates=new Map<number,{id:string; done:boolean; interaction:boolean; relation?:boolean; pattern?:Signal}>();
   const history=new InteractionHistory();
   const candidate = replayCandidate(db,botId);
   const doneSQL=hasMarks?`(SELECT ${hasInteraction(db)?"p.interaction":"0"} FROM working_memory_processed p
     WHERE p.channel_id=m.channel_id AND p.message_id=m.message_id)`:"NULL";
+  const relationStore=new Relations(db,!!verified,verified?.invalidate);
+  const refSQL=db.prepare("PRAGMA table_info(channel_messages)").all().some(c=>c.name==="member_refs")?"member_refs":"NULL";
+  const relationSQL=hasMarks && hasRelations(db)?`(SELECT p.relations FROM working_memory_processed p
+    WHERE p.channel_id=m.channel_id AND p.message_id=m.message_id)`:"NULL";
+  const relationFor=(row:Record<string,unknown>)=>{
+    const text=String(row.content),channelId=String(row.channel_id);
+    if (!relationCue(text)) return;
+    const refs=row.refs?validPeer.array().parse(JSON.parse(String(row.refs))):[];
+    return relationStore.prepare({text,channelId,guildId:verified?.guilds.get(channelId)??"",userId:String(row.author_id),
+      at:Number(row.created_at),id:String(row.message_id),botId,memberRefs:refs},true);
+  };
   const page = db.prepare(`
-    SELECT seq, channel_id, message_id, created_at, author_id, content, ${doneSQL} AS processed
+    SELECT seq, channel_id, message_id, created_at, author_id, content, ${doneSQL} AS processed,${refSQL} AS refs,${relationSQL} AS rel_done
     FROM channel_messages m ${verified ? "INDEXED BY idx_wm_replay_order" : ""}
     WHERE channel_id IN (${ids.map(() => "?").join(",")}) AND author_id <> ?
       AND message_id NOT GLOB '*[^0-9]*'
@@ -151,6 +169,10 @@ export async function replayArchive(
       if (!valid(after) || !valid(String(row.author_id)) ||
           !Number.isSafeInteger(at) || at <= 0 || at > now || typeof row.content !== "string") continue;
       const seq=Number(row.seq);
+      if (row.rel_done===1 || relationFor(row)) {
+        candidates.set(seq,{id:after,done:row.rel_done===1,interaction:false,relation:true});
+        continue;
+      }
       const declared=!!declaredInteraction(row.content,at);
       if (!declared) history.add(row.channel_id+":"+row.author_id,row.content,at,seq,after,row.processed===1);
       if (candidate(row)) candidates.set(seq,{id:after,done:declared?row.processed===1:row.processed!==null,interaction:declared});
@@ -171,15 +193,16 @@ export async function replayArchive(
   if (!verified || !mark || !pending.length) return stats;
 
   const read = db.prepare(`SELECT seq, channel_id, message_id, author_id, created_at, content,
-    ${doneSQL} AS processed
+    ${doneSQL} AS processed,${refSQL} AS refs,${relationSQL} AS rel_done
     FROM channel_messages m WHERE seq=?`);
   try {
     for (const [seq,job] of pending) {
       if (verified.stopped?.()) break;
       const row = read.get(seq);
       const match = row && candidate(row);
-      if (!row || String(row.message_id)!==job.id || (!match && !job.pattern) ||
-          (job.interaction?row.processed===1:row.processed!==null)) {
+      const relation=job.relation && row?relationFor(row):undefined;
+      if (!row || String(row.message_id)!==job.id || (job.relation?!relation:!match && !job.pattern) ||
+          (job.relation?row.rel_done===1:job.interaction?row.processed===1:row.processed!==null)) {
         // 排隊期間可能已完成、被刪除或編輯成不再符合條件的內容。
         stats.stale++;
         report(false);
@@ -188,14 +211,14 @@ export async function replayArchive(
       const channel = String(row.channel_id);
       const member = { guildId: verified.guilds.get(channel)!, userId: String(row.author_id) };
       const turn = { id: String(row.message_id), at: Number(row.created_at), text:match?.text??String(row.content),
-        question:match?.question,channel,auto:true,replay:true,pattern:job.pattern,
+        question:match?.question,relation,channel,auto:true,replay:true,pattern:job.pattern,
         interactionOnly:row.processed!==null || !match };
       const status = verified.process ? await verified.process(member, turn)
         : (await verified.profiles.turn(owner(member), turn)).status;
       if (status === "interrupted") break;
       if (status === "failed") failed++;
       else {
-        mark(channel, turn.id, job.interaction);
+        mark(channel,turn.id,job.interaction,job.relation);
         if (status === "stale") stats.stale++;
         else stats.processed++;
         if (status === "saved") stats.saved++;

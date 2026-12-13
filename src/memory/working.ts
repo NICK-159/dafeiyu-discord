@@ -29,6 +29,8 @@ export class PendingQuestions {
 }
 
 export interface Observation extends Member {
+  memberRefs?: {id:string;name:string}[];
+  botId?:string;
   channelId: string;
   session: string | undefined;
   id: string;
@@ -37,6 +39,7 @@ export interface Observation extends Member {
   answer: string;
   question?: BotQuestion;
   confirmationOnly?: boolean;
+  relationOnly?: boolean;
 }
 export interface ProfileView {
   facts: (MemoryFact & {evidence?:boolean})[];
@@ -44,6 +47,7 @@ export interface ProfileView {
   pending: MemoryFact[];
 }
 export interface WorkingMemory {
+  relations?(member:Member,channelId?:string): (MemoryFact & {summary:string})[];
   hasField(key: string): boolean;
   view(member: Member): Promise<ProfileView>;
   manage(member: Member, op: "remember" | "forget" | "clear" | "dismiss" | "undo", key?: string, value?: string): Promise<string>;

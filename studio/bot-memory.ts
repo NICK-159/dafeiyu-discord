@@ -7,6 +7,8 @@ import { summaryText } from "./src/profile/summary.ts";
 import { WorkingProfiles } from "./src/profile/working.ts";
 
 import { owner, valid, replayArchive, processedMessages, replayProgressLog } from "./src/profile/replay.ts";
+import { relationCue } from "./src/profile/relation-extract.ts";
+import { Relations,pairKey,groupKey } from "./src/profile/relations.ts";
 import { confirmation } from "./src/profile/confirmation.ts";
 import { declaredInteraction } from "./src/profile/interaction.ts";
 export { owner, openProfileStore };
@@ -18,6 +20,7 @@ export async function openProfiles(
   const mark = archive && processedMessages(archive);
   const db = await openProfileStore(root, options.database);
   const profiles = new WorkingProfiles(db, options.client, now, "discord", options.ttlDays);
+  const relations=new Relations(options.database,true,m=>options.changed(m));
   let closing = false;
   let replayJob: Promise<void> | undefined;
   let queued = 0;
@@ -93,7 +96,7 @@ export async function openProfiles(
     let consecutiveFailures = 0;
     console.log(`[memory] 開始背景整理 ${channels.size} 個頻道的歷史自述`);
     const result = await replayArchive(archive, channels, botId, {
-      profiles, guilds, before, stopped: () => closing,
+      profiles, guilds, before, invalidate:m=>options.changed(m), stopped: () => closing,
       async process(member, turn) {
         while (!closing) {
           // 不占用 ChatEngine 的對話佇列。有新語音、文字對話或即時記憶工作時中止並重試同一則。
@@ -138,7 +141,11 @@ export async function openProfiles(
       replayJob ??= runHistory(guilds, botId, before).finally(() => { replayJob = undefined; });
       return replayJob;
     },
-    hasField: key => key==="個人摘要" || key==="回答長度" || isField(key),
+    relations(member,channelId) {
+      owner(member);
+      return relations.facts(member,options.channels,channelId);
+    },
+    hasField: key => key===pairKey || key===groupKey || key==="個人摘要" || key==="回答長度" || isField(key),
     async view(member) {
       const account=owner(member);
       const { profile, pending, summary } = await profiles.read(account);
@@ -153,6 +160,15 @@ export async function openProfiles(
     },
     async manage(member, op, key = "", value = "") {
       const account = owner(member);
+      if ((key===pairKey || key===groupKey) && op==="forget") {
+        const deleted=relations.forget(member,now(),key);
+        if (deleted) options.changed(member);
+        return deleted?"forgotten":"missing";
+      }
+      if (op==="undo" && relations.undo(member,(await profiles.read(account)).history.at(-1)?.at??-1,now())) {
+        options.changed(member);
+        return "restored";
+      }
       if (key==="回答長度") key="聊天風格";
       if (key==="個人摘要" && op==="forget") {
         const result=await profiles.turn(account,{id:randomUUID(),text:"",at:now(),forgetSummary:true});
@@ -164,6 +180,7 @@ export async function openProfiles(
       const text = op === "clear" ? "" : op === "undo" ? "還原上一筆" :
         op === "dismiss" ? "略過 " + key : op === "forget" ? "忘記 " + key : "記住 " + key + "=" + value;
       const result = await profiles.turn(account, { id: randomUUID(), text, at: now(), clear: op === "clear" });
+      if (op==="clear") relations.forget(member,now());
       if (["saved","forgotten","restored"].includes(result.status)) changed(member);
       return result.status;
     },
@@ -179,6 +196,7 @@ export async function openProfiles(
     async learn(event) {
       if (closing || !options.auto || !options.channels.has(event.channelId) || !valid(event.channelId) ||
           !valid(event.id) || !Number.isSafeInteger(event.at) || !event.text || event.text.length > 400 || queued >= 32) return;
+      if (event.relationOnly && !relationCue(event.text)) return;
       if (event.confirmationOnly && !confirmation(event.question, event.text, event.at)) return;
       const key = owner(event);
       // 回覆送出前可能已有人插話又換回原作者。只沿用收訊當下的對話段落。
@@ -189,9 +207,11 @@ export async function openProfiles(
       const job = tail.then(async () => {
         for (let attempt = 0; !closing && !options.isIdle() && attempt < 50; attempt++) await wait(100);
         if (closing || !options.isIdle()) return;
-        const result = await profiles.turn(key, { id: event.id, text: event.text, at: event.at, channel,
+        const relation=relations.prepare(event);
+        if (event.relationOnly && !relation) return;
+        const result = await profiles.turn(key, { relation,id: event.id, text: event.text, at: event.at, channel,
           auto: true, question: event.question });
-        mark?.(event.channelId, event.id, !!declaredInteraction(event.text,event.at));
+        mark?.(event.channelId, event.id, !!declaredInteraction(event.text,event.at),!!relation);
         if (result.status === "saved") changed(event);
         if (event.answer && !closing && result.status !== "stale") await profiles.turn(key, {
           id: event.id, text: event.answer, at: event.at, role: "assistant", channel,

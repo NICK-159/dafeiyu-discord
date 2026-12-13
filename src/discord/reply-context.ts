@@ -141,6 +141,11 @@ export async function buildTextReplyContext(
     try {
       const profile = await sources.workingMemory.view({ guildId, userId: authorId });
       personalFacts = workingFacts(personalFacts, profile);
+      if (isMemoryChannel && sources.workingMemory.relations) {
+        for (const fact of sources.workingMemory.relations({guildId,userId:authorId},channelId)) {
+          personalFacts.push({key:fact.key,value:fact.summary,source:fact.source});
+        }
+      }
     } catch {
       console.warn("[memory] 無法讀取個人檔案，略過本輪 Working Memory");
     }

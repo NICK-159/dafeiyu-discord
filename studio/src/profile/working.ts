@@ -15,7 +15,7 @@ import { material, summarize, currentSummary } from "./summary.ts";
 import { clock, serializeState, stateSchema, type State } from "./state.ts";
 
 type Turn={id:string; text:string; at:number; channel?:string; clear?:boolean; forgetSummary?:boolean; auto?:boolean; replay?:boolean; role?:"self"|"assistant"|"other"; question?:BotQuestion;
-  pattern?:Signal; interactionOnly?:boolean};
+  pattern?:Signal; relation?:(client:ChatCompleter)=>Promise<boolean>; interactionOnly?:boolean};
 
 // 正式 Bot 與評測使用不同資料庫及資源前綴。每次以一筆資源同時提交檔案、刪除時間及待確認項目。
 export class WorkingProfiles {
@@ -103,13 +103,15 @@ export class WorkingProfiles {
       let status="ignored";
       const dismiss=/^略過\s+(.+)$/.exec(text)?.[1];
       const cursor = turn.replay && turn.channel ? state.replayed?.[turn.channel] : undefined;
-      if ((cursor && BigInt(id) <= BigInt(cursor)) ||
-          (turn.replay && turn.channel && state.lastReplay?.[turn.channel] === id && !turn.interactionOnly) ||
+      if ((!turn.relation && cursor && BigInt(id) <= BigInt(cursor)) ||
+          (turn.replay && turn.channel && state.lastReplay?.[turn.channel] === id && !turn.interactionOnly && !turn.relation) ||
           ((turn.auto || turn.replay) && at <= Math.max(-1,...changes.values()))) {
         // 排隊期間已刪除或還原的舊發言連前文都不能留下。
         return {status:"stale",profile:profile as Profile,pending:state.pending,decisions,history:state.history};
       }
-      if (turn.forgetSummary && !turn.auto && !turn.replay) {
+      if (turn.relation && turn.auto && role==="self") {
+        if (await turn.relation(client)) status="saved";
+      } else if (turn.forgetSummary && !turn.auto && !turn.replay) {
         status="missing";
         for (const f of evidenceNames) {
           const list=profile[f]??[];

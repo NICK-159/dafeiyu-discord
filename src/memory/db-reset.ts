@@ -47,6 +47,8 @@ export function resetExtractedMemory(dbPath: string, working?: ProfileReset, pre
       result.clearedFacts = clear("facts", "WHERE source='channel'");
       result.clearedStates = clear("memory_extract_state");
       profiles.progress += clear("working_memory_processed");
+      // 關係陳述可重新擷取，保留成員主動忘記的時間界線。
+      profiles.facts += clear("wm_relation_events");
     }
     if (working && (working.file || tables.has("mastra_resources"))) {
       // 舊版未升級的專案仍能預覽及重設。升級後只讀寫主庫，備份永不加入。
