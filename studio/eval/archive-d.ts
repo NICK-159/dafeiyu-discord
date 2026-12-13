@@ -57,7 +57,7 @@ const cues:Record<Supported,RegExp>={
   語音偏好:/語音|聲音|音量|語速|音色|音調|講話|說話|放慢|講慢|講快|耳機|TTS/i,
   作業系統:/作業系統|主系統|系統|Windows|Win\d|Linux|MacOS|Ubuntu|Debian|Fedora|\bOS\b|Arch|Android|iOS/i,
   興趣:/興趣|嗜好|熱衷|熱愛|喜歡|平常|常常|最愛|很愛/,
-  目前遊玩:/玩|退坑|棄坑|打遊戲|(?:繼續|還在|最近在|正在)打|打\s*[a-z][a-z0-9]{1,}/i, 曾經遊玩:/玩過|以前玩|曾經玩|之前玩/,
+  目前遊玩:/玩|退坑|棄坑|打遊戲|(?:繼續|還在|最近在|正在)打|打\s*[a-z][a-z0-9]{1,}|卡成|卡到|卡頓|掉幀|掉\s*fps|掉線/i, 曾經遊玩:/玩過|以前玩|曾經玩|之前玩/,
   喜愛遊戲:/喜歡玩|愛玩|最愛的?遊戲/, 不喜歡的遊戲:/不喜歡玩|不愛玩|討厭玩/,
   常用角色:/主玩|常用|專精|主力|main/i, 常玩職業:/主玩|常玩|專精|主力|main/i,
   稱呼:/(?:請|以後|今後)叫我|我叫|稱呼我/,
@@ -146,7 +146,16 @@ function discovery(lines:Line[],edits:Evidence[]) {
   return {actors,propose,habits};
 }
 
-type Evidence = Proposal & { speaker:string; text:string; at:number };
+// 「正在用某工具做某事」只描述當下操作。有另外說明使用習慣時仍送複核。
+function singleTask(source:string,value:string,context:string) {
+  const at=source.indexOf(value);
+  const lead=source.slice(0,at),tail=source.slice(at+value.length).trimStart();
+  if (frequency(context) || /常用|主力|慣用|日常|改用|長期/.test(context)) return false;
+  return /(?:正在用|在用|剛用|剛剛用|剛開|臨時用)\s*$/.test(lead) &&
+    /^(?:來|去|看|聽|打開|寫|做|查|改|讀|剪|編輯|處理|測試|試|一下)/.test(tail);
+}
+
+type Evidence = Proposal & { speaker:string; text:string; at:number; reviewText?:string };
 function ground(p:Proposal, lines:Line[]):Evidence|undefined {
   const source=lines[p.line];
   if (!source || !source.text.includes(p.value) || !usable(source.text)) return;
@@ -154,7 +163,8 @@ function ground(p:Proposal, lines:Line[]):Evidence|undefined {
   if (ids.some(i=>!lines[i])) return;
   const own=ids.map(i=>lines[i]!).filter(l=>l.speaker===source.speaker);
   if (own.at(-1)!.at-own[0]!.at>120000) return;
-  const text=own.filter(l=>usable(l.text)).map(l=>l.text).join("，");
+  const evidence=own.filter(l=>usable(l.text));
+  const text=evidence.map(l=>l.text).join("，");
   const explicit=self.test(text.replace(/(?:跟|問|幫|對|找|告訴)我/g,""));
   const habit=habitFields.has(p.field) && (explicit ? frequency(text) : impliedHabit(source.text));
   if (!explicit && (!habit || ids.length!==own.length || /你|妳|他|她|朋友|同學|同事|別人|我們/.test(text))) return;
@@ -171,13 +181,24 @@ function ground(p:Proposal, lines:Line[]):Evidence|undefined {
   } else if (/我(?:們|也|有|用|是|都|剛|沒|不)|(?:玩過|想買|試玩|我家)|[，。！？]/.test(p.value)) return;
   if (/聽人說|他說|她說|你說|你家|你的|想換|打算|準備買|試玩|開玩笑|才怪|反串|幫.+記住|(?:^|[， ])(?:他|她|你)(?:也|有|用|玩|養)/.test(text)) return;
   if (!habit && !cues[p.field].test(text)) return;
+  if (p.field==="常用軟體" && singleTask(source.text,p.value,text)) return;
   if (p.field==="常用軟體" && /好用|難用|推薦|聽說|比較/.test(source.text)
       && !/(?:常用|都用|習慣用|在用|改用|每天用|主力|用的是)/.test(source.text)) return;
   if (p.field==="RAM" && !/我(?:的|家|用|現在|目前|剛|已經|還|從|自己|那台|這台|只有|有|也)?[^，]{0,24}(?:電腦|記憶體|筆電|桌機|RAM|換|升|拉|用|\d+G)/i.test(text)) return;
   if (p.field==="RAM" && /硬碟|外接|磁碟|固態|顯存|顯示記憶體|VRAM|SSD|HDD/i.test(source.text)) return;
   if (p.field==="RAM" && !/^\d{1,3}\s*GB?$/i.test(p.value)) return;
-  if (p.field==="目前遊玩" && /想玩|沒玩|玩過|以前玩|打算玩/.test(text)) return;
+  if (p.field==="目前遊玩" && /想玩|沒玩|玩過|以前玩|打算玩|看直播|看實況|看影片/.test(text)) return;
   if (p.field==="喜愛遊戲" && /不喜歡|不愛|討厭/.test(text)) return;
+  // 本句本身已說明本人使用頻率時，前一句的工具比較不代表本句有疑慮。
+  // 模型仍會看到原始對話，後續修正及同句中的不確定用語仍須檢查。
+  if (p.field==="常用軟體" && self.test(source.text) && (frequency(source.text) || /常用|慣用/.test(source.text))) {
+    const start=evidence.indexOf(source);
+    const reviewText=evidence.map(({text:s},i)=>{
+      if (i>=start || self.test(s)) return s;
+      return s.replace(/(\S)\s*(?:還是|或是)\s*(?=\S)/gu,"$1，");
+    }).join("，");
+    return {...p,speaker:source.speaker,at:source.at,text,reviewText};
+  }
   return {...p,speaker:source.speaker,at:source.at,text};
 }
 
@@ -208,7 +229,7 @@ function change(profile:Profile, p:Evidence, ttlDays:number, removed:Map<Field,n
     removed.set(field,at);
     return "removed";
   }
-  if (needsReview({field,value,op:"set",evidence:text},profile,text)) return "pending";
+  if (needsReview({field,value,op:"set",evidence:text},profile,p.reviewText??text)) return "pending";
   if (apply(profile,{field,value,op:"statement"},id,at)!=="saved") return "ignored";
   const item=profile[field]!.at(-1)!;
   const limit=Math.min(yearly.has(field)?365:Infinity,ttlDays>0?ttlDays:Infinity);

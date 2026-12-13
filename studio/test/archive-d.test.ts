@@ -307,3 +307,53 @@ test("明確的飲食自述不能替另一句軟體名稱提供使用頻率",asy
   assert.equal(r.profiles.get("A")?.常用軟體,undefined);
   assert.equal(r.profiles.get("A")?.飲食偏好?.[0]?.value,"拉麵");
 });
+
+test("本人描述遊戲執行狀況可提案，目前遊玩仍須通過模型複核",async()=>{
+  const game={line:0,field:"目前遊玩",value:"星露谷"};
+  for (const text of ["我的星露谷卡成幻燈片","我這邊星露谷一直掉幀","我的星露谷剛進場就掉線"]) {
+    const r=await evaluateD([line(text)],model([game]),0);
+    assert.equal(r.profiles.get("A")?.目前遊玩?.[0]?.value,game.value);
+    const denied=await evaluateD([line(text)],model([game],[]),0);
+    assert.equal(denied.profiles.size,0);
+  }
+  for (const text of ["我朋友的星露谷一直掉線","我以前玩星露谷會掉幀","我看直播星露谷卡到不行","我的星露谷會掉幀嗎？"]) {
+    assert.equal((await evaluateD([line(text)],model([game]),0)).profiles.size,0);
+  }
+});
+
+test("前一句的工具選項不影響本句明確使用習慣，保留本句疑慮、後續修正與模型暫緩",async()=>{
+  const candidate={...app,line:1,context:[0]};
+  for(const choice of ["Vim 還是 Nano","Nano 或是 Vim"]) {
+    const lines=[line(choice),line("Vim 我幾乎每天都開")];
+    const r=await evaluateD(lines,model([candidate]),0);
+    assert.equal(r.profiles.get("A")?.常用軟體?.[0]?.value,"Vim");
+    const unsure=await evaluateD(lines,model([candidate],[],[0]),0);
+    assert.deepEqual(unsure.decisions,["pending"]);
+  }
+  for(const [lines,p] of [
+    [[line("我幾乎每天開 Vim 還是 Nano")],app],
+    [[line("我幾乎每天開 Vim"),line("還是只是借來用")],{...app,context:[1]}],
+    [[line("我想試用 Vim 或是 Nano"),line("Vim 我幾乎每天都開")],candidate],
+  ] as const) {
+    const r=await evaluateD([...lines],model([p]),0);
+    assert.deepEqual(r.decisions,["pending"]);
+    assert.equal(r.profiles.get("A")?.常用軟體,undefined);
+  }
+});
+
+test("單次操作不足以記為常用工具，明確的日常用途可複核寫入",async()=>{
+  for(const text of ["我在用Vim看日誌","我正在用 Vim 寫報告","我現在在用 Vim 改設定"]) {
+    const r=await evaluateD([line(text)],model([app]),0);
+    assert.equal(r.profiles.size,0);
+  }
+  const habitual=await evaluateD([line("我每天都在用 Vim 改設定")],model([app]),0);
+  assert.equal(habitual.profiles.get("A")?.常用軟體?.[0]?.value,"Vim");
+  const task=line("我在用 Vim 改設定");
+  const linked={...app,context:[1]};
+  const own=await evaluateD([task,line("平常就靠這套")],model([linked]),0);
+  assert.equal(own.profiles.get("A")?.常用軟體?.[0]?.value,"Vim");
+  const other=await evaluateD([task,line("平常就靠這套","B")],model([linked]),0);
+  assert.equal(other.profiles.size,0);
+  const existing=await evaluateD([task],model([app]),0,initial());
+  assert.deepEqual(existing.profiles,initial());
+});
