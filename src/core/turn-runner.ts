@@ -19,10 +19,18 @@ export interface ModelTrace {
   response(result: LlmTurn | LlmCompletion): void;
 }
 
+export type StartReaction = (emoji: string) => (output: {
+  status: "success" | "failed" | "timeout" | "skipped";
+  reason?: string;
+  code?: number;
+  fallback: boolean;
+  ms: number;
+}) => void;
+
 export interface TurnPlan {
   prepareInput?: (entries?: import("../threads-timing.js").Timing[]) => Promise<void>;
   question: string;
-  finalize(raw: string): string;
+  finalize(raw: string, startReaction?: StartReaction): string | Promise<string>;
   info: TurnInfo;
   input: string;
   instructions: string;

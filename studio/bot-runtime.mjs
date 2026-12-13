@@ -14,6 +14,13 @@ const visible = new Set([
   SpanType.WORKFLOW_RUN, SpanType.WORKFLOW_STEP, SpanType.AGENT_RUN, SpanType.MODEL_GENERATION,
   SpanType.MODEL_STEP, SpanType.MODEL_INFERENCE, SpanType.TOOL_CALL, SpanType.PROCESSOR_RUN,
 ]);
+const reactionSpan = span => span.type === SpanType.GENERIC && span.name === "discord.reaction";
+const reactionOutput = z.object({
+  status: z.enum(["success", "failed", "skipped", "timeout"]),
+  reason: z.enum(["missing_permissions", "missing_access", "unknown_message", "unknown_emoji",
+    "reaction_limit", "rate_limited", "disabled", "rejected", "unconfirmed"]).optional(),
+  code: z.number().int().optional(), fallback: z.boolean(), ms: z.number().int().nonnegative(),
+});
 function safeSpan(span, captures) {
   if (timingSpan(span)) span = formatTiming(span);
   const usage = span.attributes?.usage;
@@ -26,6 +33,12 @@ function safeSpan(span, captures) {
   ]) saved[key] = span[key];
   if (timingSpan(span) && Number.isSafeInteger(span.output?.ms)) saved.output = { ms: span.output.ms };
   if (span.type === SpanType.WORKFLOW_RUN) saved.input = input.safeParse(span.input).data;
+  if (reactionSpan(span)) {
+    saved.output = reactionOutput.safeParse(span.output).data;
+    if (captures.has(span.traceId)) saved.input = z.object({
+      emoji: z.string().max(16).regex(/^\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*$/u),
+    }).safeParse(span.input).data;
+  }
   if (span.errorInfo) saved.errorInfo = { message: "對話中斷" };
   if (usage) {
     saved.attributes = { usage: {
@@ -65,7 +78,12 @@ function workflow(id, pending, captures, clean, preview) {
           captures.set(traceId, capture);
         }
         const raw = await generateReply(mastra.getAgent("discord"), turn.plan, tracingContext, capture);
-        turn.text = turn.plan.finalize(raw);
+        turn.text = await turn.plan.finalize(raw, emoji => {
+          const span = tracingContext?.currentSpan?.createChildSpan({
+            type: SpanType.GENERIC, name: "discord.reaction", input: { emoji },
+          });
+          return output => span?.end({ output });
+        });
         capture?.finish(turn.text);
         turn.done = true;
         return { completed: true };
@@ -92,7 +110,7 @@ export async function createBotRuntime(root, storage = openTraces(root), traceCo
   const pending = new Map();
   const observability = new Observability({
     configs: { local: { serviceName: "dafeiyu-discord",
-      spanFilter: span => visible.has(span.type) || timingSpan(span),
+      spanFilter: span => visible.has(span.type) || timingSpan(span) || reactionSpan(span),
       exporters: [new MastraStorageExporter({ maxBatchWaitMs: 500, customSpanFormatter: span => safeSpan(span, captures) })] } },
   });
   let mastra;

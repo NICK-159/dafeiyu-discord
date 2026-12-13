@@ -5,6 +5,8 @@ import { RequestContext } from "@mastra/core/request-context";
 import { z } from "zod";
 import { LibSQLStore } from "@mastra/libsql";
 import { observability } from "@mastra/server/handlers";
+import { deliverReaction } from "../../src/discord/reaction.js";
+import { parseAndStripLivenessTags } from "../../src/discord/liveness.js";
 import { ChatEngine } from "../../src/core/chat.js";
 import { ChatCompletionsClient, LlmError, type ChatCompleter } from "../../src/core/llm.js";
 import { readerTools } from "../../src/tools/threads-reader.js";
@@ -56,6 +58,40 @@ async function setup(t: TestContext, full = false) {
     assert.fail("Studio 沒有及時讀到完整的追蹤");
   }
   return { turns, read };
+}
+
+for (const full of [true, false]) {
+  test("Discord 反應與本輪共用 Trace，內容追蹤 " + full, async t => {
+    const { turns, read } = await setup(t, full);
+    const engine = new ChatEngine({ ...config, persona: "測試人設", turns, completer: {
+      async complete() { return "[react:😂]笑死"; },
+    } });
+    let emoji = "";
+    const answer = await engine.reply("test", "嗨", "Nick", {
+      onRawReply(raw) {
+        const parsed = parseAndStripLivenessTags(raw);
+        emoji = parsed.reactionEmoji ?? "";
+        return parsed.text;
+      },
+      onFinalReply: (text, trace) => deliverReaction({
+        async react() { throw Object.assign(Error("SKIP_PRIVATE"), { code: 50013 }); },
+      }, emoji, true, text, trace),
+    });
+    assert.equal(answer, "笑死 😂");
+    const spans = await read(1);
+    const reactions = spans.filter(s => s.name === "discord.reaction");
+    assert.equal(reactions.length, 1);
+    const reaction = reactions[0]!;
+    assert.ok(spans.some(s => s.spanId === reaction.parentSpanId && s.traceId === reaction.traceId));
+    assert.equal(reaction.input?.emoji, full ? "😂" : undefined);
+    const result = reaction.output;
+    assert.ok(result && typeof result === "object");
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, "missing_permissions");
+    assert.equal(result.code, 50013);
+    assert.equal(result.fallback, true);
+    assert.equal(typeof result.ms, "number");
+  });
 }
 
 test("單一 Threads 分享先預讀一次，只發一次 Strata 請求並保留處理器追蹤", async t => {

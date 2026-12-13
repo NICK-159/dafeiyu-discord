@@ -18,7 +18,7 @@ import {
   normalizeVoiceLanguageTags,
   truncateToTokens,
 } from "./text.js";
-import { directTurns, type TurnInfo, type TurnRunner, type PendingTools, type ModelTrace } from "./turn-runner.js";
+import { directTurns, type StartReaction, type TurnPlan, type TurnInfo, type TurnRunner, type PendingTools, type ModelTrace } from "./turn-runner.js";
 import { collectTimings, type Timing } from "../threads-timing.js";
 import type { ToolRegistry } from "../tools/tools.js";
 import type { ImageInput } from "./vision.js";
@@ -268,6 +268,8 @@ export interface ReplyContext {
   userTurns?: readonly string[];
   /** 單次請求專用的原始回覆前處理（於寫入歷史與繁體轉換前執行，例如擷取 [react:...] 與 [followup:...]）。 */
   onRawReply?: (rawReply: string) => string;
+  /** 僅在最終回覆執行一次，串流預覽不觸發外部動作。 */
+  onFinalReply?: (text: string, startReaction?: StartReaction) => Promise<string>;
   /** 單次請求在繁體轉換後、剝除 [ja]/[en] 語音語系標記前呼叫（供多語 TTS 取得精準語系標記）。 */
   stream?: ReplyStream;
   onFormattedReply?: (formattedReply: string) => void;
@@ -563,7 +565,7 @@ export class ChatEngine implements Replier {
         }
       }
       const normalizeVoice = (text: string) => channelId.startsWith("voice:") ? normalizeVoiceLanguageTags(text) : text;
-      const finalize = (rawAnswer: string): string => {
+      const finalize: TurnPlan["finalize"] = (rawAnswer, startReaction) => {
         context?.stream?.signal.throwIfAborted();
         const afterContext = context?.onRawReply ? context.onRawReply(rawAnswer) : rawAnswer;
         const hookOpts = context?.skipLive2d ? { skipLive2d: true } : undefined;
@@ -575,7 +577,8 @@ export class ChatEngine implements Replier {
         const formatted = normalizeVoice(this.formatReply ? this.formatReply(safeText) : safeText);
         context?.onFormattedReply?.(formatted);
         // 語系標記與語氣標記只給語音合成用（經 onFormattedReply 交出去）；回傳值、歷史與逐字稿一律是剝除後的文字。
-        return stripSpeechEmotionTags(stripSpeechLanguageTags(formatted)).trim() || "……";
+        const text = stripSpeechEmotionTags(stripSpeechLanguageTags(formatted)).trim() || "……";
+        return context?.onFinalReply?.(text, startReaction) ?? text;
       };
       const { content: answer, sent, usage, toolsSent } = await this.completeTurn({
         source: channelId.startsWith("voice:") ? "voice" : "text",
@@ -669,7 +672,7 @@ export class ChatEngine implements Replier {
     info: TurnInfo,
     initialMessages: LlmMessage[],
     question: string,
-    finalize: (raw: string) => string,
+    finalize: TurnPlan["finalize"],
     tools?: ToolRegistry,
     stream?: ReplyStream,
   ): Promise<TurnResult> {

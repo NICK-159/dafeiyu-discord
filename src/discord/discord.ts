@@ -30,6 +30,7 @@ import {
   parseAndStripLivenessTags,
   splitBurstMessages,
 } from "./liveness.js";
+import { deliverReaction } from "./reaction.js";
 import { MemoryError } from "../memory/memory-errors.js";
 import type { MemoryStore } from "../memory/memory.js";
 import type { PlanRagFn } from "../memory/rag.js";
@@ -1432,9 +1433,7 @@ async function handleMessage(
       ...(voiceActiveNow ? { skipLive2d: true } : {}),
       onRawReply: (rawReply) => {
         const parsed = parseAndStripLivenessTags(rawReply);
-        if (parsed.reactionEmoji && livenessCfg?.reactionsEnabled) {
-          pendingReaction = parsed.reactionEmoji;
-        }
+        pendingReaction = parsed.reactionEmoji;
         if (parsed.mood && tracker && livenessCfg?.moodEnabled !== false) {
           tracker.setMood(message.channelId, parsed.mood);
         }
@@ -1443,6 +1442,9 @@ async function handleMessage(
         }
         return parsed.text;
       },
+      onFinalReply: async (text, trace) => pendingReaction
+        ? deliverReaction(message, pendingReaction, Boolean(livenessCfg?.reactionsEnabled), text, trace)
+        : text,
     });
     repliedOk = true;
     tracker?.recordInteraction(message.channelId);
@@ -1466,11 +1468,6 @@ async function handleMessage(
     }
   } finally {
     clearInterval(typingTimer);
-  }
-
-  // 若模型主動想點表情反應，順手對原訊息加上（靜默容錯不影響回覆）
-  if (repliedOk && pendingReaction) {
-    void message.react(pendingReaction).catch(() => undefined);
   }
 
   const sanitizedAnswer = sanitizeMentions(answer);
