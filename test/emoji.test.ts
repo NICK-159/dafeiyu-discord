@@ -38,8 +38,9 @@ test("動圖三幀在同一格，跳過下載失敗項目，編號與有效項�
 test("閒置才辨識、每批九格、跨啟動重用、分伺服器檢索、角色及刪除重驗", async t => {
   const db = new DatabaseSync(":memory:");
   let idle = false, runs = 0;
+  const logs: string[] = [];
   const image = await png();
-  const opts = { db, idle: () => idle, request: async () => new Response(new Uint8Array(image)),
+  const opts = { db, log: (line: string) => logs.push(line), idle: () => idle, request: async () => new Response(new Uint8Array(image)),
     client: { async complete() {
       runs++;
       return JSON.stringify(Array.from({ length: 9 }, (_, i) => ({
@@ -53,12 +54,18 @@ test("閒置才辨識、每批九格、跨啟動重用、分伺服器檢索、�
   const c = new EmojiCatalog(opts), next = new EmojiCatalog(opts);
   t.after(() => { c.close(); next.close(); db.close(); });
   c.sync("g", icons);
+  assert.match(logs.at(-1)!, /已就緒 0\/10.*剩餘 10/);
   assert.equal(await c.processBatch(), undefined);
+  await c.processBatch();
+  assert.equal(logs.filter(line => line.includes("等候聊天閒置")).length, 1);
   idle = true;
   assert.equal((await c.processBatch())?.results.length, 9);
+  assert.match(logs.at(-1)!, /已就緒 9\/10（90%）.*剩餘 1/);
   assert.equal((await c.processBatch())?.results.length, 1);
+  assert.match(logs.at(-1)!, /表情辨識完成.*10\/10（100%）.*本次新增 10.*剩餘 0/);
   c.close();
   next.sync("g", icons);
+  assert.match(logs.at(-1)!, /表情辨識完成.*沿用快取 10.*本次新增 0/);
   assert.equal(await next.processBatch(), undefined);
   assert.equal(runs, 2);
   const chosen = next.candidates(guild as unknown as Guild, "蛤");
@@ -111,6 +118,27 @@ test("啟動與 Gateway 更新同步，下載期間有對話就延後，刪除�
   assert.equal(db.prepare("SELECT emoji FROM discord_emoji_meanings").get()?.emoji, "2");
   gateway.emit(Events.GuildDelete, guild);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM discord_emoji_meanings").get()?.n, 0);
+});
+
+test("辨識失敗有明確原因與重試狀態，用盡次數不顯示完成", async t => {
+  const db = new DatabaseSync(":memory:");
+  const logs: string[] = [];
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const catalog = new EmojiCatalog({
+    db, idle: () => true, log: line => logs.push(line),
+    request: async () => new Response(null, { status: 404 }),
+    client: { async complete() { throw Error("不應呼叫"); } },
+  });
+  t.after(() => { catalog.close(); db.close(); });
+  catalog.sync("g", [icon(1)]);
+  await catalog.processBatch();
+  assert.match(logs.at(-1)!, /等待重試.*1 個待重試.*圖片下載失敗/);
+  for (const ms of [30000, 60000]) {
+    t.mock.timers.tick(ms);
+    await catalog.processBatch();
+  }
+  assert.match(logs.at(-1)!, /本輪結束，部分辨識失敗.*0\/1.*失敗 1/);
+  assert.ok(!logs.some(s => s.includes("辨識完成")));
 });
 
 test("自訂反應使用當前伺服器 ID，已不可用就略過", async () => {

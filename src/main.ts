@@ -575,7 +575,7 @@ async function main(): Promise<void> {
 
   const emojiCatalog = config.liveness.reactionsEnabled
     ? new (await import("./discord/emoji-catalog.js")).EmojiCatalog({
-        db, idle: () => engine.isIdle(), trace: botRuntime?.traceEmoji,
+        db, idle: () => engine.isIdle(), trace: botRuntime?.traceEmoji, log: line => console.log(line),
         client: config.vision.enabled ? new ChatCompletionsClient({
           ...createAuxiliaryLlmConfig(config.llm), temperature: 0, maxOutputTokens: 650, timeoutMs: 20000,
         }, pool.fetchImpl, usageLogger("表情辨識")) : undefined,

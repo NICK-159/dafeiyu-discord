@@ -15,6 +15,7 @@ type Options = {
   idle: () => boolean;
   trace?: TraceEmoji;
   request?: typeof fetch;
+  log?: (line: string) => void;
 };
 
 function usable(guild: Guild, emoji: GuildEmoji) {
@@ -35,6 +36,8 @@ export class EmojiCatalog {
   private readonly guilds = new Map<string, Map<string, Item>>();
   private timer?: NodeJS.Timeout;
   private busy = false;
+  private loading = false;
+  private lastLine = "";
   private closed = false;
   constructor(private readonly options: Options) {
     options.db.exec(`CREATE TABLE IF NOT EXISTS discord_emoji_meanings (
@@ -59,10 +62,10 @@ export class EmojiCatalog {
       const item = next.get(String(row.emoji));
       if (!item || Number(item.animated) !== row.animated) {
         db.prepare("DELETE FROM discord_emoji_meanings WHERE guild=? AND emoji=?").run(id, row.emoji!);
-      } else item.meaning = { index: 0, description: String(row.description), tags: String(row.tags).split(" ") };
+      } else item.meaning ??= { index: 0, description: String(row.description), tags: String(row.tags).split(" ") };
     }
     this.guilds.set(id, next);
-    this.schedule();
+    if (!this.loading && this.progress()) this.schedule();
   }
 
   connect(client: Client<true>) {
@@ -70,12 +73,16 @@ export class EmojiCatalog {
       if (!guild.available) return;
       this.sync(guild.id, guild.emojis.cache.map(e => ({ id: e.id, name: e.name ?? "", animated: !!e.animated })));
     };
-    client.guilds.cache.forEach(sync);
+    this.loading = true;
+    try { client.guilds.cache.forEach(sync); }
+    finally { this.loading = false; }
+    if (this.progress()) this.schedule();
     client.on(Events.GuildCreate, sync);
     client.on(Events.GuildAvailable, sync);
     client.on(Events.GuildDelete, g => {
       if (this.closed) return;
       this.guilds.delete(g.id);
+      this.progress();
       this.options.db.prepare("DELETE FROM discord_emoji_meanings WHERE guild=?").run(g.id);
     });
     const changed = (emoji: GuildEmoji) => sync(emoji.guild);
@@ -120,12 +127,43 @@ export class EmojiCatalog {
     };
   }
 
+  // 依目前目錄與已寫入的結果統計，重試、刪除或在辨識期間新增都不會重複計數。
+  private progress(waiting = false, reason?: string) {
+    if (this.closed) return false;
+    let total = 0, cached = 0, fresh = 0, retry = 0, failed = 0;
+    for (const items of this.guilds.values()) for (const item of items.values()) {
+      total++;
+      if (item.meaning) {
+        if (item.meaning.index === 0) cached++;
+        else fresh++;
+      } else if (item.failures >= 3) failed++;
+      else if (item.failures) retry++;
+    }
+    const done = cached + fresh;
+    const remaining = total - done - failed;
+    const state = !total ? "沒有自訂表情" : done === total ? "表情辨識完成"
+      : !this.options.client ? "視覺辨識未啟用" : !remaining ? "本輪結束，部分辨識失敗"
+      : waiting ? "等候聊天閒置" : remaining === retry ? "等待重試" : "表情辨識進度";
+    const detail = reason && reason !== "busy" ? {
+      download: "圖片下載失敗", vision: "視覺推論失敗", invalid_result: "辨識結果不完整", internal: "批次異常",
+    }[reason] : undefined;
+    const line = [
+      "[emoji] " + state, this.guilds.size + " 個伺服器",
+      total && `已就緒 ${done}/${total}（${Math.floor(done * 100 / total)}%）`,
+      total && `沿用快取 ${cached}｜本次新增 ${fresh}｜剩餘 ${remaining}`,
+      retry && `含 ${retry} 個待重試`, failed && `失敗 ${failed}`, detail,
+    ].filter(Boolean).join("｜");
+    if (line !== this.lastLine) this.options.log?.(line);
+    this.lastLine = line;
+    return remaining > 0 && !!this.options.client;
+  }
+
   private schedule() {
     if (this.closed || this.timer || this.busy || !this.options.client) return;
     this.timer = setTimeout(async () => {
       this.timer = undefined;
       try { await this.processBatch(); }
-      catch { console.warn("[emoji] 表情批次未完成，稍後重試"); }
+      catch { /* 批次異常已由進度摘要記錄，避免輸出原始錯誤。 */ }
       if ([...this.guilds.values()].some(g => [...g.values()].some(i => !i.meaning && i.failures < 3))) this.schedule();
     }, 5000);
     this.timer.unref();
@@ -133,7 +171,8 @@ export class EmojiCatalog {
 
   async processBatch() {
     const { client, idle, request, db, trace } = this.options;
-    if (!client || this.closed || this.busy || !idle()) return;
+    if (!client || this.closed || this.busy) return;
+    if (!idle()) { this.progress(true); return; }
     for (const [guildId, items] of this.guilds) {
       const batch = [...items.values()].filter(i => !i.meaning && i.failures < 3 && i.retryAt <= Date.now()).slice(0, 9);
       if (!batch.length) continue;
@@ -162,13 +201,17 @@ export class EmojiCatalog {
         return { status: results.length ? "partial" : "failed", results,
           reason: results.length < sheet.included.length ? "invalid_result" : "download" };
       };
+      let reason: string | undefined = "internal";
       try {
-        return await (trace ? trace(batch.length, work) : work(() => {}));
+        const report = await (trace ? trace(batch.length, work) : work(() => {}));
+        reason = report.reason;
+        return report;
       } finally {
         this.busy = false;
         if (!deferred) for (const item of batch) if (!item.meaning) {
           item.retryAt = Date.now() + 30_000 * ++item.failures;
         }
+        this.progress(deferred, reason);
       }
     }
   }
