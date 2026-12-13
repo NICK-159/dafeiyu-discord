@@ -13,7 +13,7 @@ type Media = PhotoMedia & {
   user?: { username?: string };
   caption?: { text?: string };
   taken_at?: number;
-  text_post_app_info?: { reply_to_post_id?: string; direct_reply_count?: number; self_thread?: { posts?: { edges?: { node?: Media }[] } } };
+  text_post_app_info?: { linked_inline_media?: Media; reply_to_post_id?: string; direct_reply_count?: number; self_thread?: { posts?: { edges?: { node?: Media }[] } } };
 };
 
 class Posts extends Map<string, Media> {
@@ -124,8 +124,11 @@ export async function readPublicPost(author: string, code: string, preview: bool
           if (m.code !== code) return;
           root = m;
           if (preview && !onlyRoot) album ??= downloadAlbum(m, request);
-          if (!preview || frames || !Array.isArray(m.video_versions)) return;
-          const urls = m.video_versions.filter(v => typeof v?.url === "string")
+          if (!preview || onlyRoot || frames) return;
+          // 只取原文及它直接嵌入的媒體，不掃描留言、推薦貼文或外部連結。
+          const versions = [m, m.text_post_app_info?.linked_inline_media]
+            .flatMap(item => Array.isArray(item?.video_versions) ? item.video_versions : []);
+          const urls = versions.filter(v => typeof v?.url === "string")
             .sort((a, b) => (a.width ?? 0) - (b.width ?? 0)).map(v => v.url!);
           if (urls.length) frames = render(urls).catch(() => undefined);
         });

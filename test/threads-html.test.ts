@@ -80,3 +80,24 @@ test("原生讀取拒絕任意路徑及轉址，不把摘要頁誤認為完整�
     request: async () => new Response("<title>test</title>", { headers: { "Content-Type": "text/html" } }),
   }), []);
 });
+
+test("原文直接嵌入的影片可抽格，不取留言影片，也不在純文字模式下載", async () => {
+  const clip = "https://a.fbcdn.net/inline.mp4";
+  const html = '<script type="application/json">' + JSON.stringify([
+    { pk: "1", code: "root", user: { username: "a" }, caption: { text: "甜點" },
+      media_type: 19, video_versions: null, text_post_app_info: { direct_reply_count: 1,
+        linked_inline_media: { media_type: 2, video_versions: [{ url: clip }] } } },
+    { pk: "2", code: "reply", user: { username: "b" }, caption: { text: "留言" },
+      video_versions: [{ url: "https://a.fbcdn.net/other.mp4" }], text_post_app_info: { reply_to_post_id: "1" } },
+  ]) + "</script>";
+  for (const preview of [true, false]) {
+    const calls: string[][] = [];
+    const rows = await readPublicPost("a", "root", preview, {
+      request: async () => new Response(html, { headers: { "Content-Type": "text/html" } }),
+      render: async urls => { calls.push(urls); return "jpeg"; },
+    });
+    assert.deepEqual(calls, preview ? [[clip]] : []);
+    assert.equal("storyboard" in rows[0]!, preview);
+    assert.equal(rows[1]?.text, "留言");
+  }
+});
