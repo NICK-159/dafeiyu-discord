@@ -10,7 +10,7 @@ export type PhotoMedia = {
   carousel_media?: PhotoMedia[];
 };
 export type Photo = { index: number; dataUrl: string };
-export type Album = { total: number; photos: Photo[] };
+export type Album = { total: number; photos: Photo[]; storyboardUrl?: string };
 
 function select(media: PhotoMedia, target: number) {
   const list = media.image_versions2?.candidates;

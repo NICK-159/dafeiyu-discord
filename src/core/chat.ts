@@ -1,4 +1,4 @@
-import { albumPrompt } from "../tools/threads-reader.js";
+import { prepareAlbum } from "../tools/threads-reader.js";
 import type { Album } from "../threads-images.js";
 import { DEFAULT_BUDGET_PERCENTAGES, type BudgetPercentages } from "../config.js";
 import {
@@ -697,12 +697,10 @@ export class ChatEngine implements Replier {
       );
       if (album) {
         const remaining = this.promptBudget - messages.reduce((sum, m) => sum + estimateLlmMessageTokens(m), 0) - 180;
-        // 多圖由 Reader 優先選取 320px 縮圖，另留空間給圖片說明。
-        const reserve = album.total > 4 ? 512 : IMAGE_RESERVE_TOKENS_PER_IMAGE;
-        const photos = album.photos.slice(0, Math.max(0, Math.floor(remaining / reserve)));
+        const { text, urls } = prepareAlbum(album, remaining, IMAGE_RESERVE_TOKENS_PER_IMAGE);
         messages.push({ role: "user", content: [
-          { type: "text", text: albumPrompt(album, photos.length) },
-          ...photos.map(p => ({ type: "image_url" as const, image_url: { url: p.dataUrl } })),
+          { type: "text", text },
+          ...urls.map(url => ({ type: "image_url" as const, image_url: { url } })),
         ] });
       }
       prepared = true;

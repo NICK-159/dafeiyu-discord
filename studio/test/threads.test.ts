@@ -18,7 +18,7 @@ test("Mastra 依當輪訊息載入原生技能和工具，串流和一般對話�
     async (url) => {
       requests.push(String(url));
       return Response.json({ data: [{ text: "fixture", ...(String(url).endsWith("/preview") ?
-        { album: { total: 1, photos: [{ index: 1, dataUrl: "data:image/jpeg;base64,/9j/" }] } } : {}) }] });
+        { storyboard: "/9j/AAAA", album: { total: 1, photos: [{ index: 1, dataUrl: "data:image/jpeg;base64,/9j/" }] } } : {}) }] });
     },
   )!;
   const seen: boolean[] = [];
@@ -31,6 +31,8 @@ test("Mastra 依當輪訊息載入原生技能和工具，串流和一般對話�
       const names = body.tools?.map((t: any) => t.function.name) ?? [];
       if (JSON.stringify(body.messages).includes("/post/abc")) {
         assert.ok(JSON.stringify(body.messages).includes("fixture"));
+        assert.match(body.messages.at(-1).content[0].text, /影片六格抽樣.*無音訊/);
+        assert.equal(body.messages.at(-1).content[1].image_url.url, "data:image/jpeg;base64,/9j/AAAA");
         assert.equal(body.messages.at(-1).content.at(-1).image_url.url, "data:image/jpeg;base64,/9j/");
         assert.ok(!names.includes("threads"));
         previews++;

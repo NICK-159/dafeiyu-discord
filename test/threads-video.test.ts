@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseLookup } from "../src/threads-http.js";
 import { renderFrames, videoSource } from "../src/threads-video.js";
-import { readerTools } from "../src/tools/threads-reader.js";
+import { prepareAlbum, readerTools } from "../src/tools/threads-reader.js";
 import { resolveShare, threadsTool } from "../src/tools/threads-skill.js";
 
 const config = { url: "http://localhost", key: "test" };
@@ -35,7 +35,7 @@ test("限定公開影片 CDN 與預覽路徑，無效檔案不啟動解碼", asy
   assert.equal(parseLookup("/threads/posts/id/preview?url=x"), null);
 });
 
-test("模型只收到影格描述，辨識失敗仍保留貼文與留言", async () => {
+test("純文字工具只回傳影格描述，辨識失敗仍保留貼文與留言", async () => {
   const storyboard = "/9j/hidden";
   const request: typeof fetch = async url => {
     assert.equal(String(url), config.url + "/threads/posts/abc/preview");
@@ -53,4 +53,32 @@ test("模型只收到影格描述，辨識失敗仍保留貼文與留言", async
     assert.match(result, /留言甲/);
     assert.doesNotMatch(result, /hidden|private/);
   }
+});
+
+test("直接預讀和快取命中皆附六格圖，不呼叫額外視覺模型，預算不足時不宣稱有畫面", async () => {
+  let downloads = 0, calls = 0;
+  const readers = readerTools(config, async () => {
+    downloads++;
+    return Response.json({ data: [
+      { username: "a", text: "原文", storyboard: "/9j/AAAA" },
+      { username: "b", text: "留言乙" },
+    ] });
+  }, async () => { calls++; return "摘要"; });
+  const post = threadsTool(readers, "https://www.threads.com/@a/post/abc");
+  for (let i = 0; i < 2; i++) {
+    const received: string[] = [];
+    const text = await post.execute({action: "post", value: "abc"}, { refresh: false, receiveAlbum(album) {
+      const media = prepareAlbum(album, 768);
+      assert.match(media.text, /影片六格抽樣.*無音訊/);
+      received.push(...media.urls);
+      const skipped = prepareAlbum(album, 100);
+      assert.equal(skipped.urls.length, 0);
+      assert.doesNotMatch(skipped.text, /六格/);
+    } });
+    assert.deepEqual(received, ["data:image/jpeg;base64,/9j/AAAA"]);
+    assert.match(text, /原文.*留言乙/s);
+    assert.doesNotMatch(text, /AAAA|影片六格抽樣/);
+  }
+  assert.equal(downloads, 1);
+  assert.equal(calls, 0);
 });

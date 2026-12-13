@@ -8,7 +8,7 @@ import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
 import { describeFrames } from "../../src/tools/threads-vision.js";
 import type { Album } from "../../src/threads-images.js";
-import { albumPrompt, readerTools, type ReaderConfig } from "../../src/tools/threads-reader.js";
+import { prepareAlbum, readerTools, type ReaderConfig } from "../../src/tools/threads-reader.js";
 import type { ProcessInputArgs, ProcessLLMRequestArgs } from "@mastra/core/processors";
 import { truncateToTokens } from "../../src/core/text.js";
 import { directThreadsPost, threadsActions, threadsTool, wantsThreads } from "../../src/tools/threads-skill.js";
@@ -101,13 +101,14 @@ export function threadsIntegration(
       processLLMRequest({ prompt, state }: ProcessLLMRequestArgs) {
         if (typeof state.preview !== "string") return;
         const album = enabled.getStore()?.album;
-        const files = album?.photos.map(({ dataUrl }) => ({
+        const media = album && prepareAlbum(album);
+        const files = media?.urls.map(dataUrl => ({
           type: "file" as const, mediaType: dataUrl.slice(5, dataUrl.indexOf(";")),
           data: dataUrl.slice(dataUrl.indexOf(",") + 1),
         })) ?? [];
         return { prompt: [...prompt, { role: "user" as const, content: [
           { type: "text" as const, text: "【外部貼文資料】\n" + state.preview +
-            (album ? "\n" + albumPrompt(album, files.length) : "") },
+            (media ? "\n" + media.text : "") },
           ...files,
         ] }] };
       },
