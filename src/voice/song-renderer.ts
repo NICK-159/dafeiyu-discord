@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { SongWorker } from "./song-worker.js";
 import { SongEstimate, SongTimings, type SongProgress } from "./song-eta.js";
 import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
@@ -10,6 +11,7 @@ import { fileURLToPath } from "node:url";
 type LocalSong = { title: string; aliases?: string[]; file: string; language?: "ja" | "en" | "zh" };
 export type Song = LocalSong | { title: string; videoId: string };
 export interface SongRenderer {
+  close?(): void;
   local(title: string): Song | undefined;
   find(title: string, signal: AbortSignal): Promise<Song | undefined>;
   render(song: Song, signal: AbortSignal, progress?: SongProgress): Promise<Buffer>;
@@ -25,6 +27,8 @@ interface Settings {
   rvcIndex: string;
   songs: LocalSong[];
   youtube?: boolean;
+  residentBatch?: boolean;
+  raiseLowPhrases?: boolean;
 }
 
 const worker = fileURLToPath(new URL("../../scripts/singing/giant_rvc.py", import.meta.url));
@@ -59,6 +63,8 @@ const key = (name: string) => name.normalize("NFKC").toLowerCase().replace(/[\s\
 
 // 子程序的其他輸出可能含路徑或第三方訊息，僅接受這幾個固定的進度事件。
 export function workerProgress(line: string): string | undefined {
+  if (line === "DFY:octave") return "④ 低音樂句升八度，RVC C 換聲中";
+  if (line === "DFY:single") return "② 顯存不足，本首改用單段分軌";
   if (line === "DFY:activity") return "③ 偵測人聲活動";
   if (line === "DFY:convert") return "④ RVC C 合併主唱與和聲換聲";
   if (line === "DFY:mix") return "⑤ 混合伴奏與歌聲";
@@ -69,16 +75,20 @@ export function workerProgress(line: string): string | undefined {
   return "② Giant 三軌分離 " + Math.floor(100 * done / total) + "%（" + done + "/" + total + " 段）";
 }
 
+function workerEnv(): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, USERPROFILE: process.env.USERPROFILE,
+    APPDATA: process.env.APPDATA, LOCALAPPDATA: process.env.LOCALAPPDATA, HOME: process.env.HOME,
+    TEMP: process.env.TEMP, TMP: process.env.TMP, CUDA_VISIBLE_DEVICES: process.env.CUDA_VISIBLE_DEVICES,
+    PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1", HF_HUB_OFFLINE: "1",
+  };
+}
+
 function run(program: string, args: string[], signal: AbortSignal, timeout: number, progress?: (line: string) => void): Promise<string> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const child = execFile(program, args, { signal, windowsHide: true, timeout, maxBuffer: 1024 * 1024, encoding: "utf8",
-      env: {
-        PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, USERPROFILE: process.env.USERPROFILE,
-        APPDATA: process.env.APPDATA, LOCALAPPDATA: process.env.LOCALAPPDATA, HOME: process.env.HOME,
-        TEMP: process.env.TEMP, TMP: process.env.TMP, CUDA_VISIBLE_DEVICES: process.env.CUDA_VISIBLE_DEVICES,
-        PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1", HF_HUB_OFFLINE: "1",
-      },
+      env: workerEnv(),
     }, (error, stdout) => {
       if (error) reject(new Error("唱歌子程序失敗或已中止"));
       else resolve(stdout);
@@ -112,13 +122,17 @@ function decodeMix(wav: Buffer): Buffer {
 
 export class GiantRvcRenderer implements SongRenderer {
   private busy = false;
+  private pair?: { giant: SongWorker; rvc: SongWorker };
+  private readonly shutdown = new AbortController();
   private readonly cache: string;
   private readonly settings: Settings;
 
   constructor(private readonly config: string) {
     this.cache = path.join(path.dirname(config), "cache");
     const cfg: Settings = JSON.parse(readFileSync(config, "utf8").replace(/^\uFEFF/, ""));
-    if (!Array.isArray(cfg.songs) || !Array.isArray(cfg.giantImports) ||
+    if ((cfg.residentBatch !== undefined && typeof cfg.residentBatch !== "boolean") ||
+        (cfg.raiseLowPhrases !== undefined && typeof cfg.raiseLowPhrases !== "boolean") ||
+        !Array.isArray(cfg.songs) || !Array.isArray(cfg.giantImports) ||
         cfg.songs.some(s => typeof s.title !== "string" || !s.title.trim() ||
           (s.aliases !== undefined && (!Array.isArray(s.aliases) || s.aliases.some(a => typeof a !== "string")))) ||
         ![cfg.giantPython, cfg.giantYaml, cfg.giantWeights, cfg.rvcPython, cfg.rvcRoot, cfg.rvcIndex,
@@ -126,6 +140,37 @@ export class GiantRvcRenderer implements SongRenderer {
       throw new Error("唱歌設定需要完整路徑");
     }
     this.settings = cfg;
+  }
+
+  private release(): void {
+    const pair = this.pair;
+    this.pair = undefined;
+    pair?.giant.close();
+    pair?.rvc.close();
+  }
+
+  close(): void {
+    this.shutdown.abort();
+    this.release();
+  }
+
+  private async startPair(signal: AbortSignal) {
+    signal.throwIfAborted();
+    const env = workerEnv();
+    const config = path.resolve(this.config);
+    const release = () => this.release();
+    const giant = new SongWorker(this.settings.giantPython, [worker, "giant", config], env, release);
+    try {
+      const rvc = new SongWorker(this.settings.rvcPython, [worker, "rvc", config], env, release);
+      const pair = { giant, rvc };
+      this.pair = pair;
+      await Promise.all([giant.ready(signal), rvc.ready(signal)]);
+      return pair;
+    } catch (error) {
+      giant.close();
+      this.release();
+      throw error;
+    }
   }
 
   local(title: string): Song | undefined {
@@ -158,6 +203,8 @@ export class GiantRvcRenderer implements SongRenderer {
       ...["weights/dfyUV100.pth", "hubert_base/pytorch_model.bin", "rmvpe/rmvpe.pt"].map(f => path.join(cfg.rvcRoot, "assets", f))];
     if ("file" in song) files.push(song.file);
     const hash = createHash("sha256").update("giant-rvc-c-v1").update("videoId" in song ? song.videoId : "local");
+    hash.update(cfg.residentBatch === false ? "single" : "batch2");
+    hash.update(cfg.raiseLowPhrases === false ? "original" : "low-octave-v1");
     for (const file of files) {
       const info = await stat(file);
       hash.update(JSON.stringify([file, info.size, info.mtimeMs]));
@@ -169,6 +216,7 @@ export class GiantRvcRenderer implements SongRenderer {
 
   async render(song: Song, signal: AbortSignal, progress?: SongProgress): Promise<Buffer> {
     if (this.busy) throw new Error("正在處理其他歌曲");
+    signal = AbortSignal.any([signal, this.shutdown.signal]);
     this.busy = true;
     try {
       signal.throwIfAborted();
@@ -197,11 +245,17 @@ export class GiantRvcRenderer implements SongRenderer {
           path.join(job, "input.wav")], signal, 60000);
         // 上一步固定輸出 48 kHz 雙聲道 float32，WAV 標頭不足一毫秒。
         const seconds = (await stat(path.join(job, "input.wav"))).size / (48000 * 2 * 4);
+        const resident = this.settings.residentBatch !== false;
         const estimate = new SongEstimate(this.timings, seconds);
+        if (resident && !this.pair) progress?.("② 載入 Giant 和 RVC C 常駐模型", estimate.initial());
+        const pair = resident ? this.pair ?? await this.startPair(signal) : undefined;
         for (const [python, stage] of [[this.settings.giantPython, "giant"], [this.settings.rvcPython, "rvc"]] as const) {
           let readyAt = stage === "giant" ? estimate.initial() : estimate.beginRvc();
-          progress?.(stage === "giant" ? "② 載入 Giant 分軌模型" : "③ 載入 RVC C 和音高模型", readyAt);
-          await run(python, [worker, stage, this.config, job], signal, 600000, line => {
+          const label = stage === "giant"
+            ? (pair ? "② Giant 雙段批次分軌" : "② 載入 Giant 分軌模型")
+            : (pair ? "③ RVC C 準備偵測人聲" : "③ 載入 RVC C 和音高模型");
+          progress?.(label, readyAt);
+          const report = (line: string) => {
             const label = workerProgress(line);
             if (!label) return;
             if (line.startsWith("DFY:split:")) {
@@ -210,7 +264,9 @@ export class GiantRvcRenderer implements SongRenderer {
             }
             if (line === "DFY:mix") readyAt = Date.now() + 3000;
             progress?.(label, readyAt);
-          });
+          };
+          if (pair) await pair[stage].run(path.resolve(job), signal, report);
+          else await run(python, [worker, stage, this.config, job], signal, 600000, report);
         }
         const mix = path.join(job, "mix.wav");
         const pcm = decodeMix(await readFile(mix, { signal }));

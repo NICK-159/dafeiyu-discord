@@ -398,6 +398,7 @@ async function main(): Promise<void> {
 
   let voiceChat: import("./voice/voice-chat.js").VoiceChatPipeline | null = null;
   let ttsProvider: import("./voice/tts.js").TtsProvider | null = null;
+  let singing: ReturnType<typeof loadSongRenderer>;
   if (voice) {
     const [{ createAsrProvider }, { createTtsProvider }, { VoiceChatPipeline }] = await Promise.all([
       import("./voice/asr.js"),
@@ -418,7 +419,7 @@ async function main(): Promise<void> {
         );
       });
     }
-    const singing = loadSongRenderer(config.voice.singingConfig);
+    singing = loadSongRenderer(config.voice.singingConfig);
     if (asr || tts || singing) {
       voiceChat = new VoiceChatPipeline({
         workingMemory, memoryChannels: discordConfig.memoryChannels,
@@ -650,6 +651,7 @@ async function main(): Promise<void> {
     activityHub?.dispose();
     vts?.close();
     voice?.destroyAll();
+    singing?.close?.();
     void ttsProvider?.close?.();
     autoMemory?.stop();
     trends?.close();
@@ -671,6 +673,7 @@ async function main(): Promise<void> {
     const activityCleanup = activityServer ? activityServer.stop().catch(() => undefined) : Promise.resolve();
     activityHub?.dispose();
     voice?.destroyAll();
+    singing?.close?.();
     autoMemory?.stop();
     const ttsCleanup = ttsProvider?.close ? ttsProvider.close().catch(() => undefined) : Promise.resolve();
     const vtsCleanup = vts ? vts.shutdown().catch(() => vts.close()) : Promise.resolve();

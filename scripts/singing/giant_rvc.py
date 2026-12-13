@@ -1,4 +1,5 @@
-"""方案③。兩階段分開執行，讓 Giant 在 RVC 載入前釋放顯存。"""
+"""方案③合軌換聲。支援單次推論和 B 方案的兩個常駐程序。"""
+import gc
 import json
 import os
 from pathlib import Path
@@ -13,18 +14,11 @@ import torch
 RATE = 48000
 
 
-def separate(cfg, job):
+def load_giant(cfg):
     sys.path[:0] = cfg["giantImports"]
     import yaml
-    from scipy.signal import resample_poly
     from models.bs_roformer.bs_roformer import BSRoformer
 
-    audio, sr = sf.read(job / "input.wav", dtype="float32", always_2d=True)
-    if sr != RATE or audio.shape[1] != 2 or not RATE <= len(audio) <= 360 * RATE:
-        raise ValueError("unsupported audio")
-    (job / "frames").write_text(str(len(audio)))
-    mix = resample_poly(audio, 147, 160)
-    del audio
     params = yaml.safe_load(Path(cfg["giantYaml"]).read_text(encoding="utf8").replace("!!python/tuple", ""))
     opts = params["model"]
     for key in ("freqs_per_bands", "multi_stft_resolutions_window_sizes"):
@@ -37,6 +31,18 @@ def separate(cfg, job):
     net.eval().cuda()
     chunk = params["audio"]["chunk_size"]
     step = chunk // params["inference"]["num_overlap"]
+    return net, chunk, step
+
+
+def separate(job, net, chunk, step, batch_size):
+    from scipy.signal import resample_poly
+
+    audio, sr = sf.read(job / "input.wav", dtype="float32", always_2d=True)
+    if sr != RATE or audio.shape[1] != 2 or not RATE <= len(audio) <= 360 * RATE:
+        raise ValueError("unsupported audio")
+    (job / "frames").write_text(str(len(audio)))
+    mix = resample_poly(audio, 147, 160)
+    del audio
     pad = chunk - step
     n = len(mix)
     x = np.pad(mix.T, ((0, 0), (pad, chunk)), mode="reflect")
@@ -46,13 +52,28 @@ def separate(cfg, job):
     weight = np.zeros(x.shape[1], "f")
     with torch.inference_mode():
         blocks = range(0, pad + n, step)
-        for done, start in enumerate(blocks, 1):
+        done = 0
+        while done < len(blocks):
             if not job.exists():
                 raise InterruptedError()
-            block = slice(start, start + chunk)
-            stems = net(torch.from_numpy(x[:, block].copy()).cuda()[None])[0].float().cpu().numpy()
-            out[:, :, block] += stems * window
-            weight[block] += window
+            starts = blocks[done:done + batch_size]
+            inputs = np.stack([x[:, start:start + chunk] for start in starts])
+            try:
+                result = net(torch.from_numpy(inputs).cuda()).float().cpu().numpy()
+            except torch.cuda.OutOfMemoryError:
+                if len(starts) == 1:
+                    raise
+                batch_size = 1
+                print("DFY:single", flush=True)
+                result = None
+            if result is None:
+                torch.cuda.empty_cache()
+                continue
+            for start, stems in zip(starts, result, strict=True):
+                block = slice(start, start + chunk)
+                out[:, :, block] += stems * window
+                weight[block] += window
+            done += len(starts)
             print(f"DFY:split:{done}:{len(blocks)}", flush=True)
     out = out[:, :, pad:pad + n]
     out /= weight[pad:pad + n]
@@ -92,10 +113,34 @@ def activity(model, vocals, music):
     return gaussian_filter1d(maximum_filter1d(core.astype(float), 81, origin=6), 5)
 
 
-def convert(cfg, job):
-    import soxr
-    from scipy.ndimage import gaussian_filter1d
+def raise_low_phrases(f0, pad_frames):
+    """以 10 ms 為單位，只在連續無音高區間劃分樂句，保留原有轉音與無聲幀。"""
+    end = len(f0) - pad_frames if pad_frames else len(f0)
+    core = f0[pad_frames:end]
+    voiced = np.flatnonzero(core > 0)
+    if not len(voiced):
+        return
+    # 至少 200 ms 無音高才容許換八度。短暫斷音沿用同一個八度。
+    breaks = np.flatnonzero(np.diff(voiced) > 20) + 1
+    raised = False
+    for phrase in np.split(voiced, breaks):
+        if len(phrase) < 35:
+            continue
+        notes = core[phrase]
+        median, high = np.percentile(notes, [50, 95])
+        if median <= 165 and high <= 265 and np.mean(notes < 150) >= .3:
+            core[phrase] *= 2
+            raised = True
+    if raised:
+        # RVC 在頭尾加上鏡射音訊，保持邊界的音高與實際樂句一致。
+        if pad_frames:
+            mirrored = np.pad(core, pad_frames, mode="reflect")
+            f0[:pad_frames] = mirrored[:pad_frames]
+            f0[end:] = mirrored[end:]
+        print("DFY:octave", flush=True)
 
+
+def load_rvc(cfg):
     repo = Path(cfg["rvcRoot"])
     os.chdir(repo)
     sys.path.insert(0, str(repo))
@@ -114,12 +159,21 @@ def convert(cfg, job):
     def unvoiced_f0(x, p_len, f0_up_key, f0_method):
         # C 訓練時無聲區的連續 F0 為零，不跨空白補音高。粗音高仍依 RVC 的 50–1100 Hz 編碼。
         f0 = model.infer_from_audio(x, thred=.03)
+        if cfg.get("raiseLowPhrases", True):
+            raise_low_phrases(f0, vc.pipeline.t_pad // vc.pipeline.window)
         lo, hi = 1127 * np.log(1 + np.array([50, 1100]) / 700)
         mel = 1127 * np.log(1 + f0 / 700)
         bins = np.clip(1 + (mel - lo) * 254 / (hi - lo), 1, 255)
         return np.rint(bins).astype(np.int32), f0
 
     vc.pipeline.get_f0 = unvoiced_f0
+    return vc, model
+
+
+def convert(cfg, job, vc, model):
+    import soxr
+    from scipy.ndimage import gaussian_filter1d
+
     n = int((job / "frames").read_text())
 
     def fit(x, rate=44100):
@@ -167,8 +221,53 @@ def convert(cfg, job):
     sf.write(job / "mix.wav", mix, RATE, subtype="PCM_16")
 
 
-if __name__ == "__main__":
+def serve(infer):
+    from queue import Queue
+    from threading import Thread
+
+    # 即使 Windows venv 啟動器先退出，父程序關閉管線也必須釋放 GPU。
+    requests = Queue()
+
+    def receive():
+        try:
+            for line in sys.stdin:
+                requests.put(json.loads(line))
+        finally:
+            os._exit(0)
+
+    Thread(target=receive, daemon=True).start()
+    print("DFY:ready", flush=True)
+    while True:
+        job = Path(requests.get())
+        if not job.is_absolute() or not job.name.startswith("render-"):
+            raise ValueError("invalid job")
+        infer(job)
+        gc.collect()
+        torch.cuda.empty_cache()
+        print("DFY:done", flush=True)
+
+
+def main():
     stage, config_path, folder = sys.argv[1:]
     torch.set_num_threads(4)
     settings = json.loads(Path(config_path).read_text(encoding="utf-8-sig"))
-    {"giant": separate, "rvc": convert}[stage](settings, Path(folder).resolve())
+    resident = folder == "--resident"
+    job = None if resident else Path(folder).resolve()
+    if stage == "giant":
+        context = load_giant(settings)
+        def infer(path):
+            separate(path, *context, batch_size=2 if resident else 1)
+    elif stage == "rvc":
+        context = load_rvc(settings)
+        def infer(path):
+            convert(settings, path, *context)
+    else:
+        raise ValueError("invalid stage")
+    if resident:
+        serve(infer)
+    else:
+        infer(job)
+
+
+if __name__ == "__main__":
+    main()
