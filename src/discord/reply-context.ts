@@ -139,7 +139,7 @@ export async function buildTextReplyContext(
 
   if (sources.workingMemory && guildId) {
     try {
-      const profile = await sources.workingMemory.view({ guildId, userId: authorId });
+      const profile = await sources.workingMemory.view({ guildId, userId: authorId }, channelId);
       personalFacts = workingFacts(personalFacts, profile);
       if (isMemoryChannel && sources.workingMemory.relations) {
         for (const fact of sources.workingMemory.relations({guildId,userId:authorId},channelId)) {

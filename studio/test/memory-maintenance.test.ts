@@ -15,7 +15,8 @@ import { replayProgressLog, processedMessages } from "../src/profile/replay.ts";
 import { replayArchive, verifyChannels } from "../memory-replay.ts";
 import { WorkingProfiles } from "../src/profile/working.ts";
 import { configureProfiles } from "../src/profile/views.ts";
-import { declaredInteraction, InteractionHistory } from "../src/profile/interaction.ts";
+import { collectSamples,planStyle } from "../src/profile/style.ts";
+import { declaredInteraction } from "../src/profile/interaction.ts";
 import { isField } from "../src/profile/schema.ts";
 import type { ChatCompleter } from "../../src/core/llm.js";
 
@@ -105,7 +106,7 @@ test("歷史補讀分開處理個人慣用語、梗與回覆偏好，既有進�
   const phrase="又到了摸魚任務（1/1）";
   archive.upsertMany([msg(1,phrase),msg(2,phrase),msg(3,phrase),msg(4,"嗨 XD"),msg(5,"XD"),
     msg(6,"啊XD"),msg(7,"XDDD"),msg(8,"XD"),msg(9,"以後跟我聊天直接講重點"),
-    msg(10,"我們的梗是「水底放假」"),msg(11,"以後講話不要太正式"),msg(12,"我電腦16G")].reverse());
+    msg(10,"我們的梗是「水底放假」"),msg(11,"以後講話不要太正式"),msg(12,"我電腦16G"),msg(13,"吃飯囉"),msg(14,"睡了")].reverse());
   db.exec("CREATE TABLE working_memory_processed(channel_id TEXT,message_id TEXT,PRIMARY KEY(channel_id,message_id)) WITHOUT ROWID");
   db.prepare("INSERT INTO working_memory_processed VALUES(?,?)").run(channel,id(9));
   const store=await openProfileStore(root,db);
@@ -113,21 +114,24 @@ test("歷史補讀分開處理個人慣用語、梗與回覆偏好，既有進�
   const profiles=new WorkingProfiles(store,{async complete(messages){
     const input=JSON.parse(String(messages[1]!.content));
     if (input.chat && !input.candidates) return "[]";
-    assert.ok(input.candidates);
     calls++;
+    if (input.styles) return JSON.stringify({styles:[input.styles.find((s:{term:string})=>s.term==="XD").id],jokes:[0]});
+    if (!input.text) return '{"accept":[0]}';
+    assert.ok(input.candidates);
     return JSON.stringify({accept:input.text.includes("太正式")?[]:[0]});
   }},()=>now,"discord");
   try {
     const run=()=>replayArchive(db,channels,bot,{profiles,guilds});
     const first=await run();
     const state=await profiles.read(account);
-    assert.equal(first.saved,4);
-    assert.equal(calls,4);
-    assert.deepEqual(state.profile.專屬玩笑?.map(x=>x.value),[phrase,"水底放假"]);
+    assert.equal(first.saved,2);
+    assert.equal(calls,5);
+    assert.equal(state.profile.專屬玩笑?.[0]?.value,"水底放假");
+    assert.match(state.profile.專屬玩笑?.[1]?.value??"",/摸魚任務/);
     assert.deepEqual(state.profile.聊天風格?.map(x=>x.value),["以後跟我聊天直接講重點"]);
-    assert.deepEqual(state.profile.說話習慣?.map(x=>x.value),["本人常用「XD」"]);
+    assert.match(state.profile.說話習慣?.[0]?.value??"",/曾用「XD」/);
     assert.equal((await run()).processed,0);
-    assert.equal(calls,4);
+    assert.equal(calls,5);
     await profiles.turn(account,{id:id(17),text:"忘記 專屬玩笑",at:now-4*day});
     archive.upsertMany([msg(18,phrase)]);
     await run();
@@ -136,15 +140,13 @@ test("歷史補讀分開處理個人慣用語、梗與回覆偏好，既有進�
 });
 
 test("同一天洗頻、換人、跨頻道、敏感訊息和單次抱怨不算個人習慣",()=>{
-  const h=new InteractionHistory();
   const day=86400000;
-  for(let i=1;i<=8;i++) {
-    h.add("ch:A","又是同一句玩笑",day+i,i,id(i),false);
-    h.add("ch:"+i,"別人的玩笑話",day*i,i,id(i),false);
-    h.add(i+":A","不同頻道不能合併",day*i,i,id(i),false);
-    h.add("ch:A","密碼是不可記錄的 XD",day*i,i,id(i),false);
-  }
-  assert.deepEqual([...h.results(9*day)],[]);
+  const rows=Array.from({length:12},(_,i)=>[
+    {userId,at:day+i,id:id(i),text:"又是同一句玩笑"},
+    {userId:id(i+30),at:day*i,id:id(i+30),text:"別人的玩笑話"},
+    {userId,at:day*i,id:id(i+60),text:"密碼是不可記錄的 XD"},
+  ]).flat();
+  assert.equal(planStyle(collectSamples(rows),userId,channel,{profile:{},history:[],pending:[],removed:[]},15*day,0),undefined);
   for(const text of ["我偏好用日文回覆","不要廢話","今天跟我說話直接一點","我朋友的口頭禪是測試","我們的梗是密碼123"]) {
     assert.equal(declaredInteraction(text,day),undefined);
   }

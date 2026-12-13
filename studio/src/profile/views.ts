@@ -26,7 +26,7 @@ export function installMemoryViews(db:DatabaseSync) {
   const evidence=`CREATE VIEW working_memory_evidence AS
     SELECT m.id AS 成員識別碼,${speaker} AS 發言者,f.key AS 依據類型,
       CASE v.value->>'$.source' WHEN 'manual' THEN '手動' ELSE '自動' END AS 寫入方式,
-      v.value->>'$.value' AS 內容, v.value->>'$.messageId' AS 訊息ID, ${content} AS 原始發言,
+      CAST(v.value->>'$.value' AS TEXT) AS 內容, v.value->>'$.messageId' AS 訊息ID, ${content} AS 原始發言,
       datetime((v.value->>'$.updatedAt')/1000,'unixepoch','+8 hours') AS 更新時間,
       datetime((v.value->>'$.expiresAt')/1000,'unixepoch','+8 hours') AS 到期時間,
       EXISTS(SELECT 1 FROM json_each(m.workingMemory,'$.summary.parts') p,json_each(p.value,'$.ids') i
@@ -38,7 +38,7 @@ export function installMemoryViews(db:DatabaseSync) {
     SELECT m.id AS 成員識別碼, ${speaker} AS 發言者,
       d.分類,d.欄位,d.欄位類型,
       CASE v.value->>'$.source' WHEN 'manual' THEN '手動' ELSE '自動' END AS 寫入方式,
-      v.value->>'$.value' AS 內容, ${content} AS 原始發言,
+      CAST(v.value->>'$.value' AS TEXT) AS 內容, ${content} AS 原始發言,
       datetime((v.value->>'$.updatedAt')/1000,'unixepoch','+8 hours') AS 更新時間,
       datetime((v.value->>'$.expiresAt')/1000,'unixepoch','+8 hours') AS 到期時間,
       'mastra_resources' AS 資料表
@@ -59,13 +59,30 @@ export function installMemoryViews(db:DatabaseSync) {
       datetime(l.updated_at/1000,'unixepoch','+8 hours'),datetime(NULLIF(l.expires_at,0)/1000,'unixepoch','+8 hours'),'facts'
       FROM facts l JOIN working_memory_fields d ON d.欄位=l.key
       WHERE l.expires_at=0 OR l.expires_at>unixepoch()*1000`:""}`;
+  const style=`CREATE VIEW working_memory_style_evidence AS
+    SELECT m.id AS 成員識別碼, ${speaker} AS 發言者,CAST(f.key AS TEXT) AS 欄位,
+      CAST(v.value->>'$.value' AS TEXT) AS 內容,v.value->>'$.observation.channel' AS 頻道ID,
+      CAST(v.value->>'$.observation.kind' AS TEXT) AS 類型,
+      date((v.value->>'$.observation.since')/1000,'unixepoch','+8 hours') AS 首次出現,
+      date((v.value->>'$.updatedAt')/1000,'unixepoch','+8 hours') AS 最後出現,
+      v.value->>'$.observation.days' AS 跨日天數,v.value->>'$.observation.hits' AS 出現則數,v.value->>'$.observation.total' AS 本人總則數,
+      v.value->>'$.observation.recent' AS 統計時近一年則數,
+      v.value->>'$.observation.matchedHits' AS 同日本人則數,v.value->>'$.observation.matchedTotal' AS 同日本人總數,
+      v.value->>'$.observation.peerHits' AS 同日他人則數,v.value->>'$.observation.peerTotal' AS 同日他人總數,
+      r.value AS 訊息ID, ${content} AS 原始發言
+    FROM mastra_resources m JOIN json_each(m.workingMemory,'$.profile') f JOIN json_each(f.value) v
+    JOIN json_each(v.value,'$.observation.refs') r
+    ${archive?"LEFT JOIN channel_messages c ON c.message_id=r.value AND c.channel_id=(v.value->>'$.observation.channel')":""}
+    WHERE ${active} AND f.key IN ('說話習慣','專屬玩笑')`;
   const current=db.prepare("SELECT sql FROM sqlite_master WHERE type='view' AND name=?");
   if (current.get("working_memory_fields")?.sql===definitions && current.get("working_memory_facts")?.sql===facts &&
-      current.get("working_memory_evidence")?.sql===evidence) return;
+      current.get("working_memory_evidence")?.sql===evidence && current.get("working_memory_style_evidence")?.sql===style) return;
+  db.exec("DROP VIEW IF EXISTS working_memory_style_evidence");
   db.exec("DROP VIEW IF EXISTS working_memory_facts; DROP VIEW IF EXISTS working_memory_fields; DROP VIEW IF EXISTS working_memory_evidence;");
   db.exec(definitions);
   db.exec(evidence);
   db.exec(facts);
+  db.exec(style);
 }
 
 export function configureProfiles(db:DatabaseSync) {

@@ -7,7 +7,7 @@ import { loadEnv, loadAppConfig, loadDiscordConfig, parseChannelIds, PROJECT_ROO
 import { ChatCompletionsClient, createAuxiliaryLlmConfig } from "../src/core/llm.js";
 import { openProfileStore } from "./bot-memory.ts";
 import { WorkingProfiles } from "./src/profile/working.ts";
-import { replayArchive, replayProgressLog } from "./src/profile/replay.ts";
+import { replayArchive, replayProgressLog, styleProgressLog } from "./src/profile/replay.ts";
 export { replayArchive };
 
 const snowflake = z.string().regex(/^[1-9]\d{16,19}$/);
@@ -66,7 +66,7 @@ async function run() {
     const store = await openProfileStore(PROJECT_ROOT, db);
     try {
       const profiles = new WorkingProfiles(store, client, Date.now, "discord", config.memory.ttlDays);
-      const stats = await replayArchive(db, memoryChannels, botId, { profiles, guilds },
+      const stats = await replayArchive(db, memoryChannels, botId, { profiles, guilds, styleProgress:styleProgressLog },
         replayProgressLog());
       console.log(`新處理 ${stats.processed} 則｜略過舊訊息 ${stats.stale} 則｜更新檔案 ${stats.saved} 次`);
     } finally { await store.close(); }

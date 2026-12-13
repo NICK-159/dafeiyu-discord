@@ -49,7 +49,7 @@ export interface ProfileView {
 export interface WorkingMemory {
   relations?(member:Member,channelId?:string): (MemoryFact & {summary:string})[];
   hasField(key: string): boolean;
-  view(member: Member): Promise<ProfileView>;
+  view(member: Member, channelId?: string): Promise<ProfileView>;
   manage(member: Member, op: "remember" | "forget" | "clear" | "dismiss" | "undo", key?: string, value?: string): Promise<string>;
   observe(member: Member, channelId: string): string | undefined;
   learn(event: Observation): Promise<void>;

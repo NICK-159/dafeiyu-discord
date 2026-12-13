@@ -7,7 +7,8 @@ import { judgeBatch, batchSize, safeText, type BatchLine } from "./batch.ts";
 import { Relations, type RelationTurn } from "./relations.ts";
 import { validPeer } from "./relation-extract.ts";
 import { affirmative, confirmation } from "./confirmation.ts";
-import { declaredInteraction, InteractionHistory } from "./interaction.ts";
+import { collectSamples } from "./style.ts";
+import { declaredInteraction } from "./interaction.ts";
 
 export function valid(id: string) { return /^\d{17,20}$/.test(id); }
 export function owner(member: Member) {
@@ -19,6 +20,8 @@ type Verified = {
   profiles: WorkingProfiles;
   guilds: ReadonlyMap<string, string>;
   before?: number;
+  onlyStyles?:ReadonlySet<string>;
+  styleProgress?:(checked:number,total:number,updated:number)=>void;
   invalidate?:(member:Member)=>void;
   run?: (task:(client:ChatCompleter)=>Promise<void>) => Promise<"done"|"failed"|"interrupted">;
   stopped?: () => boolean;
@@ -46,6 +49,11 @@ function hasRelations(db:DatabaseSync) {
 }
 function hasInteraction(db:DatabaseSync) {
   return db.prepare("PRAGMA table_info(working_memory_processed)").all().some(c=>c.name==="interaction");
+}
+
+export function styleProgressLog(checked:number,total:number,updated:number) {
+  if (checked===total || checked%5===0)
+    console.log("[memory] 說話習慣與梗｜已檢查 "+checked+" / "+total+" 位｜更新 "+updated+" 位");
 }
 
 type Progress = { total: number; done: number; failed: number; final: boolean };
@@ -120,7 +128,6 @@ export async function replayArchive(
   const stats = { candidates: 0, processed: 0, stale: 0, saved: 0 };
   const mark=verified && processedMessages(db);
   const relations=new Relations(db,!!verified,verified?.invalidate);
-  const history=new InteractionHistory();
   const questionFor=confirmedAnswer(db,botId);
   const columns=db.prepare("PRAGMA table_info(channel_messages)").all().map(c=>c.name);
   const progress=hasBatch(db)?`(SELECT p.batch FROM working_memory_processed p
@@ -160,15 +167,13 @@ export async function replayArchive(
       if (userId===botId) continue;
       stats.candidates++;
       if (done) stats.stale++;
-      if (!declaredInteraction(text,at)) history.add(channelId+":"+userId,text,at,seq,after,done);
     }
   }
   let failed=0;
   const report=(final:boolean)=>onProgress?.({total:stats.candidates,done:stats.stale+stats.processed,failed,final});
   report(stats.candidates===stats.stale);
-  if (!verified || !mark || stats.candidates===stats.stale) return stats;
+  if (!verified || !mark) return stats;
 
-  const signals=new Map([...history.results(now)].map(({last,signal})=>[last.seq,signal]));
   const current=db.prepare(`SELECT 1 FROM channel_messages m WHERE seq=? AND channel_id=? AND message_id=?
     AND author_id=? AND content=? AND created_at=?`);
   const unchanged=({seq,event:e,raw}:Row)=>!!current.get(seq,e.channelId,e.id,e.userId,raw,e.at);
@@ -176,7 +181,7 @@ export async function replayArchive(
   // 依 Discord 時序分批。同頻道前後各三行只供理解跨邊界的問答，不重複寫入。
   const prior=new Map<string,Row[]>();
   try {
-    for (let start=0;start<rows.length && !verified.stopped?.();) {
+    for (let start=0;!verified.onlyStyles && start<rows.length && !verified.stopped?.();) {
       const channel=rows[start]!.event.channelId;
       let end=start;
       while (end<rows.length && end-start<batchSize && rows[end]!.event.channelId===channel) end++;
@@ -206,18 +211,17 @@ export async function replayArchive(
           const found=findings.get(line);
           const relation=relations.prepare(e,true)??(found?.pair?async()=>relations.confirmedPair(e,found.pair!):undefined);
           const question=questionFor({seq:row.seq,content:row.raw,created_at:e.at});
-          const pattern=signals.get(row.seq);
           const declared=declaredInteraction(e.text,e.at);
           const base={channel,auto:true,replay:true,id:e.id,text:e.text,at:e.at};
           let status="ignored";
-          if (question || pattern || declared || found?.facts.length) {
+          if (question || declared || found?.facts.length) {
             const assessed=question || declared?undefined:found?.facts.filter(f=>e.text.includes(f.evidence.value));
-            const outcome=await verified.profiles.turn(account,{...base,question,pattern,assessed,
+            const outcome=await verified.profiles.turn(account,{...base,question,assessed,
               interactionOnly:!question && !declared && !assessed},client);
             status=outcome.status;
           }
           if (relation && (await verified.profiles.turn(account,{...base,relation},client)).status==="saved") status="saved";
-          mark(channel,e.id,!!(pattern || declared),!!relation,true);
+          mark(channel,e.id,!!declared,!!relation,true);
           targets.delete(row);
           if (status==="stale") stats.stale++;
           else stats.processed++;
@@ -233,5 +237,32 @@ export async function replayArchive(
       report(false);
     }
   } finally { report(true); }
+
+  // 習慣依整段歷史判斷，與逐則自述的 batch 進度分開。已完成的封存也能補算。
+  for (const channel of channels) {
+    const guildId=verified.guilds.get(channel)!;
+    const group=rows.filter(r=>r.event.channelId===channel && r.event.userId!==botId);
+    const index=new Map(group.map(r=>[r.event.id,r]));
+    const users=[...new Set(group.map(r=>r.event.userId))].filter(id=>
+      !verified.onlyStyles || verified.onlyStyles.has(channel+":"+id));
+    if (!users.length) continue;
+    const samples=collectSamples(group.map(r=>({...r.event,text:r.masked})).sort((a,b)=>a.at-b.at));
+    const current=(ids:Set<string>)=>!verified.stopped?.() && [...ids].every(id=>unchanged(index.get(id)!));
+    let checked=0,updated=0;
+    verified.styleProgress?.(0,users.length,0);
+    for (const userId of users) {
+      await yieldLoop();
+      if (verified.stopped?.()) return stats;
+      const member={guildId,userId};
+      const status=await run(async client=>{
+        if (await verified.profiles.refreshStyle(owner(member),userId,channel,samples,client,current)) {
+          updated++;
+          verified.invalidate?.(member);
+        }
+      });
+      if (status==="interrupted") return stats;
+      verified.styleProgress?.(++checked,users.length,updated);
+    }
+  }
   return stats;
 }

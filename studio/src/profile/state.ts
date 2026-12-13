@@ -66,6 +66,7 @@ export const stateSchema = z.preprocess(stripRetired,z.strictObject({
   // 保留舊版手動重播的上限。新版逐則記錄，另存最後一筆以防寫入進度前中斷。
   replayed:cursors.optional(),
   lastReplay:cursors.optional(),
+  styleChecks:z.record(z.string().regex(/^\d{17,20}$/),z.string().regex(/^[a-f0-9]{64}$/)).optional(),
   history:z.array(journalEntry).max(30).default([]),
   removed:z.array(z.tuple([field,clock])).max(fieldNames.length),
   pending:z.array(z.strictObject({
@@ -107,12 +108,13 @@ export function resetProfile(raw: string) {
     [h.before,h.after].every(p => Object.values(p).every(list => list.every(e => e.source === "manual"))));
   const summary = {
     facts, pending:state.pending.length, history:state.history.length-history.length,
-    progress:Object.keys(state.replayed ?? {}).length,
+    progress:Object.keys(state.replayed ?? {}).length+Object.keys(state.styleChecks ?? {}).length,
   };
   state.history = history;
   state.pending = [];
   delete state.replayed;
   delete state.lastReplay;
+  delete state.styleChecks;
   // 保留 removed，避免將曾被 /forget 或 /forget-all 清除的訊息重新匯入。
   return { summary, json: serializeState(state,Date.now()) };
 }

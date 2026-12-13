@@ -4,11 +4,12 @@ import { Memory } from "@mastra/memory";
 import type { MastraCompositeStore } from "@mastra/core/storage";
 import type { ChatCompleter } from "../../../src/core/llm.js";
 import { apply, isField, fieldNames, evidenceNames, parseAction, type Profile } from "./schema.ts";
+import { planStyle, observedFields } from "./style.ts";
 import { explicitForget } from "./extract.ts";
 import { decide, type Decision } from "./decide.ts";
 import { Dialogue } from "./dialogue.ts";
 import { confirmation } from "./confirmation.ts";
-import { declaredInteraction, rememberInteraction, type Signal } from "./interaction.ts";
+import { declaredInteraction, rememberInteraction } from "./interaction.ts";
 import type { BotQuestion } from "../../../src/memory/working.js";
 import { record, purge, restore, changed } from "./journal.ts";
 import type { Review } from "./update.ts";
@@ -16,7 +17,7 @@ import { material, summarize, currentSummary } from "./summary.ts";
 import { clock, serializeState, stateSchema, type State } from "./state.ts";
 
 type Turn={id:string; text:string; at:number; channel?:string; clear?:boolean; forgetSummary?:boolean; auto?:boolean; replay?:boolean; role?:"self"|"assistant"|"other"; question?:BotQuestion;
-  assessed?:Assessment[]; pattern?:Signal; relation?:(client:ChatCompleter)=>Promise<boolean>; interactionOnly?:boolean};
+  assessed?:Assessment[]; relation?:(client:ChatCompleter)=>Promise<boolean>; interactionOnly?:boolean};
 
 // 正式 Bot 與評測使用不同資料庫及資源前綴。每次以一筆資源同時提交檔案、刪除時間及待確認項目。
 export class WorkingProfiles {
@@ -80,6 +81,35 @@ export class WorkingProfiles {
       current.summary=summary;
       await this.memory.updateWorkingMemory({resourceId,threadId:resourceId,workingMemory:serializeState(current,this.now())});
       return true;
+    });
+  }
+
+  async refreshStyle(owner:string,userId:string,channel:string,samples:Parameters<typeof planStyle>[0],
+      client:ChatCompleter,current:(ids:Set<string>)=>boolean) {
+    const key=this.key(owner);
+    const {raw,state}=await this.snapshot(key.resourceId);
+    const plan=planStyle(samples,userId,channel,state,this.now(),this.ttlDays);
+    if (!plan) return false;
+    if (!current(plan.evidence)) throw Error("發言已變更");
+    const result=await plan.assess(client);
+    return this.lock(key.resourceId,async()=>{
+      const latest=await this.snapshot(key.resourceId);
+      if (latest.raw!==raw || !current(plan.evidence)) throw Error("習慣依據已變更");
+      const {profile,history}=latest.state;
+      const before=structuredClone(profile);
+      for (const field of observedFields) {
+        const list=result[field];
+        if (!list) continue;
+        if (list.length) profile[field]=list;
+        else delete profile[field];
+      }
+      const touched=changed(before,profile);
+      record(history,before,profile,this.now(),"自動",touched.map(field=>({
+        field,op:!profile[field]?"REMOVE":before[field]?"UPDATE":"ADD",
+      })));
+      (latest.state.styleChecks??={})[channel]=plan.fingerprint;
+      await this.memory.updateWorkingMemory({...key,workingMemory:serializeState(latest.state,this.now())});
+      return touched.length>0;
     });
   }
 
@@ -184,8 +214,6 @@ export class WorkingProfiles {
             turn.replay?[]:this.dialogue.read(context,at),
             turn.auto?{ttlDays:this.ttlDays,confirmed:confirmation(turn.question,text,at)}:undefined);
         }
-        if (turn.auto && turn.pattern && !declared)
-          decisions.push(...await rememberInteraction(client,turn.pattern,text,profile,changes,id,at));
         if (changed(before,profile).length) status="saved";
         // 只待確認新鮮且允許的候選。歷史重播及已刪除項目不能再次出現在清單中。
         if (!turn.replay && at>Math.max(-1,...changes.values())) {

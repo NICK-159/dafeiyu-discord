@@ -6,7 +6,7 @@ import { evidenceNames, fieldNames, isField, valueSchema } from "./src/profile/s
 import { SummaryError, summaryText } from "./src/profile/summary.ts";
 import { WorkingProfiles } from "./src/profile/working.ts";
 
-import { owner, valid, replayArchive, processedMessages, replayProgressLog } from "./src/profile/replay.ts";
+import { owner, valid, replayArchive, processedMessages, replayProgressLog, styleProgressLog } from "./src/profile/replay.ts";
 import { relationCue } from "./src/profile/relation-extract.ts";
 import { Relations,pairKey,groupKey } from "./src/profile/relations.ts";
 import { confirmation } from "./src/profile/confirmation.ts";
@@ -14,7 +14,7 @@ import { declaredInteraction } from "./src/profile/interaction.ts";
 export { owner, openProfileStore };
 
 export async function openProfiles(
-  root: string, options: WorkingOptions, now = Date.now, summaryDelayMs = 15_000,
+  root: string, options: WorkingOptions, now = Date.now, summaryDelayMs = 15_000, styleDelayMs = 600_000,
 ): Promise<WorkingMemory> {
   const archive = options.auto && options.replayEnabled ? options.database : undefined;
   const mark = archive && processedMessages(archive);
@@ -89,15 +89,37 @@ export async function openProfiles(
     ).all()) enqueue(String(row.id));
   }
 
-  async function runHistory(guilds: ReadonlyMap<string, string>, botId: string, before: number) {
+  // 只處理已核准且同步完成的頻道，合併期間內同一成員的多次發言。
+  const dirty=new Set<string>();
+  let synced:{guilds:ReadonlyMap<string,string>;botId:string}|undefined;
+  let styleTimer:ReturnType<typeof setTimeout>|undefined;
+  function scheduleStyles() {
+    if (!archive || closing || styleTimer || !synced || !dirty.size) return;
+    styleTimer=setTimeout(()=>{
+      styleTimer=undefined;
+      if (busy() || summaryJob || !synced) {scheduleStyles();return;}
+      const targets=new Set(dirty);
+      dirty.clear();
+      const {guilds,botId}=synced;
+      const active=new Map([...guilds].filter(([id])=>[...targets].some(t=>t.startsWith(id+":"))));
+      replayJob=runHistory(active,botId,now()+1,targets)
+        .catch(()=>console.warn("[memory] 說話習慣整理中斷，下次補算"))
+        .finally(()=>{replayJob=undefined;scheduleStyles();});
+    },styleDelayMs);
+    styleTimer.unref();
+  }
+
+  async function runHistory(guilds: ReadonlyMap<string, string>, botId: string, before: number,
+      onlyStyles?:ReadonlySet<string>) {
     if (!archive || closing) return;
     const channels = new Set([...guilds.keys()].filter(id => options.channels.has(id)));
     if (!channels.size) return;
     let failed = 0;
     let consecutiveFailures = 0;
-    console.log(`[memory] 開始背景整理 ${channels.size} 個頻道的歷史對話`);
+    if (!onlyStyles) console.log(`[memory] 開始背景整理 ${channels.size} 個頻道的歷史對話`);
     const result = await replayArchive(archive, channels, botId, {
-      profiles, guilds, before, invalidate:changed, stopped: () => closing,
+      profiles, guilds, before, onlyStyles, invalidate:changed, stopped: () => closing,
+      styleProgress:styleProgressLog,
       async run(task) {
         while (!closing) {
           // 不占用 ChatEngine 的對話佇列。有新語音、文字對話或即時記憶工作時中止並重試同一批。
@@ -131,13 +153,19 @@ export async function openProfiles(
         }
         return "interrupted";
       },
-    }, replayProgressLog());
-    if (!closing) console.log(`[memory] ${failed ? "本輪整理結束" : "歷史整理完成"}｜新處理 ${result.processed} 則｜略過 ${result.stale} 則｜更新 ${result.saved} 次｜待重試 ${failed} 批`);
+    }, onlyStyles?undefined:replayProgressLog());
+    if (onlyStyles) {
+      if (failed) console.warn(`[memory] 說話習慣與梗｜待重試 ${failed} 批`);
+      return;
+    }
+    if (!closing) console.log(`[memory] ${failed ? "本輪整理結束" : "歷史整理完成"}｜新處理 ${result.processed} 則｜略過 ${result.stale} 則｜逐則更新 ${result.saved} 次｜待重試 ${failed} 批`);
   }
 
   return {
     replay(guilds, botId, before) {
       controller?.abort();
+      synced={guilds:new Map(guilds),botId};
+      scheduleStyles();
       replayJob ??= runHistory(guilds, botId, before).finally(() => { replayJob = undefined; });
       return replayJob;
     },
@@ -146,13 +174,14 @@ export async function openProfiles(
       return relations.facts(member,options.channels,channelId);
     },
     hasField: key => key===pairKey || key===groupKey || key==="個人摘要" || key==="回答長度" || isField(key),
-    async view(member) {
+    async view(member,channelId) {
       const account=owner(member);
       const { profile, pending, summary } = await profiles.read(account);
       if (summary?.mode==="摘錄") enqueue(profiles.resource(account),member);
       return {
         ...(summary?{summary:summaryText(summary)}:{}),
-        facts: fieldNames.flatMap(key => (profile[key] ?? []).map(entry => ({
+        facts: fieldNames.flatMap(key => (profile[key] ?? []).filter(e=>!e.observation ||
+          (options.channels.has(e.observation.channel) && (!channelId || e.observation.channel===channelId))).map(entry => ({
           key, value: entry.value, ...(entry.source!=="manual" && evidenceNames.includes(key)?{evidence:true}:{}), source: entry.source === "manual" ? "manual" as const : "channel" as const,
         }))),
         pending: pending.map(p => ({ key: p.field, value: p.value })),
@@ -187,6 +216,10 @@ export async function openProfiles(
     observe(member, channelId) {
       if (!options.auto || !options.channels.has(channelId) || !valid(channelId)) return;
       const key = owner(member);
+      if (archive && !closing && (!synced || synced.guilds.get(channelId)===member.guildId)) {
+        dirty.add(channelId+":"+member.userId);
+        scheduleStyles();
+      }
       const current = speakers.get(channelId);
       if (current?.key === key) return current.session;
       const session = randomUUID();
@@ -224,6 +257,7 @@ export async function openProfiles(
       closing = true;
       background?.abort();
       controller?.abort();
+      clearTimeout(styleTimer);
       clearTimeout(timer);
       await Promise.allSettled([tail, replayJob,summaryJob]);
       await db.close();

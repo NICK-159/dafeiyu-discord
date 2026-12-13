@@ -37,7 +37,16 @@ const sensitive = /密碼|金鑰|電話|地址|身分證|銀行|信用卡|passwo
 export const valueSchema = z.string().trim().min(1).max(60)
   .refine(v => !sensitive.test(v.normalize("NFKC")) && !/[\p{C}<>{}\[\]\x60]/u.test(v));
 
+const count=z.number().int().nonnegative();
+const snowflake=z.string().regex(/^\d{17,20}$/);
+const observation=z.strictObject({
+  channel:snowflake, kind:z.enum(["句型","句尾","用語","整句"]), since:count,
+  hits:count, days:count, total:count, recent:count,
+  matchedHits:count, matchedTotal:count, peerHits:count, peerTotal:count,
+  refs:z.array(snowflake).length(3),
+});
 const item = z.strictObject({
+  observation:observation.optional(),
   value: valueSchema,
   source: z.enum(["manual", "statement"]),
   messageId: z.string().min(1).max(200),
