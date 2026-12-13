@@ -330,8 +330,8 @@ async function fullRead(lookup: Lookup, profile: string, env: NodeJS.ProcessEnv)
     const page = context.pages()[0] ?? (await context.newPage());
     const rows = await readPage(page, lookup);
     // 登入搜尋只定位貼文。摘要的文字及留言須另以未登入的公開頁面取得。
-    if (lookup.background && lookup.kind === "search") {
-      return rows.flatMap(row => "id" in row && "username" in row ? [{ id: row.id, username: row.username }] : []).slice(0, 5);
+    if (lookup.background && (lookup.kind === "search" || lookup.kind === "feed")) {
+      return rows.flatMap(row => "id" in row && "username" in row ? [{ id: row.id, username: row.username }] : []).slice(0, 10);
     }
     if (lookup.preview && lookup.kind === "conversation" && lookup.value && rows.length) {
       const jpeg = await storyboard(page, lookup.value).catch(() => undefined);

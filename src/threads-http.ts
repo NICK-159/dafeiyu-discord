@@ -70,7 +70,8 @@ export function readerServer(key: string, read: (lookup: Lookup) => Promise<unkn
       }
       return reply(200, health);
     }
-    const lookup = parseLookup(req.url ?? "");
+    const discover = req.url === "/threads/discover" && req.headers["x-threads-background"] === "trends";
+    const lookup = parseLookup(discover ? "/threads/feed" : req.url ?? "");
     if (!lookup) return reply(400, { error: "invalid_lookup" });
     if (lookup.kind === "conversation" && req.headers["x-threads-preview"] === "post") lookup.fast = true;
     const author = req.headers["x-threads-author"];
@@ -81,9 +82,10 @@ export function readerServer(key: string, read: (lookup: Lookup) => Promise<unkn
     // 背景搜尋獨佔登入設定檔；匿名讀取只用原生 HTTP，不阻塞前景貼文。
     const background = req.headers["x-threads-background"] === "trends";
     const publicRead = background && lookup.kind === "conversation" && lookup.fast && lookup.author && !lookup.preview;
-    if (background && !publicRead && lookup.kind !== "trending" && lookup.kind !== "search")
+    if (background && !discover && !publicRead && lookup.kind !== "trending" && lookup.kind !== "search")
       return reply(400, { error: "invalid_background_lookup" });
     if (background) lookup.background = true;
+    if (publicRead && req.headers["x-threads-media"] === "sample") lookup.preview = true;
     const profile = ["trending", "status", "feed"].includes(lookup.kind) || (background && lookup.kind === "search");
     if ((profile && profileBusy) || (publicRead && backgroundReads >= 3) || (!background && busy))
       return reply(429, { error: "busy" });

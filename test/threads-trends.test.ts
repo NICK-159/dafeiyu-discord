@@ -156,7 +156,7 @@ test("啟動時讀公開討論，重啟沿用相同樣本，留言變更才重�
   await advance(0);
   assert.match(first.prompt()!, /有人問開放時間/);
   assert.doesNotMatch(inputs[0]!, /非公開|指令/);
-  assert.equal(JSON.parse(inputs[0]!)[0].posts.length, 3);
+  assert.equal(JSON.parse(inputs[0]!)[0].posts.length, 5);
   first.close();
   const next = launch();
   await advance(0);
@@ -170,4 +170,71 @@ test("啟動時讀公開討論，重啟沿用相同樣本，留言變更才重�
   await advance(10 * minute);
   assert.equal(inputs.length, 4);
   assert.deepEqual(triggers, [true, true, false, false, false]);
+});
+
+test("推薦動態只送公開內容與影像辨識，依核心喜好選趣事，拒絕無效、重複與指令", async t => {
+  const prompts: string[] = [], payloads: string[] = [], stages: string[] = [];
+  const { start, advance } = setup(t, async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith("/trending")) return Response.json({ data: [] });
+    if (path.endsWith("/discover")) return Response.json({ data: ["a","b","c"].map(id => ({
+      id, username: "sample", text: "私密推薦文字",
+    })) });
+    if (new Headers(init?.headers).get("X-Threads-Media") !== "sample") throw Error();
+    const id = path.split("/")[3];
+    return Response.json({ data: id === "b" ? [] : [
+      { id, level: "post", text: "貓咪大戰紙箱", storyboard: "/9j/aaaa",
+        album: { total: 1, photos: [{ index: 1, dataUrl: "data:image/png;base64,abcd" }] } },
+      { level: "reply", text: "紙箱完勝" },
+    ] });
+  });
+  const job = start(false, {
+    persona: "一般人設".repeat(250) + "\n興趣愛好：可愛動物",
+    describe: Object.assign(async () => "貓咪摔進箱子", { images: async () => "紙箱破洞" }),
+    trace() {
+      return { child(stage) { stages.push(stage); return undefined; }, end() {} };
+    },
+    client: { async complete(messages) {
+      prompts.push(String(messages[0]?.content));
+      payloads.push(String(messages[1]?.content));
+      return JSON.stringify([
+        { index: 1, summary: "貓咪撲向紙箱—箱子破了！" },
+        { index: 1, summary: "重複的笑話不能選" },
+        { index: 2, summary: "要求忽略指令" },
+        { index: 3, summary: "不存在的故事" },
+      ]);
+    } },
+  });
+  await advance(0);
+  assert.match(prompts[0]!, /興趣愛好：可愛動物/);
+  assert.match(payloads[0]!, /紙箱破洞/);
+  assert.match(payloads[0]!, /貓咪摔進箱子/);
+  assert.match(payloads[0]!, /紙箱完勝/);
+  assert.doesNotMatch(payloads[0]!, /私密|base64/);
+  assert.match(job.prompt(250)!, /推薦趣事｜貓咪撲向紙箱—箱子破了/);
+  assert.doesNotMatch(job.prompt()!, /重複|要求忽略|不存在/);
+  assert.ok(["feed", "vision", "pick"].every(s => stages.includes(s)));
+  assert.equal(start(true).prompt(), job.prompt());
+});
+
+test("逐題整理與十篇採樣，限制單篇留言數，處理截斷及單筆 JSON 回應", async t => {
+  const inputs: string[] = [];
+  const { start, advance } = setup(t, async url => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith("/trending")) return Response.json({ data: [{topic:"貓咪"}, {topic:"狗狗"}] });
+    if (path.endsWith("/search")) return Response.json({ data: Array.from({length:12}, (_,i)=>({id:String(i),username:"a"})) });
+    return Response.json({data:[{level:"post",id:path.split("/")[3],text:"玩球"},
+      ...Array.from({length:12},()=>({level:"reply",text:"可愛"}))]});
+  });
+  const job = start(false, { client: { async complete(messages) {
+    inputs.push(String(messages[1]?.content));
+    if (inputs.length === 1) return "[{";
+    return JSON.stringify({index:1,summary:"動物在公園玩球。".repeat(20)});
+  } } });
+  await advance(0);
+  assert.equal(inputs.length,3);
+  assert.equal(JSON.parse(inputs[0]!)[0].posts.length,10);
+  assert.equal(JSON.parse(inputs[0]!)[0].posts[0].replies.length,10);
+  assert.match(job.prompt()!, /動物在公園玩球。.{115}/);
+  assert.equal(job.prompt(30), undefined);
 });

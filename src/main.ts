@@ -124,7 +124,7 @@ async function main(): Promise<void> {
   }
   let trends: ReturnType<typeof import("./threads-trends.js").startTrends>;
   const engine = new ChatEngine({
-    getSystemPromptTail: () => trends?.prompt(),
+    getSystemPromptTail: budget => trends?.prompt(budget),
     turns: botRuntime,
     persona,
     completer,
@@ -235,9 +235,11 @@ async function main(): Promise<void> {
       enabled: process.env.THREADS_TRENDS_ENABLED,
       idle: () => engine.isIdle(),
       trace: botRuntime?.traceTrends,
-      inputBudget: Math.min(3600, config.llm.contextTokens - 700),
+      persona,
+      describe: config.vision.enabled ? describeFrames(config.llm) : undefined,
+      inputBudget: Math.min(3600, config.llm.contextTokens - 1000),
       client: new ChatCompletionsClient({
-        ...createAuxiliaryLlmConfig(config.llm), temperature: 0, maxOutputTokens: 600, timeoutMs: 30000,
+        ...createAuxiliaryLlmConfig(config.llm), temperature: 0, maxOutputTokens: 900, timeoutMs: 30000,
       }, pool.fetchImpl, usageLogger("熱門摘要")),
     });
   if (cliMode) {

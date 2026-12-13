@@ -79,7 +79,7 @@ export function threadsIntegration(
   });
   const path = resolve(checkout, "skills", "threads").replaceAll("\\", "/");
   return {
-    config,
+    config, describe,
     defaultOptions: () => enabled.getStore()?.text
       ? { activeTools: directThreadsPost(enabled.getStore()!.text) ? [] : ["clock", "threads"] } : {},
     inputProcessors: [{

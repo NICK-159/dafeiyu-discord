@@ -319,7 +319,7 @@ export interface ChatEngineOptions {
    */
   promptCacheLayout?: boolean;
   /** 有剩餘預算才放入的背景話題，不排擠人設與互動規則。 */
-  getSystemPromptTail?: () => string | undefined;
+  getSystemPromptTail?: (budget: number) => string | undefined;
   /** 每次組裝 prompt 時附加於 system prompt 尾端的補充段落（例如 Live2D 可用表情）；內容應跨輪穩定。 */
   getSystemPromptAddon?: (channelId: string, opts?: { skipLive2d?: boolean }) => string | undefined;
   /** 每次組裝 prompt 時附加於「本輪脈絡」的變動段落（例如目前時間、心情、Live2D 目前表情）。 */
@@ -943,7 +943,6 @@ export class ChatEngine implements Replier {
       this.getSystemPromptAddon?.(channelId, hookOpts),
       ...extraParts,
       ...(this.promptCacheLayout ? [] : turnSections.map((section) => section.text)),
-      this.getSystemPromptTail?.(),
     ]);
     const toolOverheadTokens = this.toolCost(tools);
     let systemContent = tools?.instructions ? this.persona + "\n\n" + tools.instructions : this.persona;
@@ -954,6 +953,16 @@ export class ChatEngine implements Replier {
       if (this.promptBudget - candidateTokens - toolOverheadTokens >= MIN_DYNAMIC_TOKENS) {
         systemContent = candidate;
         systemTokens = candidateTokens;
+      }
+    }
+    const remaining = this.promptBudget - systemTokens - toolOverheadTokens;
+    const tail = this.getSystemPromptTail?.(Math.max(0, remaining - 800))?.trim();
+    if (tail) {
+      const candidate = systemContent + "\n\n" + tail;
+      const tokens = estimateMessageTokens(candidate);
+      if (this.promptBudget - tokens - toolOverheadTokens >= MIN_DYNAMIC_TOKENS) {
+        systemContent = candidate;
+        systemTokens = tokens;
       }
     }
     const systemDynamicBudget = this.promptBudget - systemTokens - toolOverheadTokens;

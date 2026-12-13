@@ -1,7 +1,7 @@
 import { SpanType } from "@mastra/core/observability";
 
 export function trendSpan(span) {
-  return span.type === SpanType.GENERIC && /^threads\.trends\.(refresh|list|search|read|summarize)$/.test(span.name);
+  return span.type === SpanType.GENERIC && /^threads\.trends\.(refresh|list|search|read|summarize|feed|vision|pick)$/.test(span.name);
 }
 
 // 背景工作不依附任何聊天回合。關閉內容追蹤時只記錄觸發方式與統計。

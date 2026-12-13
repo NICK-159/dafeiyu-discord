@@ -15,6 +15,7 @@ import { openTraces, studioStorage } from "../../trace-storage.mjs";
 import { Mastra } from "@mastra/core";
 import { ChatCompletionsClient } from "../../../src/core/llm.js";
 import { createTrendTracer } from "../../trends-trace.mjs";
+import { estimateTokens } from "../../../src/core/text.js";
 import { startTrends } from "../../../src/threads-trends.js";
 import { ensureLocalReader } from "../../../src/threads-start.js";
 import { FishAgent, threadsIntegration } from "../threads.js";
@@ -96,12 +97,14 @@ const previewProcessor = {
   },
 };
 let trends: ReturnType<typeof startTrends>;
-const baseInstructions = readFileSync(resolve(root, env.PERSONA_PATH || "personas/dafeiyu.md"), "utf8") +
+const persona = readFileSync(resolve(root, env.PERSONA_PATH || "personas/dafeiyu.md"), "utf8");
+const baseInstructions = persona +
   "\n這裡是本機測試室，使用繁體中文。需要知道當前時間時使用時間工具，不宣稱已連線 Discord。";
 const fish = new FishAgent({
   id: "dafeiyu",
   name: "大肥魚",
-  instructions: () => [baseInstructions, trends?.prompt()].filter(Boolean).join("\n\n"),
+  instructions: () => [baseInstructions, trends?.prompt(Number(env.LLM_CONTEXT_TOKENS || 4096)
+    - estimateTokens(baseInstructions) - Number(env.LLM_MAX_OUTPUT_TOKENS || 512) - 800)].filter(Boolean).join("\n\n"),
   model: strata.chatModel("dafeiyu-strata"),
   tools: () => ({ clock, ...threads?.tools() }),
   defaultOptions: threads?.defaultOptions,
@@ -152,8 +155,9 @@ trends = startTrends(checkout, threads?.config, {
   followBot: process.env.DAFEIYU_STUDIO_FROM_BOT === "1",
   enabled: localEnv.THREADS_TRENDS_ENABLED ?? env.THREADS_TRENDS_ENABLED,
   idle: () => !active && Date.now() >= busyUntil,
+  persona, describe: threads?.describe,
   trace: createTrendTracer(mastra.observability, showPreviews ? redact : undefined),
-  inputBudget: Math.min(3600, Number(env.LLM_CONTEXT_TOKENS || 4096) - 700),
+  inputBudget: Math.min(3600, Number(env.LLM_CONTEXT_TOKENS || 4096) - 1000),
   client: new ChatCompletionsClient({ apiUrl: endpoint, model, apiKey: env.LLM_API_KEY,
-    reasoningEffort: "none", temperature: 0, maxOutputTokens: 600, timeoutMs: 30000 }),
+    reasoningEffort: "none", temperature: 0, maxOutputTokens: 900, timeoutMs: 30000 }),
 });
