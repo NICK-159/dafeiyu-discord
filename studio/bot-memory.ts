@@ -3,7 +3,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { openProfileStore } from "./src/profile/storage.ts";
 import type { Member, WorkingMemory, WorkingOptions } from "../src/memory/working.js";
 import { evidenceNames, fieldNames, isField, valueSchema } from "./src/profile/schema.ts";
-import { summaryText } from "./src/profile/summary.ts";
+import { SummaryError, summaryText } from "./src/profile/summary.ts";
 import { WorkingProfiles } from "./src/profile/working.ts";
 
 import { owner, valid, replayArchive, processedMessages, replayProgressLog } from "./src/profile/replay.ts";
@@ -70,12 +70,13 @@ export async function openProfiles(
         },run.signal);
         const current=member??pendingSummaries.get(key);
         if (saved && current) options.changed(current);
-      } catch {
+      } catch (error) {
         if (run.signal.aborted) {
           if (!pendingSummaries.has(key)) enqueue(key,member);
           return;
         }
-        console.warn("[memory] 個人摘要未通過整理，保留來源摘錄");
+        const reason=error instanceof SummaryError?error.message:"讀取或儲存失敗";
+        console.warn("[memory] 個人摘要"+reason+"，保留來源摘錄");
       } finally {
         clearInterval(poll);
         controller=undefined;

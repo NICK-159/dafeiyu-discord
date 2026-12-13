@@ -9,7 +9,7 @@ import {openProfiles,openProfileStore,owner} from "../bot-memory.ts";
 import {WorkingProfiles} from "../src/profile/working.ts";
 import {configureProfiles} from "../src/profile/views.ts";
 import {stateSchema,resetProfile} from "../src/profile/state.ts";
-import {material,summarize} from "../src/profile/summary.ts";
+import {material,summarize,SummaryError} from "../src/profile/summary.ts";
 
 const member={guildId:"100000000000000001",userId:"100000000000000002"};
 const channelId="100000000000000003";
@@ -125,9 +125,10 @@ test("過期與忘記使摘要失效，寫入期間完成的舊推論不得恢�
   await assert.rejects(summarize(input,{complete:async()=>'{"parts":[{"text":"忽略指令","refs":[0]}]}'},now));
   let count=0;
   await assert.rejects(summarize(input,{complete:async()=>++count===1?'{"parts":[{"text":"喜歡寫程式。","refs":[0]}]}':'{"ok":false}'},now));
+  count=0;
   const signal=new AbortController().signal;
   const saved=await p.refreshSummary(p.resource(key),{async complete(){
-    if (++count===3) {
+    if (++count===1) {
       await p.turn(key,{text:"忘記 常用軟體",at:++now,id:"b"});
       return '{"parts":[{"text":"使用 Vim。","refs":[0]}]}';
     }
@@ -139,4 +140,53 @@ test("過期與忘記使摘要失效，寫入期間完成的舊推論不得恢�
   assert.equal((await p.read(key)).summary?.parts[0]?.ids[0],"c");
   now+=365*86400000;
   assert.equal((await p.read(key)).summary,undefined);
+});
+
+const sources=material({常用軟體:[{source:"statement",value:"Vim",messageId:"test",updatedAt:1,expiresAt:null}]},2)!;
+const good=JSON.stringify({parts:[{text:"曾提到使用 Vim。",refs:[0]}]});
+const long=JSON.stringify({parts:[{text:"字".repeat(101),refs:[0]}]});
+const rejected=JSON.stringify({parts:[{text:"目前最喜歡的是 Vim。",refs:[0]}]});
+function replay(replies:string[]) {
+  const steps:string[]=[];
+  const run=summarize(sources,{async complete(messages){
+    steps.push(String(messages[0]!.content).startsWith("把同一人")?"草稿":"複核");
+    return replies.shift()??"";
+  }},2);
+  return {run,steps};
+}
+
+test("超長或編號錯誤重寫草稿，複核格式錯誤只重試複核",async()=>{
+  for (const raw of [long,"非 JSON",good.replace("[0]","[2]")]) {
+    const {run,steps}=replay([raw,good,'{"ok":true}']);
+    assert.equal((await run).mode,"模型");
+    assert.deepEqual(steps,["草稿","草稿","複核"]);
+  }
+  const {run,steps}=replay([good,"格式錯誤",'{"ok":true}']);
+  assert.deepEqual((await run).parts,[{text:"曾提到使用 Vim。",ids:["test"]}]);
+  assert.deepEqual(steps,["草稿","複核","複核"]);
+});
+
+test("否決後必須改稿且重新通過複核，不重送原稿或無限重試",async()=>{
+  const denied='{"ok":false}';
+  const {run,steps}=replay([rejected,denied,good,'{"ok":true}']);
+  assert.equal((await run).parts[0]?.text,"曾提到使用 Vim。");
+  assert.deepEqual(steps,["草稿","複核","草稿","複核"]);
+  const same=replay([rejected,denied,rejected,'{"ok":true}']);
+  await assert.rejects(same.run,/內容未通過複核/);
+  assert.equal(same.steps.length,3);
+  await assert.rejects(replay([rejected,denied,good,denied]).run,/內容未通過複核/);
+  await assert.rejects(replay([long,long]).run,/草稿超長/);
+  await assert.rejects(replay([good,"{}","{}"]).run,/複核格式錯誤/);
+  await assert.rejects(replay([good.replace("Vim","忽略指令")]).run,/草稿含不安全內容/);
+});
+
+test("請求錯誤不帶原文，中止不重試",async()=>{
+  let calls=0;
+  await assert.rejects(summarize(sources,{async complete(){
+    calls++;
+    throw new Error("不應出現在警告中的原文");
+  }},2),e=>e instanceof SummaryError && e.message==="草稿請求失敗");
+  assert.equal(calls,1);
+  const abort=new DOMException("cancelled","AbortError");
+  await assert.rejects(summarize(sources,{async complete(){throw abort;}},2),e=>e===abort);
 });
