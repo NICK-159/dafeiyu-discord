@@ -5,7 +5,7 @@ import { setImmediate as settle } from "node:timers/promises";
 import { ShareLearning, sharedLinks } from "../src/threads-shares.js";
 import { ToolRegistry } from "../src/tools/tools.js";
 import { readerTools } from "../src/tools/threads-reader.js";
-import { guildInterests } from "../src/threads-interests.js";
+import { archiveSignals, guildInterests } from "../src/threads-interests.js";
 
 const base = "https://www.threads.com/@art/post/";
 test("分享只取正式網址、移除追蹤參數並去重", () => {
@@ -61,11 +61,12 @@ test("啟動讀取封存，優先分析高互動分享，沿用預讀圖文、�
   shares.close();
   const next = new ShareLearning(options);
   await guildInterests(client,db,new Set(["ch"]),signal,next);
-  assert.equal(prompts.length,6);
-  assert.equal(requests.length,6);
-  assert.ok(requests.every(x => /^abc\d$/.test(x)));
-  await next.profile("B",[{id:"x",at:now,author:"a",text:base+"abc5"}],signal);
   assert.equal(prompts.length,7);
+  assert.equal(requests.length,7);
+  assert.ok(requests.includes("old"));
+  assert.ok(!requests.includes("bot"));
+  await next.profile("B",[{id:"x",at:now,author:"a",text:base+"abc5"}],signal);
+  assert.equal(prompts.length,8);
   next.close();
 });
 
@@ -92,4 +93,60 @@ test("即時分享只背景讀取，重複連結共用分析，關閉後不再�
   t.mock.timers.tick(3000);
   await settle();
   assert.equal(reads,1);
+});
+
+test("完整封存超過 600 則、跨年補讀，中斷可續跑且編輯和刪除會更新索引", async t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec("CREATE TABLE channel_messages(seq INTEGER PRIMARY KEY AUTOINCREMENT,message_id TEXT,author_id TEXT,created_at INTEGER,content TEXT,reply_to_id TEXT,channel_id TEXT)");
+  const add = db.prepare("INSERT INTO channel_messages(message_id,author_id,created_at,content,channel_id) VALUES (?,'u',?,?,'ch')");
+  add.run("old",Date.now()-800*86400000,base+"ancient?track=secret");
+  for (let i=0;i<1100;i++) add.run(String(i), Date.now(), "普通對話");
+  const first = new AbortController();
+  const interrupted = archiveSignals(db,"ch","bot",first.signal);
+  first.abort();
+  await assert.rejects(interrupted,{name:"AbortError"});
+  const count = () => db.prepare("SELECT count(*) AS n FROM threads_archive_signals").get()!.n;
+  assert.equal(count(),400);
+  const load = () => archiveSignals(db,"ch","bot",new AbortController().signal);
+  const history = await load();
+  assert.equal(count(),1101);
+  assert.equal(history.length,1);
+  assert.equal(history[0]?.text,base+"ancient");
+  const logs: string[] = [];
+  await archiveSignals(db,"ch","bot",new AbortController().signal,line => logs.push(line));
+  assert.match(logs[0]!,/新處理 0 則/);
+  db.prepare("UPDATE channel_messages SET content=? WHERE message_id='old'").run(base+"edited");
+  add.run("late",Date.now()-900*86400000,base+"late");
+  assert.deepEqual((await load()).map(m=>m.text).sort(),[base+"edited",base+"late"]);
+  db.exec("DELETE FROM channel_messages WHERE message_id='old'");
+  assert.equal((await load()).length,1);
+  assert.equal(count(),1101);
+});
+
+test("初次四篇後自動接續，長期沿用已分析結果", async t => {
+  t.mock.timers.enable({apis:["setTimeout","Date"],now:Date.now()});
+  const db = new DatabaseSync(":memory:");
+  t.after(()=>db.close());
+  const tools = new ToolRegistry();
+  const reads: string[] = [];
+  for (const tool of readerTools({ url:"http://local",key:"test" }, async url => {
+    const id=String(url).split("/")[5]!;
+    reads.push(id);
+    return Response.json({data:[{username:"art",text:"聯名活動",permalink:base+id}]});
+  })) tools.register(tool);
+  const options={db,tools,idle:()=>true,client:{async complete(){return '{"keywords":["聯名活動"]}';}}};
+  const learner = new ShareLearning(options);
+  const messages=Array.from({length:6},(_,i)=>({id:String(i),author:"A",at:Date.now()-365*86400000,text:base+"story"+i}));
+  const signal=new AbortController().signal;
+  await learner.profile("g",messages,signal);
+  assert.equal(reads.length,4);
+  for(let i=0;i<2;i++) { t.mock.timers.tick(2000); await settle(); }
+  assert.equal(reads.length,6);
+  learner.close();
+  t.mock.timers.tick(30*86400000);
+  const next=new ShareLearning(options);
+  assert.equal((await next.profile("g",messages,signal))[0]?.query,"聯名活動");
+  assert.equal(reads.length,6);
+  next.close();
 });

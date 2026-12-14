@@ -999,6 +999,7 @@ export interface DiscordBotOptions {
   recentTextBridge?: RecentGuildTextBridge | null;
   /** 活人感互動設定與狀態追蹤器（選填）。 */
   liveness?: LivenessConfig;
+  archiveSynced?: (guild: string, channel: string, bot: string) => Promise<void>;
   observeThreads?: (guild: string, text: string) => void;
   threadsReport?: (guild: string) => string;
   livenessTracker?: LivenessTracker | null;
@@ -1080,7 +1081,7 @@ async function backfillChannel(
   botId: string,
   store: ChannelArchiveStore,
   maxBackfill: number,
-): Promise<{ guildId: string | null; channelName: string }> {
+): Promise<{ guildId: string | null; channelName: string; added?: number }> {
   const channel = await client.channels.fetch(channelId).catch(() => null);
   if (!channel || !channel.isTextBased() || !("messages" in channel)) {
     return { guildId: null, channelName: channelId };
@@ -1196,14 +1197,14 @@ async function backfillChannel(
   console.log(
     `[discord] 頻道 ${channelName} 歷史同步完成（補新 ${caughtUp} 則、回填 ${imported} 則，資料庫共 ${store.count(channelId)} 則${reachedBeginning ? "，已達頻道開頭" : ""}）`,
   );
-  return { guildId: guild?.id ?? null, channelName };
+  return { guildId: guild?.id ?? null, channelName, added: caughtUp + imported };
 }
 
 /** 登入後的歷史同步。只有本次確實取得讀取權限的頻道可以交由個人記憶處理。 */
 export async function syncMemoryChannels(
   client: Client,
   botId: string,
-  options: Pick<DiscordBotOptions, "memoryChannels" | "archiveStore" | "archiveMaxBackfill" | "workingMemory" | "autoMemory">,
+  options: Pick<DiscordBotOptions, "memoryChannels" | "archiveStore" | "archiveMaxBackfill" | "archiveSynced" | "workingMemory" | "autoMemory">,
   historyBefore: number,
 ): Promise<void> {
   const store = options.archiveStore;
@@ -1215,6 +1216,11 @@ export async function syncMemoryChannels(
     try {
       const info = await backfillChannel(client, channelId, botId, store, limit);
       if (info.guildId) synced.set(channelId, info.guildId);
+      if (info.guildId && info.added && options.archiveSynced) {
+        void options.archiveSynced(info.guildId, channelId, botId).catch(() => {
+          console.warn("[threads] 歷史分享索引未完成，下一輪接續");
+        });
+      }
       if (autoMemory && info.guildId) {
         const pendingAuthors = store.listAuthorsPendingExtraction(channelId, botId);
         if (pendingAuthors.length > 0) {

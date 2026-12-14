@@ -11,13 +11,13 @@ type Link = { key: string; code: string; url: string };
 type Job = Link & { guild: string; score: number; at: number; author: string };
 const links = /(?:^|[^\w./-])https?:\/\/(?:www\.)?threads\.(?:com|net)\/(@[\w.]{1,30}\/post|t|share)\/([\w-]{1,48})(?=[/?#\s>)，。！、]|$)/giu;
 
-export function sharedLinks(text: string): Link[] {
+export function sharedLinks(text: string, limit = Infinity): Link[] {
   const found = new Map<string, Link>();
   for (const [, path, code] of text.matchAll(links)) {
     if (!path || !code) continue;
     const key = (path.toLowerCase() === "share" ? "share:" : "post:") + code;
     if (!found.has(key) || path.startsWith("@")) found.set(key, { key, code, url: "https://www.threads.com/" + path + "/" + code });
-    if (found.size >= 3) break;
+    if (found.size >= limit) break;
   }
   return [...found.values()];
 }
@@ -32,11 +32,10 @@ function candidates(guild: string, messages: Sample[], now: number) {
   }
   const jobs: Job[] = [];
   for (const m of messages) {
-    if (now - m.at > 14 * day) continue;
     const people = replies.get(m.id);
     people?.delete(m.author);
     const points = 3 + 2 * (people?.size ?? 0) + (m.reactions ?? 0) + (m.mentioned ? 2 : 0);
-    const score = points * 2 ** (Math.min(0, m.at - now) / (3 * day));
+    const score = points * Math.max(0.02, 2 ** (Math.min(0, m.at - now) / (3 * day)));
     for (const link of sharedLinks(m.text)) jobs.push({ ...link, guild, score, at: m.at, author: m.author });
   }
   return jobs.sort((a, b) => b.score - a.score || b.at - a.at);
@@ -53,17 +52,20 @@ export class ShareLearning {
   private stop = new AbortController();
   private running = new Map<string, Promise<string[]>>();
   private queue = new Map<string, Job>();
+  private history = new Map<string, Job>();
   private draining = false;
+  get log() { return this.options.log; }
+  get signal() { return this.stop.signal; }
   private retry = new Map<string, number>();
   constructor(private options: Options) {
     options.db.exec("CREATE TABLE IF NOT EXISTS threads_share_topics (guild TEXT, link TEXT, keywords TEXT, seen INTEGER, canonical TEXT, PRIMARY KEY(guild,link))");
   }
 
-  close() { this.stop.abort(); this.queue.clear(); }
+  close() { this.stop.abort(); this.queue.clear(); this.history.clear(); }
 
   private cached(job: Job): string[] | undefined {
-    const row = this.options.db.prepare("SELECT keywords FROM threads_share_topics WHERE guild=? AND link=? AND seen>?")
-      .get(job.guild, job.key, Date.now() - 14 * day);
+    const row = this.options.db.prepare("SELECT keywords FROM threads_share_topics WHERE guild=? AND link=?")
+      .get(job.guild, job.key);
     if (!row) return;
     return (JSON.parse(String(row.keywords)) as unknown[]).filter(valid);
   }
@@ -119,7 +121,7 @@ export class ShareLearning {
 
   observe(guild: string, text: string) {
     if (this.stop.signal.aborted) return;
-    for (const link of sharedLinks(text)) {
+    for (const link of sharedLinks(text, 3)) {
       if (this.queue.size >= 32) break;
       this.queue.set(guild + ":" + link.key, { ...link, guild, score: 0, author: "", at: Date.now() });
     }
@@ -129,14 +131,39 @@ export class ShareLearning {
   private async drain() {
     this.draining = true;
     try {
-      while (this.queue.size) {
+      let completed = 0, failed = 0;
+      while (this.queue.size || this.history.size) {
         await timers.setTimeout(2000, undefined, { signal: this.stop.signal, ref: false });
-        const [key, job] = this.queue.entries().next().value!;
+        if (this.stop.signal.aborted) return;
+        const item = this.queue.entries().next().value ?? this.history.entries().next().value;
+        if (!item) break;
+        const [key, job] = item;
         this.queue.delete(key);
+        const historical = this.history.delete(key);
         await this.learn(job);
+        if (historical && !this.stop.signal.aborted) {
+          if (this.cached(job)) completed++;
+          else failed++;
+          if (!this.history.size || (completed + failed) % 10 === 0) {
+            this.log?.("[threads] 歷史分享補讀｜完成 " + completed + "｜待重試 " + failed + "｜剩餘 " + this.history.size);
+          }
+        }
       }
     } catch { /* 關閉或資料庫忙碌時，下一輪從封存補讀。 */ }
     finally { this.draining = false; }
+  }
+
+  // Discord 第一次回填可能比熱門查詢慢，頻道同步結束時也接收較晚到達的歷史。
+  enqueueHistory(guild: string, messages: Sample[]) {
+    if (this.signal.aborted) return;
+    const now = Date.now();
+    const known = new Set(this.options.db.prepare("SELECT link FROM threads_share_topics WHERE guild=?").all(guild).map(row => row.link));
+    for (const job of candidates(guild, messages, now)) {
+      const key = guild + ":" + job.key;
+      if (known.has(job.key) || this.history.has(key) || this.running.has(key) || (this.retry.get(key) ?? 0) > now) continue;
+      this.history.set(key, job);
+    }
+    if (!this.draining && this.history.size) void this.drain();
   }
 
   async profile(guild: string, messages: Sample[], signal: AbortSignal): Promise<Interest[]> {
@@ -144,20 +171,22 @@ export class ShareLearning {
     this.stop.signal.throwIfAborted();
     const now = Date.now();
     const jobs = candidates(guild, messages, now);
-    this.options.db.prepare("DELETE FROM threads_share_topics WHERE seen<=?").run(now - 14 * day);
     for (const [key, until] of this.retry) if (until <= now) this.retry.delete(key);
     const selected = new Map<string, Job>();
     for (const job of jobs) if (!selected.has(job.key)) selected.set(job.key, job);
-    const missing = [...selected.values()].filter(job => !this.cached(job));
+    const known = new Set(this.options.db.prepare("SELECT link FROM threads_share_topics WHERE guild=?").all(guild).map(row => row.link));
+    const missing = [...selected.values()].filter(job => !known.has(job.key));
     const ready = missing.filter(job => !this.retry.has(guild + ":" + job.key));
     let count = 0;
     for (const job of ready.slice(0, 4)) {
       if (signal.aborted || this.stop.signal.aborted || Date.now() - now >= 35000) break;
+      this.history.delete(guild + ":" + job.key);
       await this.learn(job);
       count++;
     }
     signal.throwIfAborted();
     this.stop.signal.throwIfAborted();
+    if (ready.length > count) this.enqueueHistory(guild, messages);
     const originals = new Set<string>();
     const rows = this.options.db.prepare("SELECT link, canonical, keywords FROM threads_share_topics WHERE guild=?").all(guild);
     const indexed = new Map(rows.map(row => [String(row.link), row]));
@@ -180,7 +209,7 @@ export class ShareLearning {
       }
     }
     const result = [...scores].map(([query, authors]) => ({
-      query, originals, shared: true, weight: [...authors.values()].reduce((a, b) => a + b, 0) + (authors.size - 1) * 4,
+      query, originals, shared: true, weight: [...authors.values()].reduce((a, b) => a + b, 0) + Math.max(0, [...authors.values()].filter(n => n >= 1).length - 1) * 4,
     })).sort((a,b) => b.weight - a.weight);
     this.options.log?.("[threads] 分享分析｜連結 " + selected.size + "｜沿用 " + (selected.size - missing.length) +
       "｜本輪嘗試 " + count + "｜興趣 " + result.length + "｜待補 " + missing.filter(job => !indexed.has(job.key)).length);

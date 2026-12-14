@@ -1,3 +1,5 @@
+import { setImmediate as yieldToChat } from "node:timers/promises";
+import { sharedLinks } from "./threads-shares.js";
 import type { Client } from "discord.js";
 import type { DatabaseSync } from "node:sqlite";
 
@@ -26,12 +28,70 @@ const categories: [string, RegExp][] = [
 
 export type Interest = { query: string; weight: number; shared?: boolean; originals?: ReadonlySet<string> };
 export type Profiles = Map<string, Interest[]>;
-export type Sample = { mentioned?: boolean; id: string; author: string; at: number; text: string; parent?: string; reactions?: number };
+export type Sample = { tags?: string[]; mentioned?: boolean; id: string; author: string; at: number; text: string; parent?: string; reactions?: number };
 const day = 86400000;
+
+function classify(text: string) {
+  const body = text.replace(/https?:\/\/\S+|<[^>]+>/gi, "");
+  return categories.filter(([, pattern]) => pattern.test(body)).map(([query]) => query);
+}
+
+// 每則封存訊息都保留完成標記，無興趣的訊息也不用在重啟後重新分析。
+// 僅索引分類和已去除追蹤參數的公開連結，不複製 Discord 原文。
+export async function archiveSignals(db: DatabaseSync, channel: string, bot: string, signal: AbortSignal,
+  log?: (line: string) => void) {
+  signal.throwIfAborted();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS threads_archive_signals (
+      channel TEXT, message TEXT, tags TEXT NOT NULL, links TEXT NOT NULL, PRIMARY KEY(channel,message)
+    );
+    CREATE TRIGGER IF NOT EXISTS threads_archive_edit AFTER UPDATE OF content ON channel_messages
+      WHEN new.content <> old.content BEGIN
+        DELETE FROM threads_archive_signals WHERE channel=old.channel_id AND message=old.message_id;
+      END;
+    CREATE TRIGGER IF NOT EXISTS threads_archive_delete AFTER DELETE ON channel_messages BEGIN
+      DELETE FROM threads_archive_signals WHERE channel=old.channel_id AND message=old.message_id;
+    END;
+  `);
+  const page = db.prepare("SELECT m.rowid AS seq,m.message_id AS id,m.content FROM channel_messages m " +
+    "WHERE m.channel_id=? AND m.author_id<>? AND m.rowid>? AND NOT EXISTS " +
+    "(SELECT 1 FROM threads_archive_signals s WHERE s.channel=m.channel_id AND s.message=m.message_id) " +
+    "ORDER BY m.rowid LIMIT 400");
+  const save = db.prepare("INSERT OR IGNORE INTO threads_archive_signals VALUES (?,?,?,?)");
+  let after = 0, processed = 0;
+  for (;;) {
+    signal.throwIfAborted();
+    db.exec("BEGIN IMMEDIATE");
+    let size = 0;
+    try {
+      const rows = page.all(channel, bot, after);
+      size = rows.length;
+      for (const row of rows) {
+        const text = String(row.content);
+        save.run(channel, row.id!, JSON.stringify(classify(text)), sharedLinks(text).map(link => link.url).join(" "));
+        after = Number(row.seq);
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    processed += size;
+    if (size < 400) break;
+    if (processed % 2000 === 0) log?.("[threads] 歷史興趣整理中｜本次已處理 " + processed + " 則");
+    await yieldToChat(undefined, { signal });
+  }
+  const rows = db.prepare("SELECT m.message_id id,m.author_id author,m.created_at atTime,m.reply_to_id parent,s.tags,s.links " +
+    "FROM channel_messages m JOIN threads_archive_signals s ON s.channel=m.channel_id AND s.message=m.message_id " +
+    "WHERE m.channel_id=? AND m.author_id<>? AND (s.tags<>'[]' OR s.links<>'' OR m.reply_to_id IS NOT NULL)").all(channel, bot);
+  log?.("[threads] 歷史興趣索引完成｜新處理 " + processed + " 則｜含分享 " + rows.filter(r => r.links).length + " 則");
+  return rows.map(row => ({ id: String(row.id), author: String(row.author), at: Number(row.atTime),
+    parent: row.parent ? String(row.parent) : undefined, text: String(row.links), tags: JSON.parse(String(row.tags)) as string[] }));
+}
 
 export function rankInterests(messages: Sample[], now: number): Interest[] {
   const replies = new Map<string, Set<string>>();
-  const recent = messages.filter(m => m.at <= now && now - m.at < 14 * day);
+  const recent = messages.filter(m => m.at <= now);
   for (const m of recent) {
     if (!m.parent) continue;
     const authors = replies.get(m.parent) ?? new Set<string>();
@@ -41,13 +101,12 @@ export function rankInterests(messages: Sample[], now: number): Interest[] {
   const scores = new Map<string, Map<string, number>>();
   for (const m of recent) {
     const shared = /https?:\/\/(?:www\.)?threads\.(?:net|com)\//i.test(m.text);
-    const body = m.text.replace(/https?:\/\/\S+|<[^>]+>/gi, "");
+
     const people = replies.get(m.id);
     people?.delete(m.author);
     const engagement = 1 + Math.min(3, people?.size ?? 0) + Math.min(3, m.reactions ?? 0) + (shared ? 2 : 0);
-    const value = engagement * 2 ** ((m.at - now) / (3 * day));
-    for (const [query, pattern] of categories) {
-      if (!pattern.test(body)) continue;
+    const value = engagement * Math.max(0.02, 2 ** ((m.at - now) / (3 * day)));
+    for (const query of m.tags ?? classify(m.text)) {
       const authors = scores.get(query) ?? new Map<string, number>();
       authors.set(m.author, (authors.get(m.author) ?? 0) + value);
       scores.set(query, authors);
@@ -61,8 +120,7 @@ export function rankInterests(messages: Sample[], now: number): Interest[] {
 export async function guildInterests(client: Client<true>, db: DatabaseSync, channels: ReadonlySet<string>, signal: AbortSignal,
   shares?: import("./threads-shares.js").ShareLearning) {
   const groups = new Map<string, Sample[]>();
-  const recent = db.prepare("SELECT message_id id, author_id author, created_at atTime, content, reply_to_id parent " +
-    "FROM channel_messages WHERE channel_id=? AND created_at>=? AND author_id<>? ORDER BY created_at DESC LIMIT 600");
+
   const now = Date.now();
   for (const id of channels) {
     signal.throwIfAborted();
@@ -70,10 +128,8 @@ export async function guildInterests(client: Client<true>, db: DatabaseSync, cha
     if (!channel?.isTextBased() || channel.isDMBased() || !channel.viewable ||
         !channel.permissionsFor(client.user)?.has("ReadMessageHistory")) continue;
     const messages = new Map<string, Sample>();
-    for (const row of recent.all(id, now - 14 * day, client.user.id)) {
-      messages.set(String(row.id), { id: String(row.id), author: String(row.author), at: Number(row.atTime),
-        text: String(row.content), parent: row.parent ? String(row.parent) : undefined });
-    }
+    const saved = await archiveSignals(db, id, client.user.id, signal, shares?.log);
+    for (const row of saved) messages.set(row.id, row);
     // 歷史表沒有反應和連結預覽。只補最近一頁，不另存訊息或成員身分。
     const page = await channel.messages.fetch({ limit: 100, cache: false }).catch(() => undefined);
     for (const m of page?.values() ?? []) {

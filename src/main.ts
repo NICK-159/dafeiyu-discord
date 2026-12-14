@@ -606,6 +606,11 @@ async function main(): Promise<void> {
     client = await startDiscordBot({
       emojiCatalog,
       observeThreads: shareLearning?.observe.bind(shareLearning),
+      archiveSynced: shareLearning ? async (guild, channel, bot) => {
+        const { archiveSignals } = await import("./threads-interests.js");
+        const messages = await archiveSignals(db, channel, bot, shareLearning.signal, shareLearning.log);
+        shareLearning.enqueueHistory(guild, messages);
+      } : undefined,
       ...(config.tools.reader && !/^(0|false|off|no)$/i.test(process.env.THREADS_TRENDS_ENABLED?.trim() ?? "") ? {
         threadsReport: (guild: string) => trends?.report(guild) ?? "Threads 見聞尚未就緒。",
       } : {}),
