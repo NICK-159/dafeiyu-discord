@@ -10,7 +10,7 @@ import { MastraStorageExporter, Observability } from "@mastra/observability";
 import { z } from "zod";
 import { discordAgent, generateReply } from "./bot-agent.mjs";
 
-// 只轉存白名單欄位。需要顯示對話時，另外附上經過遮罩的實際 Strata 請求和工具資料。
+// 只轉存白名單欄位。需要顯示對話時，另外附上經過遮罩的實際 Seppia 請求和工具資料。
 const visible = new Set([
   SpanType.WORKFLOW_RUN, SpanType.WORKFLOW_STEP, SpanType.AGENT_RUN, SpanType.MODEL_GENERATION,
   SpanType.MODEL_STEP, SpanType.MODEL_INFERENCE, SpanType.TOOL_CALL, SpanType.PROCESSOR_RUN,

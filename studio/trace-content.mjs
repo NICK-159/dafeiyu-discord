@@ -48,7 +48,7 @@ export function createRedactor(env = process.env) {
   return value => clean(value);
 }
 
-// 一輪一份，僅收集送往 Strata 的訊息與工具定義，不讀 HTTP headers、模型連線設定或思考鏈。
+// 一輪一份，僅收集送往 Seppia 的訊息與工具定義，不讀 HTTP headers、模型連線設定或思考鏈。
 export function captureTurn(plan, clean, preview) {
   const question = clean(plan.question);
   const steps = [];

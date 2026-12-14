@@ -130,7 +130,7 @@ for (const full of [true, false]) {
   });
 }
 
-test("單一 Threads 分享先預讀一次，只發一次 Strata 請求並保留處理器追蹤", async t => {
+test("單一 Threads 分享先預讀一次，只發一次 Seppia 請求並保留處理器追蹤", async t => {
   const { turns, read } = await setup(t);
   const registry = new ToolRegistry();
   const events: string[] = [];
@@ -228,7 +228,9 @@ test("文字工具往返、語音串流、快取與標記沿用相同請求，St
   assert.deepEqual(await exercise(true), await exercise(false));
   const spans = await read(3);
   assert.equal(spans.filter(s => s.spanType === "agent_run").length, 3);
-  assert.equal(spans.filter(s => s.spanType === "model_generation").length, 3);
+  const generations = spans.filter(s => s.spanType === "model_generation");
+  assert.equal(generations.length, 3);
+  assert.ok(generations.every(s => s.name.includes("dafeiyu-seppia")));
   assert.equal(spans.filter(s => s.spanType === "model_inference").length, 4);
   assert.ok(spans.some(s => s.entityId === "clock" && s.spanType === "tool_call"));
   assert.ok(spans.some(s => s.entityId === "discord-voice"));

@@ -24,7 +24,7 @@ async function run(input: Example[], history: boolean, name: string) {
     catch (error) {
       if (!baseline && error instanceof Error && "kind" in error && error.kind === "invalid_response") throw new Error("empty-response");
       failed = true;
-      throw new Error("Strata request failed");
+      throw new Error("Seppia request failed");
     }
   }};
   const a = new AutoMemoryExtractor(measured, store, {
@@ -69,7 +69,7 @@ async function run(input: Example[], history: boolean, name: string) {
               else await extractC(measured,ex.text,state,"current",Date.now());
             }
             catch (error) {
-              if (!(error instanceof Error) || !["invalid-json","invalid-batch","empty-response","Strata request failed"].includes(error.message)) throw error;
+              if (!(error instanceof Error) || !["invalid-json","invalid-batch","empty-response","Seppia request failed"].includes(error.message)) throw error;
               failed = true;
             }
           }

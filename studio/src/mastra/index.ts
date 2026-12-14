@@ -1,3 +1,4 @@
+import { modelAlias, providerAlias } from "../../model-alias.mjs";
 import type { ProcessLLMRequestArgs } from "@mastra/core/processors";
 import { SpanType } from "@mastra/core/observability";
 import { registerApiRoute } from "@mastra/core/server";
@@ -32,8 +33,8 @@ const model = env.LLM_MODEL?.trim();
 if (!endpoint || !model) throw new Error("請先設定主專案的 LLM_API_URL 和 LLM_MODEL");
 
 let active = 0, busyUntil = 0;
-const strata = createOpenAICompatible({
-  name: "strata",
+const seppia = createOpenAICompatible({
+  name: providerAlias,
   baseURL: "http://localhost/v1",
   includeUsage: true,
   // 只把金鑰放進送往既有端點的請求，Studio 只看得到模型別名。
@@ -105,7 +106,7 @@ const fish = new FishAgent({
   name: "大肥魚",
   instructions: () => [baseInstructions, trends?.prompt(Number(env.LLM_CONTEXT_TOKENS || 4096)
     - estimateTokens(baseInstructions) - Number(env.LLM_MAX_OUTPUT_TOKENS || 512) - 800)].filter(Boolean).join("\n\n"),
-  model: strata.chatModel("dafeiyu-strata"),
+  model: seppia.chatModel(modelAlias),
   tools: () => ({ clock, ...threads?.tools() }),
   defaultOptions: threads?.defaultOptions,
   skills: threads?.skills ?? [],

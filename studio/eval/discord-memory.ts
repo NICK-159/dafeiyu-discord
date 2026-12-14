@@ -13,7 +13,7 @@ import { ChatEngine } from "../../src/core/chat.js";
 import { buildTextReplyContext } from "../../src/discord/reply-context.js";
 import { voicePreferences, type Member } from "../../src/memory/working.js";
 
-// 僅合成成員與獨立記憶體資料庫。實際呼叫現有 Strata，從 Studio 的路由讀回模型輸入。
+// 僅合成成員與獨立記憶體資料庫。實際呼叫現有 Seppia，從 Studio 的路由讀回模型輸入。
 async function run() {
   const db = (id: string) => new LibSQLStore({ id, url: ":memory:" });
   const traces = db("eval-traces");

@@ -8,11 +8,11 @@ Windows 啟動大肥魚 Bot 後，預設會一起啟動 Studio。等終端機顯
 
 在專案根目錄執行 `npm --prefix studio ci` 安裝套件。Bot 與 Studio 要使用同一份專案目錄。預設啟用 `MASTRA_BOT_ENABLED=true`，更新後要重新啟動兩個程序。Bot 啟動時會印出 Workflow 是否成功接入。Studio 可以稍後再開，Bot 不需要透過 HTTP 呼叫 Studio。
 
-在 Studio 的 **Traces** 選擇工作流程，找 `discord-text`（文字）或 `discord-voice`（語音）。展開 `model-and-tools` → `discord-dafeiyu` → `dafeiyu-strata`，可查看各步推論耗時、端點回報的輸入及快取 token 和工具呼叫。查詢工具後，下一步推論會收到該工具的結果。一次推論若包含底層 HTTP 重試，Trace 仍會顯示為同一步。 `append` 表示沿用逐字稿，實際快取量以 `cachedTokens` 為準。沒回報用量時不估算。追蹤從主對話推論開始，未涵蓋前置 RAG、ASR 或後續 TTS 及播放。語音首段仍可在整輪完成前交給 TTS。
+在 Studio 的 **Traces** 選擇工作流程，找 `discord-text`（文字）或 `discord-voice`（語音）。展開 `model-and-tools` → `discord-dafeiyu` → `dafeiyu-seppia`，可查看各步推論耗時、端點回報的輸入及快取 token 和工具呼叫。查詢工具後，下一步推論會收到該工具的結果。一次推論若包含底層 HTTP 重試，Trace 仍會顯示為同一步。 `append` 表示沿用逐字稿，實際快取量以 `cachedTokens` 為準。沒回報用量時不估算。追蹤從主對話推論開始，未涵蓋前置 RAG、ASR 或後續 TTS 及播放。語音首段仍可在整輪完成前交給 TTS。
 
-文字與語音 Workflow 都由 Bot 專用的 Mastra Agent 執行主對話。Agent 依照每輪工具清單調用工具，將結果交回模型，再產生回覆。ChatEngine 負責人設、逐字稿、圖片、工具額度與原有的 Strata 請求格式。工具參數在 Bot 內部保留，Agent 以當輪的呼叫編號派發。語音沿用原有的串流預覽與打斷處理。Studio 聊天用的是另一個 Agent，在測試室修改指令沒有改動 Bot 的效果。
+文字與語音 Workflow 都由 Bot 專用的 Mastra Agent 執行主對話。Agent 依照每輪工具清單調用工具，將結果交回模型，再產生回覆。ChatEngine 負責人設、逐字稿、圖片、工具額度與原有的 Seppia 請求格式。工具參數在 Bot 內部保留，Agent 以當輪的呼叫編號派發。語音沿用原有的串流預覽與打斷處理。Studio 聊天用的是另一個 Agent，在測試室修改指令沒有改動 Bot 的效果。
 
-預設 `MASTRA_TRACE_CONTENT=true`。Workflow 顯示提問與整理後的回覆，Agent 顯示本輪輸入與模型回覆。每一步 inference 顯示實際送到 Strata 的訊息、工具定義及模型輸出。工具步驟可查看參數與回傳結果。輸入可能包含私人記憶、RAG 片段與近期聊天。程式會遮蔽已知金鑰、常見憑證與識別碼，將內嵌圖片換成格式和大小。遮罩無法辨識所有私人內容，請妥善保管本機資料。設定 `MASTRA_TRACE_CONTENT=false` 並重新啟動 Bot 之後，新追蹤只記錄步驟和統計。既有追蹤不變。
+預設 `MASTRA_TRACE_CONTENT=true`。Workflow 顯示提問與整理後的回覆，Agent 顯示本輪輸入與模型回覆。每一步 inference 顯示實際送到 Seppia 的訊息、工具定義及模型輸出。工具步驟可查看參數與回傳結果。輸入可能包含私人記憶、RAG 片段與近期聊天。程式會遮蔽已知金鑰、常見憑證與識別碼，將內嵌圖片換成格式和大小。遮罩無法辨識所有私人內容，請妥善保管本機資料。設定 `MASTRA_TRACE_CONTENT=false` 並重新啟動 Bot 之後，新追蹤只記錄步驟和統計。既有追蹤不變。
 
 ### 查看圖片與影片拼圖
 
@@ -24,9 +24,9 @@ Trace 存在本機 `data/studio/traces.db`，其中也會包含 Studio 自己的
 
 ## 本機測試室
 
-Studio 聊天仍由獨立的 Mastra Agent 處理，使用 Git 主工作目錄的 Strata 設定和人設。測試室提供串流回覆、台北時間工具與最近 16 則訊息的對話記憶。可用 Threads 切換對話。測試室的聊天內容留在原有的 `.local/studio.db`，不會送到 Discord。測試室的 Working Memory 與 Discord 的正式記憶仍然分開。請勿輸入密鑰或私人資訊。
+Studio 聊天仍由獨立的 Mastra Agent 處理，使用 Git 主工作目錄的 Seppia 設定和人設。測試室提供串流回覆、台北時間工具與最近 16 則訊息的對話記憶。可用 Threads 切換對話。測試室的聊天內容留在原有的 `.local/studio.db`，不會送到 Discord。測試室的 Working Memory 與 Discord 的正式記憶仍然分開。請勿輸入密鑰或私人資訊。
 
-在專案根目錄執行 `npm --prefix studio run eval:bot`，可使用現有區網 Strata 比較兩條主對話流程。腳本交替使用相同問題與人設，將每組首輪排除於延續輪統計。語音計時以第一段可合成文字為準，沒有可提前合成的片段時使用完整回覆時間。此測試不登入 Discord，也不合成或播放音訊。
+在專案根目錄執行 `npm --prefix studio run eval:bot`，可使用現有區網 Seppia 比較兩條主對話流程。腳本交替使用相同問題與人設，將每組首輪排除於延續輪統計。語音計時以第一段可合成文字為準，沒有可提前合成的片段時使用完整回覆時間。此測試不登入 Discord，也不合成或播放音訊。
 
 ## Threads 唯讀技能
 
@@ -84,7 +84,7 @@ DBeaver 可查 `working_memory_facts` 的「說話習慣」與「專屬玩笑」
 
 ## 個人記憶離線評測
 
-從專案根目錄執行以下指令，使用既有區網 Strata。評測會發出模型請求，執行時會占用推論資源。無須啟動 Discord 或 Studio 服務。
+從專案根目錄執行以下指令，使用既有區網 Seppia。評測會發出模型請求，執行時會占用推論資源。無須啟動 Discord 或 Studio 服務。
 
 | 指令 | 用途 |
 |---|---|
@@ -104,7 +104,7 @@ C 對於明確改名、停止遊玩等句型，會先和既有項目核對。能
 
 ## 多輪個人記憶測試
 
-在 Windows 的專案根目錄執行 `npm.cmd --prefix studio run lab:profile -- --volatile`。這會以暫存記憶體透過現有 Strata 測試 C。省略 `-- --volatile` 會使用本工作樹的 `data/profile-eval/lab.db`，程式重啟後仍能讀到個人檔案和刪除時間。每次只開一個測試程序，只用虛構資料。所有輸入共用同一個本機測試身分。
+在 Windows 的專案根目錄執行 `npm.cmd --prefix studio run lab:profile -- --volatile`。這會以暫存記憶體透過現有 Seppia 測試 C。省略 `-- --volatile` 會使用本工作樹的 `data/profile-eval/lab.db`，程式重啟後仍能讀到個人檔案和刪除時間。每次只開一個測試程序，只用虛構資料。所有輸入共用同一個本機測試身分。
 
 逐行輸入以下範例。一般發言由模型與規則判斷，結果可能不同。
 
@@ -152,7 +152,7 @@ C 對於明確改名、停止遊玩等句型，會先和既有項目核對。能
 
 | 指令 | 用途 |
 |---|---|
-| `npm.cmd --prefix studio run eval:discord-memory` | 使用虛構成員、記憶體資料庫和現有 Strata，從 Studio 追蹤核對文字與語音模型輸入、輸出及成員隔離。無須登入 Discord |
+| `npm.cmd --prefix studio run eval:discord-memory` | 使用虛構成員、記憶體資料庫和現有 Seppia，從 Studio 追蹤核對文字與語音模型輸入、輸出及成員隔離。無須登入 Discord |
 | `npm.cmd --prefix studio run eval:turns` | 對暫存 Mastra 個人檔案執行多輪測試，讀回最後狀態 |
 | `npm.cmd --prefix studio run eval:profile -- --v3` | 對原有單輪案例測第三版，亦可附加 `--transfer` 或 `--holdout` |
 

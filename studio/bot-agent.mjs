@@ -1,3 +1,4 @@
+import { modelAlias, providerAlias } from "./model-alias.mjs";
 import { tracePrefetch } from "./threads-trace.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Agent } from "@mastra/core/agent";
@@ -27,7 +28,7 @@ export function discordAgent() {
   });
 }
 
-// 只取 Agent 上一步實際交回的工具結果。使用內部 ID 對回順序，原始 ID 只用於 Strata。
+// 只取 Agent 上一步實際交回的工具結果。使用內部 ID 對回順序，原始 ID 只用於 Seppia。
 function toolResults(prompt, previous) {
   if (!previous.length) return [];
   const results = new Map();
@@ -45,7 +46,7 @@ function toolResults(prompt, previous) {
   });
 }
 
-// Mastra 管理工具迴圈。自訂模型介面沿用同一份 Strata 逐字稿，不讓 SDK 改寫快取前綴、圖片或工具 JSON。
+// Mastra 管理工具迴圈。自訂模型介面沿用同一份 Seppia 逐字稿，不讓 SDK 改寫快取前綴、圖片或工具 JSON。
 // 語音的串流預覽由原本的 SSE 接收器直接交給 TTS，無須等待 Agent 彙整最終文字。
 export async function generateReply(agent, plan, tracingContext, capture) {
   let step = 0;
@@ -55,7 +56,7 @@ export async function generateReply(agent, plan, tracingContext, capture) {
 
   const tools = Object.fromEntries([...new Set([...plan.toolNames, "unknown"])].map(name => [name, createTool({
     id: name,
-    description: "執行本輪 Strata 指定的工具",
+    description: "執行本輪 Seppia 指定的工具",
     inputSchema: z.object({ id: z.string() }).strict(),
     execute: ({ id }) => {
       const job = previous.find(job => job.id === id);
@@ -77,8 +78,8 @@ export async function generateReply(agent, plan, tracingContext, capture) {
   const model = {
     prepareInput: plan.prepareInput,
     specificationVersion: "v2",
-    provider: "strata",
-    modelId: "dafeiyu-strata",
+    provider: providerAlias,
+    modelId: modelAlias,
     supportedUrls: {},
     async doGenerate({ prompt }) {
       try {
@@ -106,7 +107,7 @@ export async function generateReply(agent, plan, tracingContext, capture) {
         };
       } catch (error) {
         failure ??= error;
-        throw new Error("Strata 推論中斷");
+        throw new Error("Seppia 推論中斷");
       }
     },
   };

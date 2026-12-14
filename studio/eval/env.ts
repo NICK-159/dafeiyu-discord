@@ -10,7 +10,7 @@ const env = parse(readFileSync(resolve(root,".env")));
 export const config = loadAppConfig(Object.fromEntries(Object.entries(env).filter(([k]) => /^(LLM_|MEMORY_|CONVERT_)/.test(k))));
 const endpoint = new URL(config.llm.apiUrl);
 if (!/^(localhost|\[::1\]|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)$/.test(endpoint.hostname)) {
-  throw new Error("僅允許本機或區網 Strata");
+  throw new Error("僅允許本機或區網 Seppia");
 }
 const localFetch: typeof fetch = (input, init) => fetch(input, { ...init, redirect: "error" });
 const auxiliaryConfig=createAuxiliaryLlmConfig(config.llm, config.llm.auxReasoningEffort);
