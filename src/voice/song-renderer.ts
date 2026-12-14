@@ -36,9 +36,15 @@ interface Settings {
   keepSources?: boolean;
   residentBatch?: boolean;
   raiseLowPhrases?: boolean;
+  guideLeadPitch?: boolean;
 }
 
-const worker = fileURLToPath(new URL("../../scripts/singing/giant_rvc.py", import.meta.url));
+// 常駐、單次推論與快取都使用同一組入口。Giant 分軌固定走原本的腳本。
+export function songWorkerScripts(guideLeadPitch = true) {
+  const giant = fileURLToPath(new URL("../../scripts/singing/giant_rvc.py", import.meta.url));
+  return { giant, rvc: guideLeadPitch ? path.join(path.dirname(giant), "guided_rvc.py") : giant };
+}
+
 // 由 SongYouTube 統一管理重試，避免下載器在遇到驗證時自行重送。
 const youtubeArgs = ["--ignore-config", "--no-playlist", "--no-progress", "--socket-timeout", "15",
   "--retries", "0", "--extractor-retries", "0", "--fragment-retries", "0", "--file-access-retries", "0"];
@@ -75,6 +81,7 @@ export function workerProgress(line: string): string | undefined {
   if (line === "DFY:octave") return "④ 低音樂句升八度，RVC C 換聲中";
   if (line === "DFY:single") return "② 顯存不足，本首改用單段分軌";
   if (line === "DFY:activity") return "③ 偵測人聲活動";
+  if (line === "DFY:lead") return "③ 比對主唱與合軌音高";
   if (line === "DFY:convert") return "④ RVC C 合併主唱與和聲換聲";
   if (line === "DFY:mix") return "⑤ 混合伴奏與歌聲";
   const match = /^DFY:split:(\d{1,4}):(\d{1,4})$/.exec(line);
@@ -166,6 +173,7 @@ export class GiantRvcRenderer implements SongRenderer {
   private readonly sources?: SongSources;
   private readonly cache: string;
   private readonly settings: Settings;
+  private readonly scripts: ReturnType<typeof songWorkerScripts>;
 
   constructor(private readonly config: string,
     private readonly ytDlp = (args: string[], signal: AbortSignal, timeout: number) =>
@@ -176,6 +184,7 @@ export class GiantRvcRenderer implements SongRenderer {
     if ((cfg.keepSources !== undefined && typeof cfg.keepSources !== "boolean") ||
         (cfg.residentBatch !== undefined && typeof cfg.residentBatch !== "boolean") ||
         (cfg.raiseLowPhrases !== undefined && typeof cfg.raiseLowPhrases !== "boolean") ||
+        (cfg.guideLeadPitch !== undefined && typeof cfg.guideLeadPitch !== "boolean") ||
         !Array.isArray(cfg.songs) || !Array.isArray(cfg.giantImports) ||
         cfg.songs.some(s => typeof s.title !== "string" || !s.title.trim() ||
           (s.aliases !== undefined && (!Array.isArray(s.aliases) || s.aliases.some(a => typeof a !== "string")))) ||
@@ -184,6 +193,7 @@ export class GiantRvcRenderer implements SongRenderer {
       throw new Error("唱歌設定需要完整路徑");
     }
     this.settings = cfg;
+    this.scripts = songWorkerScripts(cfg.guideLeadPitch);
     this.thumbnail = createSongThumbnailLoader(path.join(this.cache, "covers"), cfg.youtube === true);
     if (cfg.keepSources) this.sources = new SongSources(path.join(path.dirname(config), "sources"));
   }
@@ -206,9 +216,9 @@ export class GiantRvcRenderer implements SongRenderer {
     const env = workerEnv();
     const config = path.resolve(this.config);
     const release = () => this.release();
-    const giant = new SongWorker(this.settings.giantPython, [worker, "giant", config], env, release);
+    const giant = new SongWorker(this.settings.giantPython, [this.scripts.giant, "giant", config], env, release);
     try {
-      const rvc = new SongWorker(this.settings.rvcPython, [worker, "rvc", config], env, release);
+      const rvc = new SongWorker(this.settings.rvcPython, [this.scripts.rvc, "rvc", config], env, release);
       const pair = { giant, rvc };
       this.pair = pair;
       await Promise.all([giant.ready(signal), rvc.ready(signal)]);
@@ -240,7 +250,7 @@ export class GiantRvcRenderer implements SongRenderer {
     const record = this.youtube.recall(id, title);
     const known = id ?? record?.song.videoId;
     if (known) {
-      // 沿用舊雜湊。即使舊版沒有留下標題，也能以影片 ID 確認。
+      // 只命中目前設定的轉唱檔。缺少標題時仍可用影片 ID 確認。
       const candidate = record?.song ?? { videoId: known, title: "已轉唱歌曲 " + known };
       if (existsSync(this.cache) && await cachedMix(await this.cachePath(candidate))) return candidate;
       const saved = await this.sources?.lookup(known);
@@ -269,8 +279,13 @@ export class GiantRvcRenderer implements SongRenderer {
 
   private async cachePath(song: Song): Promise<string> {
     const cfg = this.settings;
-    const files = [worker, cfg.giantYaml, cfg.giantWeights, cfg.rvcIndex,
+    const files = [this.scripts.giant, cfg.giantYaml, cfg.giantWeights, cfg.rvcIndex,
       ...["weights/dfyUV100.pth", "hubert_base/pytorch_model.bin", "rmvpe/rmvpe.pt"].map(f => path.join(cfg.rvcRoot, "assets", f))];
+    // 主唱校音與原合軌模式各自快取轉唱結果，共用原曲及影片資料。
+    if (this.scripts.rvc !== this.scripts.giant) {
+      const dir = path.dirname(this.scripts.rvc);
+      files.push(this.scripts.rvc, path.join(dir, "lead_pitch.py"), path.join(dir, "phrase_register.py"));
+    }
     if ("file" in song) files.push(song.file);
     const hash = createHash("sha256").update("giant-rvc-c-v1").update("videoId" in song ? song.videoId : "local");
     hash.update(cfg.residentBatch === false ? "single" : "batch2");
@@ -354,7 +369,7 @@ export class GiantRvcRenderer implements SongRenderer {
           progress(label, readyAt);
         };
         if (pair) await pair[stage].run(path.resolve(job), signal, report);
-        else await run(python, [worker, stage, this.config, job], signal, 600000, report);
+        else await run(python, [this.scripts[stage], stage, this.config, job], signal, 600000, report);
       }
       const mix = path.join(job, "mix.wav");
       const pcm = decodeMix(await readFile(mix, { signal }));

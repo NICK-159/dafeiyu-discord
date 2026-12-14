@@ -9,7 +9,7 @@ import { setImmediate } from "node:timers/promises";
 import { SongError, processFailure, songMessage } from "../src/voice/song-error.js";
 import { SongYouTube } from "../src/voice/song-youtube.js";
 import { SongJobs } from "../src/voice/song-jobs.js";
-import { GiantRvcRenderer } from "../src/voice/song-renderer.js";
+import { GiantRvcRenderer, songWorkerScripts } from "../src/voice/song-renderer.js";
 
 const signal = new AbortController().signal;
 const hour = 3600000;
@@ -29,11 +29,12 @@ async function fixture(t: TestContext) {
     await mkdir(path.dirname(file), { recursive: true });
     await writeFile(file, "fixture");
   }
-  await writeFile(config, JSON.stringify({
+  const settings = {
     giantPython: dir, giantYaml: config, giantWeights: config, giantImports: [], rvcPython: dir,
     rvcRoot: dir, rvcIndex: config, songs: [], youtube: true,
-  }));
-  return { dir, config, db, models };
+  };
+  await writeFile(config, JSON.stringify(settings));
+  return { dir, config, db, models, settings };
 }
 
 test("查歌及下載共用冷卻，排隊中的請求不會送出，重啟仍有效並逐次延長", async t => {
@@ -138,8 +139,16 @@ test("同一影片不同網址合併查詢，一人取消不影響另一人，�
   cache.close();
 });
 
-test("缺少中繼資料的舊轉唱檔依原雜湊離線命中，冷卻時也可確認和播放", async t => {
-  const { config, dir, db, models } = await fixture(t);
+test("主唱校音只切換 RVC 入口，Giant 分軌沿用相同腳本", () => {
+  const giant = path.resolve("scripts/singing/giant_rvc.py");
+  const rvc = path.resolve("scripts/singing/guided_rvc.py");
+  assert.deepEqual(songWorkerScripts(), { giant, rvc });
+  assert.deepEqual(songWorkerScripts(true), { giant, rvc });
+  assert.deepEqual(songWorkerScripts(false), { giant, rvc: giant });
+});
+
+test("主唱校音預設開啟，只有停用時才以原雜湊離線播放舊轉唱檔", async t => {
+  const { config, dir, db, models, settings } = await fixture(t);
   const cache = new SongYouTube(db);
   await assert.rejects(cache.request("lookup", signal, async () => { throw new SongError("verification"); }));
   cache.close();
@@ -162,7 +171,19 @@ test("缺少中繼資料的舊轉唱檔依原雜湊離線命中，冷卻時也�
   wav.write("data", 36);
   wav.writeUInt32LE(192000, 40);
   await writeFile(output, wav);
-  const renderer = new GiantRvcRenderer(config, async () => assert.fail("不能連網"));
+  // 保持模型檔的路徑、大小及修改時間相同，只有校音選項不同。
+  const alternate = path.join(dir, "mode.json");
+  const offline = async () => assert.fail("不能連網");
+  await writeFile(alternate, JSON.stringify({ ...settings, guideLeadPitch: true }));
+  for (const file of [config, alternate]) {
+    const guided = new GiantRvcRenderer(file, offline);
+    try {
+      await assert.rejects(guided.find(url, signal), { kind: "cooldown" });
+      await assert.rejects(guided.render(song, signal), { kind: "cooldown" });
+    } finally { guided.close(); }
+  }
+  await writeFile(alternate, JSON.stringify({ ...settings, guideLeadPitch: false }));
+  const renderer = new GiantRvcRenderer(alternate, offline);
   const selected = await renderer.find(url, signal);
   assert.ok(selected && "videoId" in selected);
   assert.equal(selected.videoId, song.videoId);
@@ -172,6 +193,12 @@ test("缺少中繼資料的舊轉唱檔依原雜湊離線命中，冷卻時也�
   await writeFile(output, wav.subarray(0, 50));
   await assert.rejects(renderer.find(url, signal), { kind: "cooldown" });
   renderer.close();
+});
+
+test("拒絕以字串設定主唱校音，避免與 Python 的開關判斷不一致", async t => {
+  const { config, settings } = await fixture(t);
+  await writeFile(config, JSON.stringify({ ...settings, guideLeadPitch: "false" }));
+  assert.throws(() => new GiantRvcRenderer(config), /唱歌設定/);
 });
 
 test("已確認的同一首歌只開一次下載，失敗後不會重複送出", async t => {

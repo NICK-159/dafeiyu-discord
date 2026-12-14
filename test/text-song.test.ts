@@ -150,6 +150,7 @@ test("只將分軌實際完成段數轉成比例，不轉送子程序的其他�
   assert.equal(workerProgress("DFY:split:9:0"), undefined);
   assert.equal(workerProgress("DFY:unexpected"), undefined);
   assert.match(workerProgress("DFY:activity")!, /人聲活動/);
+  assert.match(workerProgress("DFY:lead")!, /比對主唱與合軌音高/);
   assert.match(workerProgress("DFY:convert")!, /換聲/);
   assert.match(workerProgress("DFY:mix")!, /伴奏/);
 });
