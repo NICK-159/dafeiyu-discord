@@ -876,9 +876,9 @@ function loadVtsConfig(env: Env): VtsConfig {
   };
 }
 
-export function resolveDatabasePath(env: Env = process.env): string {
+export function resolveDatabasePath(env: Env = process.env, root = PROJECT_ROOT): string {
   const raw = env.DB_PATH?.trim() || "data/dafeiyu.sqlite";
-  return raw === ":memory:" ? raw : resolvePersonaPath(raw);
+  return raw === ":memory:" ? raw : resolvePersonaPath(raw, root);
 }
 
 export function loadAppConfig(env: Env = process.env): AppConfig {

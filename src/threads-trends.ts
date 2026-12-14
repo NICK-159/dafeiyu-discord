@@ -1,12 +1,14 @@
 import { digestTopics, readerRows, safeSummary, type DigestOptions, type Topic, type TrendSpan } from "./threads-digest.js";
 import { estimateTokens, truncateToTokens } from "./core/text.js";
 import { join } from "node:path";
+import { initializeTrendTables } from "./memory/threads-db.js";
 import { openDatabase } from "./memory/db.js";
 import type { ReaderConfig } from "./tools/threads-reader.js";
 
 const minute = 60_000;
 const ttl = 120 * minute;
 type Options = DigestOptions & {
+  dbPath?: string;
   enabled?: string;
   /** Bot 已在本次啟動時查詢，跟隨啟動的 Studio 只接手共用排程。 */
   followBot?: boolean;
@@ -66,30 +68,31 @@ export function trendPrompt(topics: Topic[], budget = 2500) {
 export function startTrends(root: string, reader?: ReaderConfig, options: Options = {}) {
   if (!reader || /^(0|false|off|no)$/i.test(options.enabled?.trim() ?? "")) return;
   const log = options.log ?? console.log;
+  let initializing = false;
   try {
-    const db = openDatabase(join(root, "data", "threads-trends.sqlite"));
-    try { return scheduleTrends(db, reader, options, log); }
-    catch (error) { db.close(); throw error; }
+    const db = openDatabase(options.dbPath ?? join(root, "data", "dafeiyu.sqlite"));
+    try {
+      initializing = true;
+      if (initializeTrendTables(db, root)) log("[threads] 舊版見聞、排程與去重紀錄已匯入主資料庫");
+      initializing = false;
+      return scheduleTrends(db, reader, options, log);
+    } catch (error) { db.close(); throw error; }
   } catch {
-    log("[threads] 熱門話題快取無法開啟，本次略過背景更新");
+    log(initializing ? "[threads] 主庫見聞表初始化或舊資料匯入失敗，請檢查資料庫後重新啟動"
+      : "[threads] 熱門話題快取無法開啟，本次略過背景更新");
     return;
   }
 }
 
 function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfig, options: Options, log: (s: string) => void) {
-  db.exec("PRAGMA busy_timeout=250; CREATE TABLE IF NOT EXISTS trends (" +
-    "id INTEGER PRIMARY KEY, topics TEXT NOT NULL, fetched INTEGER NOT NULL, due INTEGER NOT NULL, lease INTEGER NOT NULL);" +
-    "INSERT OR IGNORE INTO trends VALUES (1, '[]', 0, 0, 0)");
-  db.exec("CREATE TABLE IF NOT EXISTS trend_seen (key TEXT PRIMARY KEY, at INTEGER NOT NULL);" +
-    "CREATE TABLE IF NOT EXISTS guild_trends (guild TEXT PRIMARY KEY, topics TEXT NOT NULL, fetched INTEGER NOT NULL)");
-  const seenRows = db.prepare("SELECT key FROM trend_seen WHERE at>?");
-  const mark = db.prepare("INSERT OR REPLACE INTO trend_seen VALUES (?,?)");
-  const saveGroup = db.prepare("INSERT OR REPLACE INTO guild_trends VALUES (?,?,?)");
-  const group = db.prepare("SELECT topics, fetched FROM guild_trends WHERE guild=? AND fetched>?");
-  const read = db.prepare("SELECT * FROM trends WHERE id=1");
-  const claim = db.prepare("UPDATE trends SET lease=?, due=0 WHERE id=1 AND (due<=? OR ?=1) AND lease<=?");
-  const commit = db.prepare("UPDATE trends SET topics=?, fetched=?, due=?, lease=0 WHERE id=1 AND lease=?");
-  const retry = db.prepare("UPDATE trends SET due=?, lease=0 WHERE id=1 AND lease=?");
+  const seenRows = db.prepare("SELECT key FROM threads_trend_seen WHERE at>?");
+  const mark = db.prepare("INSERT OR REPLACE INTO threads_trend_seen VALUES (?,?)");
+  const saveGroup = db.prepare("INSERT OR REPLACE INTO threads_guild_trends VALUES (?,?,?)");
+  const group = db.prepare("SELECT topics, fetched FROM threads_guild_trends WHERE guild=? AND fetched>?");
+  const read = db.prepare("SELECT * FROM threads_trends WHERE id=1");
+  const claim = db.prepare("UPDATE threads_trends SET lease=?, due=0 WHERE id=1 AND (due<=? OR ?=1) AND lease<=?");
+  const commit = db.prepare("UPDATE threads_trends SET topics=?, fetched=?, due=?, lease=0 WHERE id=1 AND lease=?");
+  const retry = db.prepare("UPDATE threads_trends SET due=?, lease=0 WHERE id=1 AND lease=?");
   const stop = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   let snapshot: string | undefined;
@@ -187,8 +190,8 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
             db.exec("ROLLBACK");
             return schedule(3000);
           }
-          db.prepare("DELETE FROM trend_seen WHERE at<=?").run(cutoff);
-          db.prepare("DELETE FROM guild_trends WHERE fetched<=?").run(finished - ttl);
+          db.prepare("DELETE FROM threads_trend_seen WHERE at<=?").run(cutoff);
+          db.prepare("DELETE FROM threads_guild_trends WHERE fetched<=?").run(finished - ttl);
           for (const p of topics) {
             if (!p.key) continue;
             for (const key of [p.key, p.fingerprint]) if (key) mark.run((p.guild ?? "") + key, finished);
@@ -282,7 +285,7 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
       if (stop.signal.aborted) return;
       stop.abort();
       clearTimeout(timer);
-      try { if (owned) db.prepare("UPDATE trends SET lease=0 WHERE id=1 AND lease=?").run(owned); }
+      try { if (owned) db.prepare("UPDATE threads_trends SET lease=0 WHERE id=1 AND lease=?").run(owned); }
       catch { /* 關閉時若有其他寫入者，租約到期自動失效。 */ }
       finally { db.close(); }
     },

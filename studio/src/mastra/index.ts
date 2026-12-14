@@ -17,6 +17,7 @@ import { Mastra } from "@mastra/core";
 import { ChatCompletionsClient } from "../../../src/core/llm.js";
 import { createTrendTracer } from "../../trends-trace.mjs";
 import { estimateTokens } from "../../../src/core/text.js";
+import { resolveDatabasePath } from "../../../src/config.js";
 import { startTrends } from "../../../src/threads-trends.js";
 import { ensureLocalReader } from "../../../src/threads-start.js";
 import { FishAgent, threadsIntegration } from "../threads.js";
@@ -153,6 +154,7 @@ export const mastra = new Mastra({
 });
 
 trends = startTrends(checkout, threads?.config, {
+  dbPath: resolveDatabasePath({ DB_PATH: process.env.DB_PATH ?? env.DB_PATH }, checkout),
   followBot: process.env.DAFEIYU_STUDIO_FROM_BOT === "1",
   enabled: localEnv.THREADS_TRENDS_ENABLED ?? env.THREADS_TRENDS_ENABLED,
   idle: () => !active && Date.now() >= busyUntil,

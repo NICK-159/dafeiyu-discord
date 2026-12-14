@@ -662,6 +662,7 @@ async function main(): Promise<void> {
     const startReading = (ready: import("discord.js").Client<true>) => {
       trends = !config.tools.reader ? undefined :
         startTrends(PROJECT_ROOT, config.tools.reader, {
+          dbPath: config.dbPath,
           enabled: process.env.THREADS_TRENDS_ENABLED,
           idle: () => engine.isIdle(),
           trace: botRuntime?.traceTrends,
