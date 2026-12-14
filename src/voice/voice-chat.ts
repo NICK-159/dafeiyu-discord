@@ -1,3 +1,5 @@
+import { GuildSongQueue, type PlayerCommand, type SongUI } from "./song-queue.js";
+import { songMessage } from "./song-error.js";
 import { voicePreferences, type WorkingMemory } from "../memory/working.js";
 import type { AsrProvider } from "./asr.js";
 import type { SongRenderer } from "./song-renderer.js";
@@ -388,7 +390,8 @@ interface ActiveTurn {
 
 interface GuildTurnState {
   songs?: SingingSession;
-  textRequest?: AbortController;
+  textRequests: Set<AbortController>;
+  queue?: GuildSongQueue;
   generation: number;
   abortController: AbortController | null;
   activeTurn: ActiveTurn | null;
@@ -439,6 +442,7 @@ export class VoiceChatPipeline {
       state = {
         songs: this.options.singing && this.options.tts
           ? new SingingSession(this.options.singing, this.wakeWords, this.now) : undefined,
+        textRequests: new Set(),
         generation: 0,
         abortController: null,
         activeTurn: null,
@@ -520,8 +524,9 @@ export class VoiceChatPipeline {
   /** 立即中止該伺服器進行中的生成、TTS 合成、語音播放與待聚合佇列（供 /stop 或插話呼叫）。 */
   cancelGuild(guildId: string): void {
     const state = this.getState(guildId);
-    state.textRequest?.abort();
-    state.textRequest = undefined;
+    for (const request of state.textRequests) request.abort();
+    state.textRequests.clear();
+    state.queue?.stop();
     state.songs?.clear();
     this.clearCoalesceTimer(state);
     state.pendingUtterances = [];
@@ -565,97 +570,77 @@ export class VoiceChatPipeline {
     return signal.aborted || this.getState(guildId).generation !== gen;
   }
 
-  /** 文字點歌不經 ASR、LLM 或 TTS。只有按下確認後才占用語音播放管線。 */
-  async requestTextSong(
-    guildId: string, userId: string, title: string,
-    ui: {
-      memberChannel: () => Promise<string | undefined>;
-      confirm: (title: string, signal: AbortSignal) => Promise<"yes" | "no" | "expired">;
-      update: (text: string) => Promise<unknown>;
-    },
-  ): Promise<string> {
-    const { voice, singing } = this.options;
-    if (!singing) return "目前沒有啟用唱歌功能。";
+  private songQueue(guildId: string, state: GuildTurnState) {
+    const { voice, singing, onOverlayEvent } = this.options;
+    if (!singing) return;
+    return state.queue ??= new GuildSongQueue(guildId, voice, singing, owner => {
+      if (state.activeTurn || voice.getStatus(guildId)?.playing) return;
+      state.songs?.clear();
+      const { gen, turn } = this.startNewGeneration(guildId, new Set([owner]));
+      turn.singing = true;
+      return () => {
+        onOverlayEvent?.({ state: "idle", guildId });
+        this.finishTurnAndContinue(guildId, state, gen);
+      };
+    }, (channelId, phase, replyText) => {
+      if (phase === "thinking") this.log("唱歌 " + replyText);
+      onOverlayEvent?.({ state: phase, replyText, guildId, channelId });
+    });
+  }
+
+  hasOtherSongOwners(guildId: string, userId: string) {
+    return this.guildStates.get(guildId)?.queue?.hasOtherOwners(userId) ?? false;
+  }
+
+  songMemberLeft(guildId: string, userId: string, channelId: string) {
+    this.guildStates.get(guildId)?.queue?.leave(userId, channelId);
+  }
+
+  async controlSong(guildId: string, userId: string, command: PlayerCommand) {
+    const queue = this.songQueue(guildId, this.getState(guildId));
+    if (!queue) return "目前沒有啟用唱歌功能。";
+    return queue.control(userId, command);
+  }
+
+  /** 搜尋與確認彼此獨立，按下確認後才依序排入該伺服器的清單。 */
+  async requestTextSong(guildId: string, userId: string, title: string, ui: SongUI): Promise<string> {
     const state = this.getState(guildId);
+    const { voice, singing } = this.options;
+    const queue = this.songQueue(guildId, state);
+    if (!singing || !queue) return "目前沒有啟用唱歌功能。";
     const connection = voice.getStatus(guildId);
     if (!connection?.connected) return "請先進入語音頻道，用 /join 讓我加入。";
     const channelId = connection.channelId;
+    const request = new AbortController();
+    const { signal } = request;
     const together = async () => {
       const member = await ui.memberChannel();
+      signal.throwIfAborted();
       const status = voice.getStatus(guildId);
       return member === channelId && status?.connected && status.channelId === channelId;
     };
     const moved = "請和我在同一個語音頻道，再用 /sing 點歌。";
-    const busy = "目前有其他點歌或播放正在進行，請稍後再試。";
-    const stopped = "已停止這次點歌。";
-    if (state.textRequest || state.activeTurn?.singing) return busy;
-    const request = new AbortController();
-    state.textRequest = request;
-    let stage = "";
+    state.textRequests.add(request);
     try {
       if (!await together()) return moved;
-      request.signal.throwIfAborted();
-      const song = await singing.find(title, request.signal);
-      request.signal.throwIfAborted();
+      signal.throwIfAborted();
+      const full = queue.capacity(userId);
+      if (full) return full;
+      const song = await singing.find(title, signal);
+      signal.throwIfAborted();
       if (!song) return "找不到可用歌曲。請檢查歌名或連結，並選擇 6 分鐘內的非直播影片。";
-      const answer = await ui.confirm(song.title, request.signal);
-      request.signal.throwIfAborted();
+      const answer = await ui.confirm(song.title, signal);
+      signal.throwIfAborted();
       if (answer === "expired") return "確認已逾時，請重新使用 /sing。";
       if (answer === "no") return "已取消點歌。";
       if (!await together()) return moved;
-      request.signal.throwIfAborted();
-      if (state.activeTurn || voice.getStatus(guildId)?.playing) return busy;
-      state.songs?.clear();
-      const { gen, signal, turn } = this.startNewGeneration(guildId, new Set([userId]));
-      turn.singing = true;
-      try {
-        stage = "檢查歌曲快取";
-        await ui.update(stage + "，可以用 /stop 中止。");
-        signal.throwIfAborted();
-        const started = Date.now();
-        const elapsed = () => Math.floor((Date.now() - started) / 1000) + " 秒";
-        // 每三秒只編輯一次原訊息。若 Discord 尚未回應，跳過本次更新。
-        let editing: Promise<void> | undefined;
-        let readyAt: number | undefined;
-        const timer = setInterval(() => {
-          if (signal.aborted || editing) return;
-          editing = ui.update(remainingTime(readyAt) + "｜已用 " + elapsed() + "\n" + stage + "｜/stop 中止")
-            .then(() => undefined, () => undefined).finally(() => { editing = undefined; });
-        }, 3000);
-        let pcm: Buffer;
-        try {
-          pcm = await singing.render(song, signal, (step, eta) => {
-            if (signal.aborted) return;
-            stage = step;
-            readyAt = eta;
-            const status = stage + "｜" + remainingTime(eta);
-            this.log("唱歌 " + status + "｜已用 " + elapsed());
-            this.options.onOverlayEvent?.({ state: "thinking", replyText: status, guildId, channelId });
-          });
-        } finally {
-          clearInterval(timer);
-          await editing;
-        }
-        signal.throwIfAborted();
-        const summary = stage === "讀取已轉唱的快取" ? "已讀取快取" : "轉唱完成，用時 " + elapsed();
-        stage = "播放歌曲";
-        if (!await together()) return moved;
-        signal.throwIfAborted();
-        this.options.onOverlayEvent?.({ state: "speaking", replyText: "♪ " + song.title, guildId, channelId });
-        const [played] = await Promise.all([
-          voice.playPcmAndWait(guildId, pcm, signal),
-          ui.update(summary + "。正在語音頻道唱歌，可以用 /stop 中止。").catch(() => undefined),
-        ]);
-        return signal.aborted ? stopped : played ? "唱完了！" : "播放失敗，請檢查語音連線。";
-      } finally {
-        if (!signal.aborted) this.options.onOverlayEvent?.({ state: "idle", guildId, channelId });
-        this.finishTurnAndContinue(guildId, state, gen);
-      }
-    } catch {
-      if (request.signal.aborted) return stopped;
-      return stage ? "「" + stage + "」失敗，請稍後再試。" : "這次無法完成點歌，請稍後再試。";
+      signal.throwIfAborted();
+      return queue.enqueue(userId, channelId, song, ui);
+    } catch (error) {
+      if (signal.aborted) return "已停止這次點歌。";
+      return songMessage(error) ?? "這次無法完成點歌，請稍後再試。";
     } finally {
-      if (state.textRequest === request) state.textRequest = undefined;
+      state.textRequests.delete(request);
     }
   }
 
@@ -680,7 +665,7 @@ export class VoiceChatPipeline {
     const wake = matchWakeWord(transcript, this.wakeWords);
     // 唱歌期間只處理明確的停止要求，避免閒聊或跟唱蓋掉整首歌。
     if (state.activeTurn?.singing) {
-      if (state.songs?.isStop(wake.text)) this.cancelGuild(segment.guildId);
+      if (state.songs?.isStop(wake.text) && !state.queue?.stopCurrent(segment.userId)) this.cancelGuild(segment.guildId);
       return;
     }
     if (!wake.matched && !state.songs?.isFollowup(segment, wake.text)) {
@@ -803,10 +788,10 @@ export class VoiceChatPipeline {
           this.log("唱歌 " + status);
           show(status, "thinking");
         });
-      } catch {
+      } catch (error) {
         if (!signal.aborted) {
           this.log("點歌或轉唱失敗，已結束本次請求。");
-          await say("這次沒辦法準備好這首歌，等一下再試吧。").catch(() => false);
+          await say(songMessage(error) ?? "這次沒辦法準備好這首歌，等一下再試吧。").catch(() => false);
         }
       } finally {
         if (!signal.aborted) this.options.onOverlayEvent?.({ state: "idle", guildId, channelId: batch.channelId });

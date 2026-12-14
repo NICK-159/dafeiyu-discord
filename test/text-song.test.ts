@@ -209,3 +209,15 @@ test("本機 /sing 貼上 YouTube 短連結後沿用原曲，輸出整首 PCM", 
   for await (const block of new FadeablePcmStream(pcm)) bytes += block.length;
   assert.equal(bytes, pcm.length + 3 * 3840);
 });
+
+test("文字點歌收到驗證限制時顯示原因，不洩漏子程序內容", async () => {
+  const { processFailure } = await import("../src/voice/song-error.js");
+  const s = setup({ local: () => undefined,
+    async find() { throw processFailure("yt-dlp", {}, "Sign in to confirm PRIVATE_DATA"); },
+    async render() { throw Error("不應轉唱"); },
+  });
+  await s.run();
+  assert.match(s.replies.join(""), /登入或驗證/);
+  assert.doesNotMatch(s.replies.join(""), /PRIVATE_DATA/);
+  assert.equal(s.played.length, 0);
+});

@@ -3,6 +3,7 @@ import {
   ActivityType,
   Client,
   Events,
+  escapeMarkdown,
   GatewayIntentBits,
   MessageFlags,
   PermissionFlagsBits,
@@ -44,6 +45,8 @@ import {
   type ImageInput,
 } from "../core/vision.js";
 import type { VoiceChatPipeline } from "../voice/voice-chat.js";
+import { handlePlayerComponent, privatePanel } from "./song-player.js";
+import type { SongPanel } from "../voice/song-queue.js";
 import { confirmSong, mentionedSong, songInputError } from "./song-request.js";
 import type { VoiceController } from "../voice/voice.js";
 import type { VtsAdapter } from "../live2d/vts.js";
@@ -108,6 +111,11 @@ const PROFILE_COMMANDS = [
 ];
 
 const VOICE_COMMANDS = [
+  new SlashCommandBuilder().setName("player").setDescription("重新開啟自己的私人點歌播放器")
+    .addStringOption(opt => opt.setName("順序").setDescription("自己的第幾首歌，預設第一首")
+      .addChoices(...["1", "2", "3"].map(value => ({ name: value, value })))).toJSON(),
+  new SlashCommandBuilder().setName("queue").setDescription("私下查看目前語音頻道的點歌清單").toJSON(),
+  new SlashCommandBuilder().setName("skip").setDescription("跳過自己正在播放的歌曲").toJSON(),
   new SlashCommandBuilder()
     .setName("sing")
     .setDescription("輸入歌名或 YouTube 連結，確認後讓大肥魚在語音頻道唱歌")
@@ -124,7 +132,7 @@ const VOICE_COMMANDS = [
     .toJSON(),
   new SlashCommandBuilder()
     .setName("stop")
-    .setDescription("立刻停止大肥魚目前的語音播放（僅本人可見回覆）")
+    .setDescription("停止播放並清空本伺服器的點歌清單（僅本人可見回覆）")
     .toJSON(),
   new SlashCommandBuilder()
     .setName("voice-test")
@@ -420,6 +428,7 @@ export interface SlashCommandInteraction {
   canManageGuild?: boolean;
   getStringOption(name: string): string | null;
   getMemberVoiceChannel?: () => Promise<VoiceBasedChannel | null>;
+  songPanel?: SongPanel;
   confirmSong?: (title: string, signal: AbortSignal) => Promise<"yes" | "no" | "expired">;
   deferReply?: (options: { flags: MessageFlags.Ephemeral }) => Promise<unknown>;
   editReply?: (options: { content: string }) => Promise<unknown>;
@@ -439,6 +448,8 @@ export async function handleSlashCommand(
     voice?: VoiceController | null;
     voiceChat?: (Pick<VoiceChatPipeline, "cancelGuild" | "previewVoices"> & {
       requestTextSong?: VoiceChatPipeline["requestTextSong"];
+      controlSong?: VoiceChatPipeline["controlSong"];
+      hasOtherSongOwners?: VoiceChatPipeline["hasOtherSongOwners"];
       clearGuildContext?: (guildId: string) => void;
       warmUpTts?: () => void;
     }) | null;
@@ -459,7 +470,7 @@ export async function handleSlashCommand(
     "forget-all",
     "memory-dismiss",
     "memory-undo",
-    "sing",
+    "sing", "player", "queue", "skip",
     "join",
     "leave",
     "stop",
@@ -480,6 +491,23 @@ export async function handleSlashCommand(
     return;
   }
 
+  if (commandName === "player" || commandName === "queue" || commandName === "skip") {
+    const chat = options.voiceChat;
+    if (!chat?.controlSong || !interaction.deferReply || !interaction.editReply) {
+      await interaction.reply({ content: "目前沒有啟用唱歌功能。", flags: MessageFlags.Ephemeral });
+      return;
+    }
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const result = await chat.controlSong(interaction.guildId, interaction.userId, {
+      action: commandName === "player" ? "refresh" : commandName,
+      panel: commandName === "player" ? interaction.songPanel : undefined,
+      slot: commandName === "player" ? Number(interaction.getStringOption("順序") ?? 1) : undefined,
+      memberChannel: async () => (await interaction.getMemberVoiceChannel?.())?.id,
+    });
+    if (result) await interaction.editReply({ content: escapeMarkdown(sanitizeMentions(result)).slice(0, 1950) });
+    return;
+  }
+
   if (commandName === "sing") {
     const title = interaction.getStringOption("歌名")?.trim() ?? "";
     const chat = options.voiceChat;
@@ -494,12 +522,18 @@ export async function handleSlashCommand(
       return;
     }
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    let attached = false;
+    const panel = interaction.songPanel;
     const result = await chat.requestTextSong(interaction.guildId, interaction.userId, title, {
+      panel: panel && {
+        get key() { return panel.key; },
+        send(view) { attached = true; return panel.send(view); },
+      },
       memberChannel: async () => (await interaction.getMemberVoiceChannel?.())?.id,
       confirm: interaction.confirmSong,
       update: (content) => interaction.editReply!({ content }),
     });
-    await interaction.editReply({ content: result });
+    if (!attached) await interaction.editReply({ content: result });
     return;
   }
 
@@ -642,12 +676,19 @@ export async function handleSlashCommand(
     }
 
     if (commandName === "stop") {
+      if (!interaction.canManageGuild && options.voiceChat?.hasOtherSongOwners?.(interaction.guildId, interaction.userId)) {
+        await interaction.reply({
+          content: "清單裡有其他人的歌，只有具備管理伺服器權限的成員能全部停止。可用 /player 取消自己的點歌或 /skip 跳過自己的歌。",
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
       if (options.voiceChat) {
         options.voiceChat.cancelGuild(interaction.guildId);
       }
       const stopped = voice.stopPlayback(interaction.guildId);
       await interaction.reply({
-        content: stopped || options.voiceChat ? "已停止目前的語音播放與進行中的生成。" : "大肥魚目前不在語音頻道裡。",
+        content: stopped || options.voiceChat ? "已停止目前的語音播放與進行中的生成，並清空點歌清單。" : "大肥魚目前不在語音頻道裡。",
         flags: MessageFlags.Ephemeral,
       });
       return;
@@ -929,7 +970,7 @@ export interface DiscordBotOptions {
   voice?: VoiceController | null;
   /** 雙向語音對話閉環管線（選填；提供 /stop 中止與 /voice-preview 試聽）。 */
   voiceChat?: (Pick<VoiceChatPipeline, "cancelGuild" | "previewVoices"> &
-    Partial<Pick<VoiceChatPipeline, "requestTextSong">>) | null;
+    Partial<Pick<VoiceChatPipeline, "requestTextSong" | "controlSong" | "songMemberLeft" | "hasOtherSongOwners">>) | null;
   /** VTube Studio Live2D 轉接層（選填；提供 /live2d 狀態、嘴型測試與表情控制）。 */
   vts?: Pick<
     VtsAdapter,
@@ -1801,7 +1842,16 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
     const voice = options.voice;
     client.on(Events.VoiceStateUpdate, (oldState, newState) => {
       const botId = client.user?.id;
-      if (!botId || newState.id !== botId) return;
+      if (!botId) return;
+      if (newState.id !== botId) {
+        if (oldState.channelId && oldState.channelId !== newState.channelId) {
+          options.voiceChat?.songMemberLeft?.(newState.guild.id, newState.id, oldState.channelId);
+        }
+        return;
+      }
+      if (oldState.channelId && newState.channelId && oldState.channelId !== newState.channelId) {
+        options.voiceChat?.cancelGuild(newState.guild.id);
+      }
       voice.handleBotVoiceStateUpdate(oldState, newState);
     });
   }
@@ -1822,7 +1872,15 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
     });
   }
   client.on(Events.InteractionCreate, (interaction) => {
+    if ((interaction.isButton() || interaction.isModalSubmit()) && interaction.customId.startsWith("player:")) {
+      void handlePlayerComponent(interaction,
+        !!interaction.channelId && isCommandChannelAllowed(interaction.channelId, commandChannels),
+        options.voiceChat?.controlSong?.bind(options.voiceChat))
+        .catch(() => console.warn("[discord] 私人播放器互動未完成。"));
+      return;
+    }
     if (!interaction.isChatInputCommand()) return;
+    const songPanel = privatePanel(interaction.id, interaction.createdTimestamp, opts => interaction.editReply(opts));
     handleSlashCommand(
       {
         commandName: interaction.commandName,
@@ -1848,7 +1906,12 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
         },
         deferReply: (opts) => interaction.deferReply(opts),
         editReply: (opts) => interaction.editReply({ ...opts, components: [] }),
-        confirmSong: (title, signal) => confirmSong(interaction.user.id, title, signal, opts => interaction.editReply(opts)),
+        songPanel,
+        confirmSong: (title, signal) => confirmSong(interaction.user.id, title, signal, async opts => {
+          const message = await interaction.editReply(opts);
+          songPanel.key = message.id;
+          return message;
+        }),
         reply: (opts) => interaction.reply(opts),
       },
       commandChannels,
@@ -1864,7 +1927,8 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
         resetTimestamps,
       },
     ).catch((error: unknown) => {
-      console.error("[discord] 處理斜線指令失敗：", error instanceof Error ? error.message : error);
+      if (["sing", "player", "queue", "skip"].includes(interaction.commandName)) console.warn("[discord] 點歌指令未完成。");
+      else console.error("[discord] 處理斜線指令失敗：", error instanceof Error ? error.message : error);
     });
   });
 

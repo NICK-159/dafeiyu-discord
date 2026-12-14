@@ -1,3 +1,4 @@
+import { SongError } from "./song-error.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 
@@ -17,7 +18,8 @@ export class SongWorker {
   constructor(python: string, args: string[], env: NodeJS.ProcessEnv, private readonly onClose: () => void) {
     this.child = spawn(python, [...args, "--resident"], { env, windowsHide: true, stdio: "pipe" });
     this.child.stderr.resume();
-    this.child.once("error", () => this.close());
+    this.child.once("error", (error: NodeJS.ErrnoException) =>
+      this.close(new SongError(error.code === "ENOENT" ? "missing" : "inference")));
     this.child.once("exit", () => this.close());
     this.child.stdin.on("error", () => this.close());
     const lines = createInterface({ input: this.child.stdout });
@@ -32,10 +34,10 @@ export class SongWorker {
 
   private wait(step: Step, signal: AbortSignal, progress?: (line: string) => void): Promise<void> {
     signal.throwIfAborted();
-    if (this.closed || this.pending) throw new Error("唱歌程序未就緒");
+    if (this.closed || this.pending) throw new SongError("inference");
     return new Promise((resolve, reject) => {
       const stop = () => this.close();
-      const timeout = setTimeout(stop, step === "ready" ? 120000 : 600000);
+      const timeout = setTimeout(() => this.close(new SongError("timeout")), step === "ready" ? 120000 : 600000);
       signal.addEventListener("abort", stop, { once: true });
       this.pending = {
         step, progress,
@@ -60,10 +62,10 @@ export class SongWorker {
     return done;
   }
 
-  close(): void {
+  close(error = new SongError("inference")): void {
     if (this.closed) return;
     this.closed = true;
-    this.pending?.finish(new Error("唱歌程序已結束"));
+    this.pending?.finish(error);
     this.child.stdin.destroy();
     if (this.child.exitCode === null && !this.child.killed) this.child.kill();
     this.onClose();

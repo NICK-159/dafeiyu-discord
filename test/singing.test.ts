@@ -141,3 +141,14 @@ test("本機③整首音訊經點歌和確認後交給 Discord 的 PCM 串流", 
   for await (const block of new FadeablePcmStream(pcm)) bytes += block.length;
   assert.equal(bytes, pcm.length + 3 * 3840);
 });
+
+test("語音點歌也會說明影片無法觀看的原因", async () => {
+  const { processFailure } = await import("../src/voice/song-error.js");
+  const s = setup({ local: () => undefined,
+    async find() { throw processFailure("yt-dlp", {}, "Private video PRIVATE_DATA"); },
+    async render() { throw Error("不應轉唱"); },
+  });
+  await s.speak("大肥魚，點歌 某首新歌");
+  assert.match(String(s.played[0]), /私人影片/);
+  assert.doesNotMatch(String(s.played[0]), /PRIVATE_DATA/);
+});

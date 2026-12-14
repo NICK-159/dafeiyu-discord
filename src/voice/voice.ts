@@ -73,12 +73,23 @@ export interface VoiceManagerOptions {
   hooks?: VoiceHooks;
 }
 
+/** 只綁定到這一首歌的音訊資源。時間單位為秒。 */
+export interface SongPlayback {
+  readonly position: number;
+  readonly paused: boolean;
+  readonly volume: number;
+  pause(): boolean;
+  resume(): boolean;
+  seek(seconds: number): void;
+  setVolume(percent: number): void;
+}
+
 export interface VoiceController {
   join(channel: VoiceBasedChannel): Promise<{ channelName: string; testTonePlayed: boolean }>;
   leave(guildId: string): boolean;
   stopPlayback(guildId: string): boolean;
   playTestTone(guildId: string): boolean;
-  playPcmAndWait(guildId: string, pcm: Buffer, signal?: AbortSignal): Promise<boolean>;
+  playPcmAndWait(guildId: string, pcm: Buffer, signal?: AbortSignal, controls?: (player: SongPlayback) => void): Promise<boolean>;
   getStatus(guildId: string): VoiceGuildStatus | null;
   hasActiveConnection?(guildId?: string): boolean;
   /** 回傳目前該伺服器語音頻道內正在說話（尚未靜音結束）的使用者人數。 */
@@ -535,15 +546,14 @@ export class DiscordVoiceManager implements VoiceController {
   }
 
   /** 播放一段 48kHz / 16-bit LE / stereo PCM 並等待播完；若中止或連線離開會立即返回 false，同時底層以 60ms 淡出自然收尾避免爆音。 */
-  playPcmAndWait(guildId: string, pcm: Buffer, signal?: AbortSignal): Promise<boolean> {
+  playPcmAndWait(guildId: string, pcm: Buffer, signal?: AbortSignal, controls?: (player: SongPlayback) => void): Promise<boolean> {
     if (signal?.aborted) return Promise.resolve(false);
     const session = this.sessions.get(guildId);
     if (!session || pcm.length === 0) return Promise.resolve(false);
 
     return new Promise((resolve) => {
       let settled = false;
-      const stream = new FadeablePcmStream(pcm);
-      session.activeStream = stream;
+      let stream: FadeablePcmStream;
 
       const done = (ok: boolean): void => {
         if (settled) return;
@@ -561,18 +571,67 @@ export class DiscordVoiceManager implements VoiceController {
       const onIdle = (): void => done(true);
       const onError = (): void => done(false);
       const onAbort = (): void => {
-        // 以平滑淡出＋靜音幀結束串流，不呼叫 stop(true) 硬砍，避免 Discord Opus PLC 爆音
-        stream.fadeOutAndEnd();
+        // 暫停時沒有讀取端能跑完淡出，直接釋放資源。正常播放沿用淡出。
+        const paused = session.player.state.status === AudioPlayerStatus.Paused;
+        if (!paused) stream.fadeOutAndEnd();
         done(false);
+        if (paused) session.player.stop(true);
       };
 
       session.player.once(AudioPlayerStatus.Idle, onIdle);
       session.player.once("error", onError);
       signal?.addEventListener("abort", onAbort, { once: true });
 
-      const resource = createAudioResource(stream, { inputType: StreamType.Raw });
-      this.hooks.onPlaybackAudioStart?.(guildId, pcm);
-      session.player.play(resource);
+      const duration = pcm.length / PCM_BYTES_PER_SECOND;
+      const hooks = this.hooks;
+      let offset = 0;
+      let volume = 100;
+      let pendingSeek: number | undefined;
+      let resource: ReturnType<typeof createAudioResource>;
+      const part = (seconds: number) => pcm.subarray(Math.floor(seconds * PCM_SAMPLE_RATE) * 4);
+      // 更換資源會丟棄編碼器已緩衝的舊音訊，沿用同一次播放的結束事件。
+      const start = (seconds: number) => {
+        offset = seconds;
+        pendingSeek = undefined;
+        const audio = part(seconds);
+        stream = new FadeablePcmStream(audio);
+        session.activeStream = stream;
+        resource = createAudioResource(stream, { inputType: StreamType.Raw, inlineVolume: !!controls });
+        resource.volume?.setVolume(volume / 100);
+        hooks.onPlaybackAudioStart?.(guildId, audio);
+        session.player.play(resource);
+      };
+      start(0);
+      controls?.({
+        get position() { return pendingSeek ?? Math.min(duration, offset + resource.playbackDuration / 1000); },
+        get paused() { return session.player.state.status === AudioPlayerStatus.Paused; },
+        get volume() { return volume; },
+        pause() {
+          if (settled || !session.player.pause()) return false;
+          hooks.onPlaybackAudioEnd?.(guildId);
+          return true;
+        },
+        resume() {
+          if (settled || !this.paused) return false;
+          if (pendingSeek !== undefined) start(pendingSeek);
+          else {
+            if (!session.player.unpause()) return false;
+            hooks.onPlaybackAudioStart?.(guildId, part(this.position));
+          }
+          return true;
+        },
+        seek(seconds) {
+          if (settled || !Number.isFinite(seconds)) return;
+          const target = Math.max(0, Math.min(duration - 0.02, seconds));
+          if (this.paused) pendingSeek = target;
+          else start(target);
+        },
+        setVolume(percent) {
+          if (settled || !Number.isFinite(percent)) return;
+          volume = Math.min(100, Math.max(0, percent));
+          resource.volume?.setVolume(volume / 100);
+        },
+      });
     });
   }
 
@@ -582,6 +641,7 @@ export class DiscordVoiceManager implements VoiceController {
   }
 
   playTestTone(guildId: string): boolean {
+    if (this.sessions.get(guildId)?.activeStream) return false;
     const pcm = generateTestTonePcm();
     const ok = this.playPcmStream(guildId, new FadeablePcmStream(pcm));
     if (ok) this.hooks.onPlaybackAudioStart?.(guildId, pcm);

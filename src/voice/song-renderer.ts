@@ -1,10 +1,14 @@
+import { SongJobs, SongQueue } from "./song-jobs.js";
+import { SongYouTube, queryKey } from "./song-youtube.js";
+import { SongError, processFailure } from "./song-error.js";
+import { SongSources, inputSeconds } from "./song-sources.js";
 import { execFile } from "node:child_process";
 import { SongWorker } from "./song-worker.js";
 import { SongEstimate, SongTimings, type SongProgress } from "./song-eta.js";
 import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rename, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -27,12 +31,15 @@ interface Settings {
   rvcIndex: string;
   songs: LocalSong[];
   youtube?: boolean;
+  keepSources?: boolean;
   residentBatch?: boolean;
   raiseLowPhrases?: boolean;
 }
 
 const worker = fileURLToPath(new URL("../../scripts/singing/giant_rvc.py", import.meta.url));
-const youtubeArgs = ["--ignore-config", "--no-playlist", "--no-progress", "--socket-timeout", "15", "--retries", "1"];
+// 由 SongYouTube 統一管理重試，避免下載器在遇到驗證時自行重送。
+const youtubeArgs = ["--ignore-config", "--no-playlist", "--no-progress", "--socket-timeout", "15",
+  "--retries", "0", "--extractor-retries", "0", "--fragment-retries", "0", "--file-access-retries", "0"];
 const videoId = /^[a-zA-Z0-9_-]{11}$/;
 const videoUrl = (id: string) => "https://www.youtube.com/watch?v=" + id;
 
@@ -89,8 +96,9 @@ function run(program: string, args: string[], signal: AbortSignal, timeout: numb
   return new Promise((resolve, reject) => {
     const child = execFile(program, args, { signal, windowsHide: true, timeout, maxBuffer: 1024 * 1024, encoding: "utf8",
       env: workerEnv(),
-    }, (error, stdout) => {
-      if (error) reject(new Error("唱歌子程序失敗或已中止"));
+    }, (error, stdout, stderr) => {
+      if (signal.aborted) reject(signal.reason);
+      else if (error) reject(processFailure(program, error, stderr));
       else resolve(stdout);
     });
     if (progress && child.stdout) {
@@ -101,36 +109,69 @@ function run(program: string, args: string[], signal: AbortSignal, timeout: numb
   });
 }
 
-export function parseSearchResult(line: string): Song | undefined {
+export function parseSearchResult(line: string, explain = false): Song | undefined {
   if (!line.trim()) return;
   const hit = JSON.parse(line);
-  if (typeof hit?.id !== "string" || !videoId.test(hit.id) || typeof hit.title !== "string" ||
-      hit.live_status === "is_live" || hit.live_status === "is_upcoming" || hit.duration > 360) return;
+  if (typeof hit?.id !== "string" || !videoId.test(hit.id) || typeof hit.title !== "string") return;
+  if (hit.live_status === "is_live" || hit.live_status === "is_upcoming") {
+    if (explain) throw new SongError("live");
+    return;
+  }
+  if (typeof hit.duration === "number" && (hit.duration < 1 || hit.duration > 360)) {
+    if (explain) throw new SongError("length");
+    return;
+  }
   const title = hit.title.replace(/[\p{C}<>[\]]/gu, "").trim().slice(0, 100);
   if (title) return { title, videoId: hit.id };
 }
 
-function decodeMix(wav: Buffer): Buffer {
+function validMix(wav: Buffer, size: number) {
   // soundfile 產生的標準 PCM16 WAV，送進 Discord 前移除 44 bytes 標頭。
-  if (wav.length < 44 + 192000 || wav.length > 44 + 360 * 192000 ||
-      wav.toString("ascii", 0, 4) !== "RIFF" || wav.toString("ascii", 8, 16) !== "WAVEfmt " ||
-      wav.readUInt16LE(20) !== 1 || wav.readUInt16LE(22) !== 2 || wav.readUInt32LE(24) !== 48000 ||
-      wav.readUInt16LE(34) !== 16 || wav.toString("ascii", 36, 40) !== "data" ||
-      wav.readUInt32LE(40) !== wav.length - 44 || wav.length % 4) throw new Error("混音格式不符");
+  return wav.length >= 44 && size >= 44 + 192000 && size <= 44 + 360 * 192000 && size % 4 === 0 &&
+    wav.toString("ascii", 0, 4) === "RIFF" && wav.toString("ascii", 8, 16) === "WAVEfmt " &&
+    wav.readUInt16LE(20) === 1 && wav.readUInt16LE(22) === 2 && wav.readUInt32LE(24) === 48000 &&
+    wav.readUInt16LE(34) === 16 && wav.toString("ascii", 36, 40) === "data" && wav.readUInt32LE(40) === size - 44;
+}
+
+function decodeMix(wav: Buffer): Buffer {
+  if (!validMix(wav, wav.length)) throw new Error("混音格式不符");
   return wav.subarray(44);
 }
 
+// 確認按鈕按下前只讀標頭，不把整首歌載入記憶體。
+async function cachedMix(file: string) {
+  try {
+    const handle = await open(file, "r");
+    try {
+      const header = Buffer.alloc(44);
+      const { bytesRead } = await handle.read(header);
+      return bytesRead === 44 && validMix(header, (await handle.stat()).size);
+    } finally { await handle.close(); }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 export class GiantRvcRenderer implements SongRenderer {
-  private busy = false;
+  private readonly youtube: SongYouTube;
+  private readonly lookups = new SongJobs<Song | undefined>();
+  private readonly renders = new SongJobs<Buffer>();
+  private readonly renderQueue = new SongQueue();
   private pair?: { giant: SongWorker; rvc: SongWorker };
   private readonly shutdown = new AbortController();
+  private readonly sources?: SongSources;
   private readonly cache: string;
   private readonly settings: Settings;
 
-  constructor(private readonly config: string) {
+  constructor(private readonly config: string,
+    private readonly ytDlp = (args: string[], signal: AbortSignal, timeout: number) =>
+      run("yt-dlp", [...youtubeArgs, ...args], signal, timeout)) {
+    this.youtube = new SongYouTube(path.join(path.dirname(config), "youtube.sqlite"));
     this.cache = path.join(path.dirname(config), "cache");
     const cfg: Settings = JSON.parse(readFileSync(config, "utf8").replace(/^\uFEFF/, ""));
-    if ((cfg.residentBatch !== undefined && typeof cfg.residentBatch !== "boolean") ||
+    if ((cfg.keepSources !== undefined && typeof cfg.keepSources !== "boolean") ||
+        (cfg.residentBatch !== undefined && typeof cfg.residentBatch !== "boolean") ||
         (cfg.raiseLowPhrases !== undefined && typeof cfg.raiseLowPhrases !== "boolean") ||
         !Array.isArray(cfg.songs) || !Array.isArray(cfg.giantImports) ||
         cfg.songs.some(s => typeof s.title !== "string" || !s.title.trim() ||
@@ -140,6 +181,7 @@ export class GiantRvcRenderer implements SongRenderer {
       throw new Error("唱歌設定需要完整路徑");
     }
     this.settings = cfg;
+    if (cfg.keepSources) this.sources = new SongSources(path.join(path.dirname(config), "sources"));
   }
 
   private release(): void {
@@ -151,6 +193,7 @@ export class GiantRvcRenderer implements SongRenderer {
 
   close(): void {
     this.shutdown.abort();
+    this.youtube.close();
     this.release();
   }
 
@@ -179,22 +222,45 @@ export class GiantRvcRenderer implements SongRenderer {
   }
 
   async find(title: string, signal: AbortSignal): Promise<Song | undefined> {
+    signal = AbortSignal.any([signal, this.shutdown.signal]);
+    signal.throwIfAborted();
     const id = youtubeVideoId(title);
-    if (id) {
-      // 本機曲庫沿用 <影片 ID>/source.wav，連結和歌名共用同一份原曲與快取。
-      const local = this.settings.songs.find(s => path.basename(path.dirname(s.file)) === id);
-      if (local || this.settings.youtube !== true) return local;
-      const info = await run("yt-dlp", [...youtubeArgs, "--skip-download",
-        "--print", "%(.{id,title,duration,live_status})j", "--", videoUrl(id)], signal, 30000);
-      const hit = parseSearchResult(info);
-      return hit && "videoId" in hit && hit.videoId === id ? hit : undefined;
+    const local = id ? this.settings.songs.find(s => path.basename(path.dirname(s.file)) === id) : this.local(title);
+    if (local) return local;
+    if (!id && (!title || title.length > 100 || /[/\\\p{C}]/u.test(title))) return;
+    return this.lookups.join(id ? "id:" + id : "query:" + queryKey(title), signal,
+      shared => this.lookup(id, title, shared));
+  }
+
+  private async lookup(id: string | undefined, title: string, signal: AbortSignal): Promise<Song | undefined> {
+    const record = this.youtube.recall(id, title);
+    const known = id ?? record?.song.videoId;
+    if (known) {
+      // 沿用舊雜湊。即使舊版沒有留下標題，也能以影片 ID 確認。
+      const candidate = record?.song ?? { videoId: known, title: "已轉唱歌曲 " + known };
+      if (existsSync(this.cache) && await cachedMix(await this.cachePath(candidate))) return candidate;
+      const saved = await this.sources?.lookup(known);
+      if (saved) return saved;
+    } else if (this.sources) {
+      const saved = await this.sources.byTitle(title);
+      if (saved) return saved;
     }
-    const song = this.local(title);
-    if (song || this.settings.youtube !== true) return song;
-    if (!title || title.length > 100 || /[:/\\\p{C}]/u.test(title)) return;
-    const line = await run("yt-dlp", [...youtubeArgs, "--flat-playlist", "--dump-json",
-      "--playlist-end", "1", "--", "ytsearch1:" + title], signal, 30000);
-    return parseSearchResult(line);
+    if (this.settings.youtube !== true) return;
+    if (record?.fresh) return record.song;
+    if (!id && title.includes(":")) return;
+    return this.youtube.request("lookup", signal, async () => {
+      // 排隊期間另一個查詢可能已補上這支影片的資料。
+      const recent = this.youtube.recall(id, title);
+      if (recent?.fresh) return recent.song;
+      const args = id ? ["--skip-download", "--print", "%(.{id,title,duration,live_status})j", "--", videoUrl(id)]
+        : ["--flat-playlist", "--dump-json", "--playlist-end", "1", "--", "ytsearch1:" + title];
+      const line = await this.ytDlp(args, signal, 30000);
+      const hit = parseSearchResult(line, true);
+      if (!hit || !("videoId" in hit) || (id && hit.videoId !== id)) return;
+      signal.throwIfAborted();
+      this.youtube.remember(hit, id ? undefined : title);
+      return hit;
+    });
   }
 
   private async cachePath(song: Song): Promise<string> {
@@ -215,70 +281,79 @@ export class GiantRvcRenderer implements SongRenderer {
   private readonly timings = new SongTimings();
 
   async render(song: Song, signal: AbortSignal, progress?: SongProgress): Promise<Buffer> {
-    if (this.busy) throw new Error("正在處理其他歌曲");
     signal = AbortSignal.any([signal, this.shutdown.signal]);
-    this.busy = true;
+    signal.throwIfAborted();
+    const output = await this.cachePath(song);
+    return this.renders.join(output, signal, async (shared, report) => {
+      if (await cachedMix(output)) {
+        report("讀取已轉唱的快取");
+        return decodeMix(await readFile(output, { signal: shared }));
+      }
+      return this.renderQueue.run(shared, () => this.prepare(song, output, shared, report),
+        () => report("等待前一首歌曲處理完成"));
+    }, progress);
+  }
+
+  private async prepare(song: Song, output: string, signal: AbortSignal, progress: SongProgress): Promise<Buffer> {
+    await mkdir(this.cache, { recursive: true });
+    const job = await mkdtemp(path.join(this.cache, "render-"));
     try {
-      signal.throwIfAborted();
-      const output = await this.cachePath(song);
-      if (existsSync(output)) {
-        progress?.("讀取已轉唱的快取");
-        return decodeMix(await readFile(output, { signal }));
-      }
-      await mkdir(this.cache, { recursive: true });
-      const job = await mkdtemp(path.join(this.cache, "render-"));
-      try {
-        let source: string;
-        if ("file" in song) {
-          source = song.file;
+      let source: string;
+      let downloaded = false;
+      if ("file" in song) {
+        source = song.file;
+      } else {
+        if (!videoId.test(song.videoId)) throw new Error("無效歌曲");
+        source = path.join(job, "source");
+        if (await this.sources?.restore(song.videoId, source, signal)) {
+          progress("① 讀取已保存的原曲");
         } else {
-          if (!this.settings.youtube || !videoId.test(song.videoId)) throw new Error("無效歌曲");
-          source = path.join(job, "source");
-          progress?.("① 下載 YouTube 原曲");
-          await run("yt-dlp", [...youtubeArgs, "--max-filesize", "80M", "--match-filter",
+          if (!this.settings.youtube) throw new SongError("unavailable");
+          await this.youtube.request("download", signal, () => this.ytDlp(["--max-filesize", "80M", "--match-filter",
             "duration <= 360 & !is_live", "-f", "bestaudio/best", "-o", source,
-            "--", videoUrl(song.videoId)], signal, 120000);
+            "--", videoUrl(song.videoId)], signal, 120000), progress);
+          if (!existsSync(source)) throw new SongError("youtube");
+          downloaded = true;
         }
-        progress?.("① 轉換原曲音訊格式");
-        await run("ffmpeg", ["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
-          "-i", source, "-t", "361", "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le",
-          path.join(job, "input.wav")], signal, 60000);
-        // 上一步固定輸出 48 kHz 雙聲道 float32，WAV 標頭不足一毫秒。
-        const seconds = (await stat(path.join(job, "input.wav"))).size / (48000 * 2 * 4);
-        const resident = this.settings.residentBatch !== false;
-        const estimate = new SongEstimate(this.timings, seconds);
-        if (resident && !this.pair) progress?.("② 載入 Giant 和 RVC C 常駐模型", estimate.initial());
-        const pair = resident ? this.pair ?? await this.startPair(signal) : undefined;
-        for (const [python, stage] of [[this.settings.giantPython, "giant"], [this.settings.rvcPython, "rvc"]] as const) {
-          let readyAt = stage === "giant" ? estimate.initial() : estimate.beginRvc();
-          const label = stage === "giant"
-            ? (pair ? "② Giant 雙段批次分軌" : "② 載入 Giant 分軌模型")
-            : (pair ? "③ RVC C 準備偵測人聲" : "③ 載入 RVC C 和音高模型");
-          progress?.(label, readyAt);
-          const report = (line: string) => {
-            const label = workerProgress(line);
-            if (!label) return;
-            if (line.startsWith("DFY:split:")) {
-              const [, , done, total] = line.split(":");
-              readyAt = estimate.block(Number(done), Number(total));
-            }
-            if (line === "DFY:mix") readyAt = Date.now() + 3000;
-            progress?.(label, readyAt);
-          };
-          if (pair) await pair[stage].run(path.resolve(job), signal, report);
-          else await run(python, [worker, stage, this.config, job], signal, 600000, report);
-        }
-        const mix = path.join(job, "mix.wav");
-        const pcm = decodeMix(await readFile(mix, { signal }));
-        signal.throwIfAborted();
-        await rename(mix, output);
-        estimate.finish();
-        return pcm;
-      } finally {
-        await rm(job, { recursive: true, force: true, maxRetries: 4 });
       }
+      progress("① 轉換原曲音訊格式");
+      await run("ffmpeg", ["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
+        "-i", source, "-t", "361", "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le",
+        path.join(job, "input.wav")], signal, 60000);
+      const seconds = await inputSeconds(path.join(job, "input.wav"));
+      if (downloaded && "videoId" in song) await this.sources?.save(song, source, seconds, signal);
+      signal.throwIfAborted();
+      const resident = this.settings.residentBatch !== false;
+      const estimate = new SongEstimate(this.timings, seconds);
+      if (resident && !this.pair) progress("② 載入 Giant 和 RVC C 常駐模型", estimate.initial());
+      const pair = resident ? this.pair ?? await this.startPair(signal) : undefined;
+      for (const [python, stage] of [[this.settings.giantPython, "giant"], [this.settings.rvcPython, "rvc"]] as const) {
+        let readyAt = stage === "giant" ? estimate.initial() : estimate.beginRvc();
+        const label = stage === "giant"
+          ? (pair ? "② Giant 雙段批次分軌" : "② 載入 Giant 分軌模型")
+          : (pair ? "③ RVC C 準備偵測人聲" : "③ 載入 RVC C 和音高模型");
+        progress(label, readyAt);
+        const report = (line: string) => {
+          const label = workerProgress(line);
+          if (!label) return;
+          if (line.startsWith("DFY:split:")) {
+            const [, , done, total] = line.split(":");
+            readyAt = estimate.block(Number(done), Number(total));
+          }
+          if (line === "DFY:mix") readyAt = Date.now() + 3000;
+          progress(label, readyAt);
+        };
+        if (pair) await pair[stage].run(path.resolve(job), signal, report);
+        else await run(python, [worker, stage, this.config, job], signal, 600000, report);
+      }
+      const mix = path.join(job, "mix.wav");
+      const pcm = decodeMix(await readFile(mix, { signal }));
+      signal.throwIfAborted();
+      await rename(mix, output);
+      estimate.finish();
+      return pcm;
     } finally {
-      this.busy = false;
+      await rm(job, { recursive: true, force: true, maxRetries: 4 });
     }
   }
 }
