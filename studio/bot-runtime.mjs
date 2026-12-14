@@ -1,4 +1,4 @@
-import { createTrendTracer, trendSpan } from "./trends-trace.mjs";
+import { createTrendTracer, createHintTracer, trendSpan } from "./trends-trace.mjs";
 import { timingSpan, formatTiming } from "./threads-trace.mjs";
 import { previewWriter } from "./trace-preview.mjs";
 import { captureTurn, createRedactor } from "./trace-content.mjs";
@@ -187,6 +187,7 @@ export async function createBotRuntime(root, storage = openTraces(root), traceCo
     throw error;
   }
   return {
+    traceHints: createHintTracer(observability, clean),
     traceTrends: createTrendTracer(observability, clean),
     async traceEmoji(count, work) {
       const run = await mastra.getWorkflow("emojis").createRun();

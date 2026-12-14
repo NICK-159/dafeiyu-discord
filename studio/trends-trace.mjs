@@ -1,7 +1,7 @@
 import { SpanType } from "@mastra/core/observability";
 
 export function trendSpan(span) {
-  return span.type === SpanType.GENERIC && /^threads\.trends\.(refresh|interests|shortlist|list|search|read|summarize|feed|vision|pick)$/.test(span.name);
+  return span.type === SpanType.GENERIC && /^threads\.trends\.(refresh|match|chat|report|interests|shortlist|list|search|read|summarize|feed|vision|pick)$/.test(span.name);
 }
 
 // 背景工作不依附任何聊天回合。關閉內容追蹤時只記錄觸發方式與統計。
@@ -27,5 +27,17 @@ export function createTrendTracer(observability, clean) {
         type: SpanType.GENERIC, name: "threads.trends.refresh", input: { trigger: startup ? "startup" : "scheduled" },
       }));
     } catch { return undefined; }
+  };
+}
+
+export function createHintTracer(observability, clean) {
+  return (surface, hints) => {
+    try {
+      const span = observability.getDefaultInstance()?.startSpan({
+        type: SpanType.GENERIC, name: "threads.trends." + surface,
+        input: { surface: surface === "chat" ? "prompt" : "/threads" },
+      });
+      span?.end({ output: { count: hints.length, ...(clean ? { hints: clean(hints) } : {}) } });
+    } catch { /* 追蹤失敗不影響顯示 */ }
   };
 }

@@ -65,10 +65,20 @@ for (const full of [true, false]) {
   test("熱門話題背景更新可在 Studio 獨立查詢，遵守追蹤內容設定 " + full, async t => {
     const { turns, read } = await setup(t, full);
     const trace = turns.traceTrends!(true)!;
+    const hint = { topic: "芒果季", subject: "美食", name: "小白", reason: "分享過相關貼文" } as const;
+    trace.child("match", { posts: 1 })!.end({ status: "success", count: 1 }, { decisions: [hint] });
+    turns.traceHints!("report", [hint]);
+    turns.traceHints!("chat", [hint]);
     const step = trace.child("read", { topic: "芒果季" })!;
     step.end({ status: "success", count: 1, comments: 2 }, { text: "當季水果" });
     trace.end({ status: "success", count: 1 });
-    const spans = await read(1);
+    const spans = await read(3);
+    for (const tag of ["match", "report", "chat"]) {
+      const item = spans.find(s => s.name === "threads.trends." + tag);
+      assert.ok(item && item.output && typeof item.output === "object");
+      assert.equal(item.output.count, 1);
+      assert.equal(JSON.stringify(item).includes("小白"), full);
+    }
     assert.equal(spans.find(s => s.name === "threads.trends.refresh")?.input?.trigger, "startup");
     const output = spans.find(s => s.name === "threads.trends.read")?.output;
     assert.ok(output && typeof output === "object");

@@ -31,7 +31,7 @@ export type Profiles = Map<string, Interest[]>;
 export type Sample = { tags?: string[]; mentioned?: boolean; id: string; author: string; at: number; text: string; parent?: string; reactions?: number };
 const day = 86400000;
 
-function classify(text: string) {
+export function classify(text: string) {
   const body = text.replace(/https?:\/\/\S+|<[^>]+>/gi, "");
   return categories.filter(([, pattern]) => pattern.test(body)).map(([query]) => query);
 }

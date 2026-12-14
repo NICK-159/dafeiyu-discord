@@ -125,10 +125,11 @@ async function main(): Promise<void> {
   }
   let trends: ReturnType<typeof import("./threads-trends.js").startTrends>;
   const engine = new ChatEngine({
-    getThreadsContext: (budget, channelId) => {
+    getThreadsContext: (budget, channelId, allowHints) => {
       if (!trends) return;
       const channel = client.channels.cache.get(channelId.replace(/^voice:/, ""));
-      return trends.prompt(budget, channel && !channel.isDMBased() ? channel.guildId : undefined);
+      return trends.prompt(budget, channel && !channel.isDMBased() ? channel.guildId : undefined,
+        !allowHints || channelId.startsWith("voice:") ? undefined : channelId);
     },
     turns: botRuntime,
     persona,
@@ -612,7 +613,7 @@ async function main(): Promise<void> {
         shareLearning.enqueueHistory(guild, messages);
       } : undefined,
       ...(config.tools.reader && !/^(0|false|off|no)$/i.test(process.env.THREADS_TRENDS_ENABLED?.trim() ?? "") ? {
-        threadsReport: (guild: string) => trends?.report(guild) ?? "Threads 見聞尚未就緒。",
+        threadsReport: (guild: string, channel?: string) => trends?.report(guild, channel) ?? "Threads 見聞尚未就緒。",
       } : {}),
       token: discordConfig.token,
       activityAwarenessEnabled: discordConfig.activityAwarenessEnabled,
@@ -658,6 +659,7 @@ async function main(): Promise<void> {
       replier: engine,
     });
     const { startTrends } = await import("./threads-trends.js");
+    const { createFriendMatches } = await import("./threads-friends.js");
     const { guildInterests } = await import("./threads-interests.js");
     const startReading = (ready: import("discord.js").Client<true>) => {
       trends = !config.tools.reader ? undefined :
@@ -666,6 +668,8 @@ async function main(): Promise<void> {
           enabled: process.env.THREADS_TRENDS_ENABLED,
           idle: () => engine.isIdle(),
           trace: botRuntime?.traceTrends,
+          traceHints: botRuntime?.traceHints,
+          friends: shareLearning ? createFriendMatches(db, ready, discordConfig.memoryChannels) : undefined,
           persona,
           profiles: archiveStore ? signal => guildInterests(ready, db, discordConfig.memoryChannels, signal, shareLearning) : undefined,
           describe: config.vision.enabled ? describeFrames(config.llm) : undefined,

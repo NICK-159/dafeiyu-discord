@@ -211,6 +211,11 @@ test("handleSlashCommand：/reset 與個人記憶指令遵守黑／白名單策�
     const threadsReport = (guild: string) => "近期見聞 " + guild;
     await handleSlashCommand(makeInteraction("threads"), whitelistPolicy, replier, { threadsReport });
     assert.deepEqual(replies.pop(), { content: threadsReport(GUILD), flags: MessageFlags.Ephemeral });
+    const scoped = { threadsReport: (_: string, channel?: string) => channel ?? "匿名" };
+    await handleSlashCommand(makeInteraction("threads"), whitelistPolicy, replier, scoped);
+    assert.equal(replies.pop()!.content, "匿名");
+    await handleSlashCommand({ ...makeInteraction("threads"), canReadHistory: true }, whitelistPolicy, replier, scoped);
+    assert.equal(replies.pop()!.content, ALLOWED_CHANNEL);
     await handleSlashCommand(makeInteraction("threads", { guildId: null }), whitelistPolicy, replier, { threadsReport });
     assert.match(replies.pop()!.content, /沒有開放/);
 

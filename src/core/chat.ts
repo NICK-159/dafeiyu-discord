@@ -213,6 +213,8 @@ export interface PromptLayoutInfo {
 }
 
 export interface ReplyContext {
+  /** 限 Discord 文字頻道有歷史讀取權限的提問者。 */
+  allowThreadsHints?: boolean;
   /** 個人檔案不可沿用上一位發言者或變更前的快取內容。 */
   isolateMemory?: boolean;
   /** 依百分比分配到的內容 token 上限動態組裝個人記憶區塊。 */
@@ -331,7 +333,7 @@ export interface ChatEngineOptions {
    */
   promptCacheLayout?: boolean;
   /** 有剩餘預算才放入的背景話題，不排擠人設與互動規則。 */
-  getThreadsContext?: (budget: number, channelId: string) => string | undefined;
+  getThreadsContext?: (budget: number, channelId: string, allowHints: boolean) => string | undefined;
   /** 每次組裝 prompt 時附加於 system prompt 尾端的補充段落（例如 Live2D 可用表情）；內容應跨輪穩定。 */
   getSystemPromptAddon?: (channelId: string, opts?: ReplyHookOptions) => string | undefined;
   /** 每次組裝 prompt 時附加於「本輪脈絡」的變動段落（例如目前時間、心情、Live2D 目前表情）。 */
@@ -449,6 +451,7 @@ interface PromptTranscript {
   sections: Map<string, string>;
   /** 各成員上次送出的個人記憶文字；空字串表示已提示「不適用」，但舊文字仍留在逐字稿裡。 */
   isolated?: boolean;
+  allowThreadsHints?: boolean;
   memorySent: Map<string, string>;
   /**
    * messages＋pendingReply 的 token 數（不含工具定義）：端點有回報 usage 時為實際值，否則為本地估計。
@@ -969,7 +972,7 @@ export class ChatEngine implements Replier {
     }
     const remaining = this.promptBudget - systemTokens - toolOverheadTokens;
     const reserved = this.promptCacheLayout ? turnSections.reduce((sum, s) => sum + estimateMessageTokens(s.text), 0) : 0;
-    const tail = this.getThreadsContext?.(Math.max(0, remaining - reserved - 800), channelId)?.trim();
+    const tail = this.getThreadsContext?.(Math.max(0, remaining - reserved - 800), channelId, context?.allowThreadsHints === true)?.trim();
     if (tail && this.promptCacheLayout) {
       turnSections.push({ key: "近期 Threads 見聞", text: tail, always: false });
     } else if (tail) {
@@ -1182,6 +1185,7 @@ export class ChatEngine implements Replier {
               turnIds: new Set(triggerId !== undefined ? [triggerId] : []),
               sections,
               isolated: context?.isolateMemory,
+              allowThreadsHints: context?.allowThreadsHints,
               memorySent: new Map(memoryBlock ? [[memoryKey, memoryBlock]] : []),
               createdAt: now,
             }
@@ -1200,6 +1204,9 @@ export class ChatEngine implements Replier {
     if (!entries && context?.historyOverride) return rebuild("呼叫端未提供訊息 ID", false);
 
     if (!transcript) return rebuild(hint ?? "沒有逐字稿", true);
+    if (transcript.allowThreadsHints && !context?.allowThreadsHints) {
+      return rebuild("Threads 推薦讀取權限改變", true);
+    }
     if ((context?.isolateMemory || transcript.isolated) && transcript.memorySent.size &&
         (transcript.memorySent.size !== 1 || !memoryBlock || transcript.memorySent.get(memoryKey) !== memoryBlock)) {
       return rebuild("本輪個人記憶或成員改變", true);
@@ -1299,6 +1306,7 @@ export class ChatEngine implements Replier {
         sections,
         memorySent,
         isolated: context?.isolateMemory,
+        allowThreadsHints: context?.allowThreadsHints,
         createdAt: transcript.createdAt,
       },
     };

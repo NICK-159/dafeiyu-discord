@@ -8,7 +8,7 @@ export type Topic = { permalink?: string; source?: "share" | "interest" | "feed"
 type Evidence = { author: string; id: string; text: string; media?: string; replies: string[] };
 type Stats = { status: "success" | "failed" | "partial" | "cached" | "busy" | "cancelled"; count: number; comments?: number; stories?: number };
 export type TrendSpan = {
-  child(stage: "interests" | "shortlist" | "feed" | "pick" | "vision" | "list" | "search" | "read" | "summarize", input?: object): TrendSpan | undefined;
+  child(stage: "match" | "interests" | "shortlist" | "feed" | "pick" | "vision" | "list" | "search" | "read" | "summarize", input?: object): TrendSpan | undefined;
   end(stats: Stats, details?: object): void;
 };
 export type DigestOptions = {

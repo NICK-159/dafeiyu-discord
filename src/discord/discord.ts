@@ -431,6 +431,7 @@ export interface SlashCommandInteraction {
   userId: string;
   speaker?: string;
   canManageGuild?: boolean;
+  canReadHistory?: boolean;
   getStringOption(name: string): string | null;
   getMemberVoiceChannel?: () => Promise<VoiceBasedChannel | null>;
   songPanel?: SongPanel;
@@ -446,7 +447,7 @@ export async function handleSlashCommand(
   commandChannels: CommandChannelPolicy,
   replier: Replier,
   options: {
-    threadsReport?: (guild: string) => string;
+    threadsReport?: (guild: string, channel?: string) => string;
     workingMemory?: WorkingMemory;
     memoryStore?: MemoryStore | null;
     guildPersonaStore?: GuildPersonaStore | null;
@@ -500,7 +501,7 @@ export async function handleSlashCommand(
 
   if (commandName === "threads") {
     await interaction.reply({
-      content: options.threadsReport?.(interaction.guildId) ?? "目前沒有啟用 Threads 背景閱讀。",
+      content: options.threadsReport?.(interaction.guildId, interaction.canReadHistory ? interaction.channelId : undefined) ?? "目前沒有啟用 Threads 背景閱讀。",
       flags: MessageFlags.Ephemeral,
     });
     return;
@@ -1001,7 +1002,7 @@ export interface DiscordBotOptions {
   liveness?: LivenessConfig;
   archiveSynced?: (guild: string, channel: string, bot: string) => Promise<void>;
   observeThreads?: (guild: string, text: string) => void;
-  threadsReport?: (guild: string) => string;
+  threadsReport?: (guild: string, channel?: string) => string;
   livenessTracker?: LivenessTracker | null;
   diaryStore?: ChannelDiaryStore | null;
   diaryWriter?: ChannelDiaryWriter | null;
@@ -1600,6 +1601,7 @@ async function handleMessage(
   try {
     answer = await options.replier.reply(message.channelId, text, speaker, {
       ...replyContext.replyOptions,
+      allowThreadsHints: !!message.member && !channel.isDMBased() && !!channel.permissionsFor(message.member)?.has(PermissionFlagsBits.ReadMessageHistory),
       ...historyFields,
       ...(transcriptEpoch !== undefined ? { transcriptEpoch } : {}),
       ...(images.length > 0 ? { images } : {}),
@@ -1919,6 +1921,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
           interaction.member && "displayName" in interaction.member && typeof interaction.member.displayName === "string"
             ? interaction.member.displayName
             : interaction.user.displayName,
+        canReadHistory: interaction.memberPermissions?.has(PermissionFlagsBits.ReadMessageHistory) ?? false,
         canManageGuild: interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) ?? false,
         getStringOption: (name) => interaction.options.getString(name),
         getMemberVoiceChannel: async () => {

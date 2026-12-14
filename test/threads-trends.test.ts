@@ -64,7 +64,7 @@ test("Bot 與跟隨啟動的 Studio 共用一次請求，更新只追加本輪�
   const systems: string[] = [], contexts: string[] = [];
   const engine = new ChatEngine({
     persona: "大肥魚", contextTokens: 8192, maxOutputTokens: 512, historyMaxMessages: 10, queueMaxPending: 8,
-    getThreadsContext: bot.prompt, completer: { async complete(messages) {
+    getThreadsContext: (budget) => bot.prompt(budget), completer: { async complete(messages) {
       assert.equal(messages[0]?.role, "system");
       systems.push(String(messages[0]?.content));
       contexts.push(messages.slice(1).map(m => m.content).join("\n"));
@@ -293,7 +293,18 @@ test("四種來源限額、跨群隔離、重啟去重及過期，Studio 只看�
       return JSON.stringify(rows.map((r: any) => ({ index: r.index, summary: r.text })));
     } },
   };
-  const first = start(false, options);
+  const surfaces: string[] = [];
+  let refreshed = false;
+  const first = start(false, { ...options,
+    friends: {
+      refresh() { refreshed = true; },
+      lookup(guild, channel, p) {
+        if (refreshed && guild === "111" && channel === "here" && p.topic === "動漫")
+          return { topic: p.topic, subject: "動漫", name: "小白", reason: "分享過相關貼文" };
+      },
+    },
+    traceHints(surface, items) { surfaces.push(surface + items.length); },
+  });
   assert.match(first.report("111"), /更新中/);
   await advance(0);
   assert.match(first.report("111"), /動漫第/);
@@ -302,6 +313,11 @@ test("四種來源限額、跨群隔離、重啟去重及過期，Studio 只看�
   assert.doesNotMatch(first.report("222"), /動漫/);
   assert.ok(first.report("111").length <= 2000);
   assert.doesNotMatch(first.report("111"), /更新中/);
+  assert.equal(first.report("111", "here").match(/小白/g)?.length, 1);
+  assert.match(first.prompt(2500, "111", "here")!, /小白/);
+  assert.deepEqual(surfaces.slice(-2), ["report1", "chat1"]);
+  assert.doesNotMatch(first.report("111"), /小白/);
+  assert.doesNotMatch(first.prompt(2500, "111", "elsewhere")!, /小白/);
   const left = first.prompt(2500, "111")!;
   const right = first.prompt(2500, "222")!;
   assert.equal(left.split("・").length - 1, 10);
