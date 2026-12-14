@@ -125,6 +125,67 @@ def _repair_dips(mixed, primary, corrected, allowed):
             corrected[a:b] = proposal
 
 
+def _relative_level(lead, backing, n):
+    """量測實際送入單聲道換聲時，單獨主唱相對於合軌的電平。"""
+    dry = lead.mean(axis=1)
+    combined = dry + backing.mean(axis=1)
+
+    def power(x):
+        # 解碼與音高估算可能多出一個尾幀。
+        part = x[:n * 441]
+        frames = np.pad(part, (0, n * 441 - len(part))).reshape(n, 441)
+        return gaussian_filter1d(np.mean(frames ** 2, axis=1), 3)
+
+    return 10 * np.log10((power(dry) + 1.e-12) / (power(combined) + 1.e-12))
+
+
+def _backing_bridges(mixed, primary, level, choir, backing, result):
+    """只在相鄰主唱音之間，隔離短暫獨自突出的高和聲。"""
+    isolate = np.zeros(len(primary), dtype="f")
+    gaps = np.flatnonzero(np.diff(np.r_[False, primary == 0, False])).reshape(-1, 2)
+    for a, b in gaps:
+        if not 8 <= b - a <= 40 or a < 12 or b + 12 > len(primary):
+            continue
+        if choir[a:b].any() or np.any(result[a:b] != mixed[a:b]):
+            continue
+        left = primary[a - 12:a]
+        right = primary[b:b + 12]
+        left, right = left[left > 0], right[right > 0]
+        if min(len(left), len(right)) < 5:
+            continue
+        low, high = sorted([np.median(left), np.median(right)])
+        # 兩側主唱須在相近的音域，且合軌在主唱空檔內持續高出至少三個半音。
+        threshold = high * 2 ** (3 / 12)
+        if low < .7 * high or (mixed[a:b] > threshold).mean() < .85:
+            continue
+        if np.median(level[a:b]) > -6 or (level[a:b] < -6).sum() < 6:
+            continue
+        # 避免把下一個高音誤當成和聲。合軌必須在幾幀內回到兩側主唱。
+        start, stop = a, b
+        while start > a - 7 and mixed[start - 1] > threshold:
+            start -= 1
+        while stop < b + 7 and mixed[stop] > threshold:
+            stop += 1
+        if start == a - 7 or stop == b + 7:
+            continue
+        if choir[start:stop].any() or np.any(primary[start:stop] > threshold):
+            continue
+        # 只處理前後已經存在的和聲。若和聲在空檔才起音或結束，
+        # 可能是獨立的應答音節，應保留。比較兩端各 80 ms 的單聲道電平。
+        def backing_db(i, j):
+            part = backing[i * 441:j * 441].mean(axis=1)
+            return 10 * np.log10(np.mean(part ** 2) + 1.e-12) if part.size else -120.
+
+        center = backing_db(start, stop)
+        if start < 8 or (stop + 8) * 441 > len(backing):
+            continue
+        if min(backing_db(start - 8, start), backing_db(stop, stop + 8)) < center - 6:
+            continue
+        result[start:stop] = np.where(mixed[start:stop] > 0, primary[start:stop], 0)
+        isolate[start:stop] = 1
+    return gaussian_filter1d(maximum_filter1d(isolate, 7), 2)
+
+
 def guide_pitch(mixed, primary, audio, lead, backing):
     """回傳校正音高及可改用主唱內容的比例。audio 為 16 kHz 單聲道，兩分軌為 44.1 kHz。"""
     result = mixed.copy()
@@ -148,8 +209,15 @@ def guide_pitch(mixed, primary, audio, lead, backing):
     selected |= result != mixed
     # 持續撞音才改用主唱發音。短暫的錯音仍保留原合軌的子音與和聲。
     sustained = uniform_filter1d(selected.astype(float), 45, mode="constant") > .55
+    level = _relative_level(lead, backing, len(mixed))
     if sustained.any():
         region = maximum_filter1d(sustained, 55) & strong & ~choir
-        blend = gaussian_filter1d(region.astype("f"), 5)
-        blend[choir] = 0
+        # 校正音高不代表分離主唱足以承載發音。主唱比原合軌弱 8 dB
+        # 以上，或音高漏檢時，保留合軌供 HuBERT 和 RVC 響度匹配。
+        confidence = uniform_filter1d((primary > 0).astype("f"), 13)
+        available = np.clip((level + 8) / 5, 0, 1) * confidence
+        blend = gaussian_filter1d(region.astype("f"), 5) * gaussian_filter1d(available, 3)
+    isolate = _backing_bridges(mixed, primary, level, choir, backing, result)
+    blend = np.maximum(blend, isolate)
+    blend[choir] = 0
     return result, blend

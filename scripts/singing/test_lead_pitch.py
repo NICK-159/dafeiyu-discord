@@ -33,9 +33,71 @@ class LeadPitchTests(unittest.TestCase):
 
     def test_sustained_octave(self):
         mix = np.full(320, 180.)
-        f, weight = guide_pitch(mix, np.full(320, 360.), *example())
+        audio, lead, _ = example()
+        f, weight = guide_pitch(mix, np.full(320, 360.), audio, lead, lead * .1)
         self.assertTrue(np.all(f[20:-20] == 360))
         self.assertGreater(weight[160], .95)
+
+    def test_weak_lead_keeps_content_but_still_guides_pitch(self):
+        audio, lead, _ = example()
+        mix = np.full(320, 180.)
+        f, weight = guide_pitch(mix, np.full(320, 360.), audio, lead * .1, lead * .9)
+        self.assertEqual(f[160], 360)
+        self.assertLess(weight[160], .01)
+
+    def test_pitch_dropout_keeps_combined_content(self):
+        mix = np.full(320, 180.)
+        primary = np.full(320, 360.)
+        primary[120:170] = 0
+        f, weight = guide_pitch(mix, primary, *example())
+        self.assertEqual(f[145], 360)
+        self.assertLess(weight[145], .01)
+        # 合軌比單獨主唱大約強 4.08 dB，應保留部分合軌。
+        self.assertAlmostEqual(weight[80], (8 - 20 * np.log10(1.6)) / 5, places=4)
+
+    def test_backing_only_bridge_between_similar_notes(self):
+        mix = np.full(320, 350.)
+        primary = mix.copy()
+        mix[120:140] = 520
+        primary[120:140] = 0
+        before = mix.copy()
+        audio, lead, backing = example(frequency=350)
+        lead[120 * 441:140 * 441] *= .05
+        f, weight = guide_pitch(mix, primary, audio, lead, backing)
+        np.testing.assert_array_equal(mix, before)
+        np.testing.assert_array_equal(f, primary)
+        self.assertGreater(weight[130], .95)
+        self.assertLess(weight[105], .01)
+        self.assertLess(weight[155], .01)
+
+    def test_independent_backing_response_is_preserved(self):
+        mix = np.full(320, 350.)
+        primary = mix.copy()
+        mix[120:140] = 520
+        primary[120:140] = 0
+        for quiet in (slice(0, 120 * 441), slice(140 * 441, None)):
+            audio, lead, backing = example(frequency=350)
+            lead[120 * 441:140 * 441] *= .05
+            backing[quiet] *= .05
+            f, weight = guide_pitch(mix, primary, audio, lead, backing)
+            np.testing.assert_array_equal(f, mix)
+            self.assertFalse(weight.any())
+
+    def test_preserve_solo_and_ambiguous_high_notes(self):
+        for start, stop, voiced, weak in [(120, 140, True, True), (120, 140, False, False),
+                                         (90, 160, False, True), (0, 20, False, True)]:
+            with self.subTest(start=start, stop=stop, voiced=voiced, weak=weak):
+                mix = np.full(320, 350.)
+                mix[start:stop] = 520
+                primary = mix.copy()
+                if not voiced:
+                    primary[start:stop] = 0
+                audio, lead, backing = example(frequency=350)
+                if weak:
+                    lead[start * 441:stop * 441] *= .05
+                f, weight = guide_pitch(mix, primary, audio, lead, backing)
+                np.testing.assert_array_equal(f, mix)
+                self.assertFalse(weight.any())
 
     def test_large_choir_stays_combined(self):
         mix = np.full(320, 180.)
