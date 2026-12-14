@@ -95,7 +95,6 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
   let snapshot: string | undefined;
   let expires = 0;
   let owned = 0;
-  let browsing: string | undefined;
   let startup = !options.followBot;
   const followFrom = Date.now();
   const nextTime = (due: number) => new Date(due).toLocaleTimeString("zh-TW", {
@@ -149,7 +148,6 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
       }
       startup = false;
       owned = lease;
-      browsing = "正在滑 Threads｜看看熱門話題";
       if (onLaunch) log("[threads] 啟動查詢熱門話題" + (snapshot && now < expires ? "｜更新前暫用上次快取" : ""));
       trace = options.trace?.(onLaunch);
       const list = trace?.child("list");
@@ -168,12 +166,7 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
       const seen = new Set(seenRows.all(cutoff).map(row => String(row.key)));
       let repeated = false;
       const topics = await digestTopics(names, expires > now ? previous : [], reader,
-        { ...options, seen, onRepeat: () => { repeated = true; },
-          onBrowse(stage, publicTopic) {
-            browsing = stage === "interest" ? "正在滑 Threads｜挑幾篇有趣的" :
-              "正在滑 Threads｜" + (publicTopic ?? "首頁推薦");
-          },
-        }, signal, trace);
+        { ...options, seen, onRepeat: () => { repeated = true; } }, signal, trace);
       signal.throwIfAborted();
       const finished = Date.now();
       const stories = topics.filter(p => p.fun).length;
@@ -228,7 +221,6 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
       schedule(minute);
     } finally {
       trace?.end({ status: stop.signal.aborted ? "cancelled" : "failed", count: 0 });
-      browsing = undefined;
       owned = 0;
     }
   }
@@ -242,19 +234,10 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
   }
   void tick();
   return {
-    presence() {
-      if (stop.signal.aborted) return;
-      if (browsing) return browsing;
-      // Discord 狀態全伺服器共用，禁止從群組快取或摘要產生狀態。
-      if (Date.now() >= expires - ttl + 10 * minute) return;
-      const topic = previous.find(p => p.source === "trend") ?? previous.find(p => p.source === "explore");
-      if (topic) return "剛滑到「" + topic.topic + "」｜/threads";
-      if (previous.some(p => p.source === "feed")) return "剛看了 Threads 首頁推薦｜/threads";
-    },
     report(guild: string) {
       const now = Date.now();
       const local = scoped(guild, now);
-      const lines = ["**大肥魚的 Threads 見聞**" + (browsing ? "　更新中…" : "")];
+      const lines = ["**大肥魚的 Threads 見聞**" + (owned ? "　更新中…" : "")];
       function section(title: string, topics: Topic[], fetched: number) {
         const items = topics.filter(p => p.summary);
         if (!items.length) return;
@@ -269,7 +252,7 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
       }
       if (local) section("這個伺服器的興趣", local.topics, local.fetched);
       if (now < expires) section("公開見聞", previous, expires - ttl);
-      if (lines.length === 1) lines.push(browsing ? "還在看第一批，等一下再來找我～" : "目前沒有兩小時內的見聞。");
+      if (lines.length === 1) lines.push(owned ? "還在看第一批，等一下再來找我～" : "目前沒有兩小時內的見聞。");
       while (lines.join("\n").length > 1970) lines.pop();
       return lines.join("\n");
     },

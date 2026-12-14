@@ -294,18 +294,14 @@ test("四種來源限額、跨群隔離、重啟去重及過期，Studio 只看�
     } },
   };
   const first = start(false, options);
-  assert.match(first.presence()!, /正在滑 Threads/);
   assert.match(first.report("111"), /更新中/);
   await advance(0);
-  assert.match(first.presence()!, /流行話題/);
-  assert.doesNotMatch(first.presence()!, /動漫|遊戲/);
   assert.match(first.report("111"), /動漫第/);
   assert.match(first.report("111"), /https:\/\/www.threads.com\/@public\/post\//);
   assert.doesNotMatch(first.report("111"), /遊戲/);
   assert.doesNotMatch(first.report("222"), /動漫/);
   assert.ok(first.report("111").length <= 2000);
-  await advance(10 * minute);
-  assert.equal(first.presence(), undefined);
+  assert.doesNotMatch(first.report("111"), /更新中/);
   const left = first.prompt(2500, "111")!;
   const right = first.prompt(2500, "222")!;
   assert.equal(left.split("・").length - 1, 10);

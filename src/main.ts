@@ -599,7 +599,6 @@ async function main(): Promise<void> {
       emojiCatalog,
       ...(config.tools.reader && !/^(0|false|off|no)$/i.test(process.env.THREADS_TRENDS_ENABLED?.trim() ?? "") ? {
         threadsReport: (guild: string) => trends?.report(guild) ?? "Threads 見聞尚未就緒。",
-        threadsPresence: () => trends?.presence(),
       } : {}),
       token: discordConfig.token,
       activityAwarenessEnabled: discordConfig.activityAwarenessEnabled,

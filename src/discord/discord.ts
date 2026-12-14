@@ -1000,7 +1000,6 @@ export interface DiscordBotOptions {
   /** 活人感互動設定與狀態追蹤器（選填）。 */
   liveness?: LivenessConfig;
   threadsReport?: (guild: string) => string;
-  threadsPresence?: () => string | undefined;
   livenessTracker?: LivenessTracker | null;
   diaryStore?: ChannelDiaryStore | null;
   diaryWriter?: ChannelDiaryWriter | null;
@@ -1761,28 +1760,25 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
     );
 
     if (options.liveness?.presenceEnabled) {
-      let lastActivity: string | undefined;
       const updatePresence = (): void => {
         try {
-          const activity = options.threadsPresence?.() ?? getTaipeiSchedule().activity;
-          if (activity === lastActivity) return;
+          const schedule = getTaipeiSchedule();
           ready.user.setPresence({
             status: "online",
             activities: [
               {
-                name: activity,
-                state: activity,
+                name: schedule.activity,
+                state: schedule.activity,
                 type: ActivityType.Custom,
               },
             ],
           });
-          lastActivity = activity;
         } catch {
           // 忽略狀態更新失敗
         }
       };
       updatePresence();
-      const presenceTimer = setInterval(updatePresence, 15_000);
+      const presenceTimer = setInterval(updatePresence, 15 * 60 * 1000);
       presenceTimer.unref?.();
     }
     void Promise.all(

@@ -18,7 +18,6 @@ export type DigestOptions = {
   random?: () => number;
   seen?: ReadonlySet<string>;
   onRepeat?: () => void;
-  onBrowse?: (stage: "feed" | "explore" | "trend" | "interest", publicTopic?: string) => void;
   describe?: import("./tools/threads-vision.js").ThreadsDescriber;
   idle?: () => boolean;
   trace?: (startup: boolean) => TrendSpan | undefined;
@@ -216,7 +215,6 @@ async function recommendations(names: string[], reader: ReaderConfig, options: D
   const available = () => !signal.aborted && Date.now() - started < 215000;
   async function select(source: NonNullable<Topic["source"]>, query: string | undefined, quota: number, guild?: string) {
     if (!available()) return;
-    options.onBrowse?.(source, guild ? undefined : query);
     let posts = fetched.get(query);
     if (!posts) {
       posts = await readTopic(query, reader, options, signal, trace, source === "trend" ? 4 : 6);
