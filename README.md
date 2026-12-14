@@ -140,7 +140,7 @@ cp .env.example .env
 | `OVERLAY_HOST` | 疊加頁監聽位址（預設僅限本機存取） | `127.0.0.1` |
 | `OVERLAY_PORT` | 疊加頁監聽埠號（1024～65535） | `3030` |
 | `OVERLAY_FADE_MS` | 說完後字幕自動淡出毫秒數（1000～60000） | `6000` |
-| `ACTIVITY_ENABLED` | 是否啟用 Discord Activity 私人點歌播放器與多語音房內嵌舞台（各伺服器獨立 Live2D／字幕，不需開 VTube Studio 或 OBS） | `false` |
+| `ACTIVITY_ENABLED` | 是否啟用 Discord Activity 多語音房內嵌舞台與點歌控制列（各伺服器獨立 Live2D／字幕，不需開 VTube Studio 或 OBS） | `false` |
 | `ACTIVITY_HOST` / `ACTIVITY_PORT` | Activity 舞台伺服器本機監聽位址與埠號（搭配 Cloudflare Tunnel 轉發，免對外開 Port） | `127.0.0.1` / `3031` |
 | `ACTIVITY_FADE_MS` | Activity 舞台字幕自動淡出毫秒數（1000～60000） | `6000` |
 | `DISCORD_CLIENT_ID` / `DISCORD_CLIENT_SECRET` | Discord App OAuth2 編號與密鑰（`ACTIVITY_ENABLED=true` 時必填） | 留空 |
@@ -565,11 +565,13 @@ npm run debug:chat -- --bot-id 123456789012345678
 
 每個伺服器依確認順序排隊，含播放中最多 20 首，每人最多 3 首。播放時只預先準備下一首。按「播放清單」或使用 `/queue` 可私下查看同語音頻道的曲名。其他成員看不到你的私人點歌訊息。
 
-**拖曳進度與音量**　輪到自己的歌時，在 `/sing` 或 `/player` 的私人訊息按「開啟完整播放器」。拖曳進度條可預覽時間，放開後跳轉。音量滑桿調整的是整個語音頻道聽到的歌曲音量。也可以暫停、繼續、快轉或倒退 10 秒。關閉 Activity 後仍能用原本的私人按鈕。
+**舞台播放控制**　從大肥魚所在的語音頻道開啟原本的 Discord Activity。文字或語音點歌開始播放後，舞台底部就會顯示封面、曲名和進度，Live2D、嘴型與字幕會繼續運作。開唱時立麥會從舞台下方升起，燈環跟著嘴型明暗變化。暫停時燈環熄滅，唱完後立麥自動收起。一般語音回覆不會升起立麥。已開啟舞台的觀眾不用重新進入，播放途中加入也能看到當前進度。
 
-只有仍在原語音頻道的點歌者可以控制該首歌。歌曲結束後舊視窗無法操作下一首。大肥魚不會張貼公開控制面板，Discord 仍可能顯示活動狀態。
+播放 YouTube 歌曲時，舞台優先使用唱歌設定檔旁 `cache/covers/` 的縮圖。若缺圖且已開啟 YouTube 功能，大肥魚會在背景讀取公開縮圖。多人觀看共用快取。本機歌曲或無法取得縮圖時會顯示大肥魚插圖。
 
-管理員須在 Discord Developer Portal 啟用 Activities，將 URL Mapping 的根路徑指向能轉發 HTTP 與 WebSocket 的 HTTPS 入口，並在大肥魚設定 `ACTIVITY_ENABLED=true`、`DISCORD_CLIENT_ID`、`DISCORD_CLIENT_SECRET`。播放器沿用既有 Activity 服務，無需另外載入 Live2D 模型。未啟用服務時，私人訊息保留原本的控制按鈕。
+只有仍在同一語音頻道的點歌者看得到操作按鈕和滑桿。拖曳進度條可預覽時間，放開後跳轉。音量滑桿會調整整個語音頻道聽到的歌曲音量。也可以暫停、繼續、快轉或倒退 10 秒。播完後控制列自動收起，換歌時控制權交給下一位點歌者。
+
+`/sing` 與 `/player` 的私人訊息保留原本的操作，不會另開 Activity 或張貼公開面板。舞台控制列沿用既有 Activity 服務，無需額外設定。未啟用 Activity 時仍可使用私人訊息操作。
 
 Discord 的互動更新期限為 15 分鐘。長時間排隊若畫面不再更新，按「重新整理」即可接續，關閉訊息後也能用 `/player` 重新開啟。訊息過期不會取消歌曲，也不必重複點歌。播放清單在記憶體中，重啟後不保留。
 

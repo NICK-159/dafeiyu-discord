@@ -1,33 +1,56 @@
-// 同源靜態介面。曲名一律走 textContent，不載入第三方圖片或音訊。
+// 播放列留在同一個舞台，字幕與角色依實際高度挪出空間。
 export const playerStyle = `
-#song-player[hidden], #song-player [hidden] { display:none }
+#song-player[hidden], #song-player [hidden] {display:none}
 #song-player {
-  --mint:#63f1d4; --dim:#a8bed0; --surface:#152b40;
-  position:fixed; inset:0; z-index:30; overflow:auto; display:flex;
-  padding:clamp(12px,3vmin,32px);
-  background:radial-gradient(ellipse at 18% 15%,#123e4c,transparent 62%),
-    radial-gradient(ellipse at 90% 100%,#21315b,transparent 58%),#060f1e;
-  font: 15px/1.5 "Microsoft JhengHei","PingFang TC",sans-serif;
+  --mint:#69f1d9; --dim:#bad3e9;
+  position:fixed; inset:auto 0 0; z-index:25;
+  padding:0 16px max(12px, env(safe-area-inset-bottom));
+  pointer-events:none;
 }
 #song-player .deck {
-  margin:auto; width:min(100%,840px); border-radius:28px; padding:clamp(18px,3vw,32px);
-  background:linear-gradient(120deg,#11283b,#0a1729); border:1px solid #ffffff1f;
-  box-shadow:0 24px 90px #020c1b70;
+  display:grid; grid-template-columns:auto minmax(0,1fr); column-gap:16px; align-items:center;
+  grid-template-areas:"art title" "art tools" "feedback feedback";
+  pointer-events:auto; max-width:960px; margin:auto; padding:12px 20px 9px;
+  border:1px solid #6ed9f052; border-radius:18px;
+  background:linear-gradient(110deg,#0d303ff5,#0a1932f5 60%);
+  box-shadow:0 8px 24px #020a1970;
 }
-#song-player header, #song-player .volume-row, #song-player .time-row,
-#song-player .transport, #song-player .brand { display:flex; align-items:center; gap:12px }
-#song-player header {justify-content:space-between; margin-bottom:22px; font-weight:700}
-#song-player .brand {letter-spacing:.04em; gap:9px}
-#song-player .brand svg {width:30px;color:var(--mint)}
-#song-player .status {color:var(--mint); font-size:13px; display:flex;align-items:center;gap:8px}
-#song-player .status:before {content:"";width:7px;height:7px;background:currentColor;border-radius:50%}
-#song-player .layout {display:grid;grid-template-columns:minmax(0, 4fr) minmax(0, 6fr);align-items:center;gap:clamp(18px,4vw,40px)}
-#song-player .art {width:100%; border-radius:17px;display:block; aspect-ratio:1}
-#song-player .controls {min-width:0; padding:0; margin:0; border:0}
-#song-player h1 {font-size:clamp(20px,2.6vw,28px);line-height:1.42;letter-spacing:.015em;margin:0 0 14px;
-  overflow-wrap:anywhere;max-height:4.3em;overflow:auto}
-#song-player .time-row {font: 13px/1.3 ui-monospace,monospace;justify-content:space-between;color:var(--dim)}
-#song-player .time-row output { color:var(--mint) }
+#song-player .cover {
+  grid-area:art; height:64px; aspect-ratio:1; position:relative; overflow:hidden;
+  border-radius:10px; background:#112940; box-shadow:0 0 0 1px #9be5ff2e;
+}
+#song-player .cover.wide {aspect-ratio:16/9; background:linear-gradient(160deg,#22b6bb,#16436b 70%)}
+#song-player .cover svg,#song-player .cover img {display:block; width:100%; height:100%; object-fit:cover}
+#song-player .cover img {position:absolute;inset:0}
+#song-player .deck.listener .cover {height:44px}
+#song-player .headline {grid-area:title; min-width:0}
+#song-player .tools, #song-player progress {grid-area:tools; min-width:0}
+#song-player .feedback {grid-area:feedback}
+#song-player .headline, #song-player .transport, #song-player .volume-row {
+  display:flex; align-items:center; gap:10px;
+}
+#song-player .state {display:flex; align-items:center; gap:6px; color:var(--mint); font-size:13px; white-space:nowrap}
+#song-player .state svg {width:18px;height:18px}
+#song-player #song-title {font-weight:600; flex:1; font-size:16px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis}
+#song-player .time {color:var(--dim); font:13px ui-monospace,monospace;white-space:nowrap}
+#song-player #song-time {color:var(--mint)}
+#song-player .volume-row svg {width:19px; flex:none}
+#song-player .volume-row output {min-width:4ch;text-align:right; font:13px ui-monospace,monospace}
+#song-player .transport {gap:6px}
+#song-player button {display:grid; place-items:center; width:40px; height:40px; border:0; cursor:pointer;
+  background:transparent; color:#e2f1fa; border-radius:50%; padding:0}
+#song-player button:hover {background:#ffffff1a}
+#song-player button:active {transform:scale(.95)}
+#song-player button svg {width:27px;height:27px}
+#song-player #song-toggle {color:#082338;background:var(--mint)}
+#song-player #song-toggle svg {width:24px;height:24px}
+#song-player .feedback {color:#fed48c; font-size:13px; margin:4px 0 0}
+#song-player .feedback:empty {display:none}
+#song-player progress {display:block; width:100%; height:5px; margin:10px 0 3px; border:0;
+  border-radius:8px; overflow:hidden; background:#34485f; accent-color:var(--mint)}
+#song-player progress::-webkit-progress-bar {background:#34485f}
+#song-player progress::-webkit-progress-value {background:var(--mint)}
+#song-player progress::-moz-progress-bar {background:var(--mint)}
 #song-player input {appearance:none;-webkit-appearance:none;width:100%;min-width:0; margin:0;background:none;
   display:block;height:38px;cursor:pointer;touch-action:none; --fill:0%; accent-color:var(--mint)}
 #song-player input::-webkit-slider-runnable-track {
@@ -40,35 +63,46 @@ export const playerStyle = `
 #song-player input::-moz-range-progress {height:6px;border-radius:8px;background:var(--mint)}
 #song-player input::-moz-range-thumb {width:18px;height:18px;border:0;border-radius:50%;background:white}
 #song-player :focus-visible {outline:2px solid var(--mint);outline-offset:3px;border-radius:8px}
-#song-player .transport {justify-content:center;gap:clamp(14px,4vw,36px);margin:16px 0 14px}
-#song-player button {display:grid; place-items:center; width:48px; height:48px; border:0; cursor:pointer;
-  background:transparent; color:#e2f1fa; border-radius:50%; padding:0}
-#song-player button:hover {background:#ffffff12}
-#song-player button:active {transform:scale(.95)}
-#song-player button svg {width:32px;height:32px}
-#song-player #song-toggle {width:62px;height:62px;color:#082338;background:var(--mint);box-shadow:0 6px 22px #36e3be25}
-#song-player .volume-row svg {width:22px;flex:none}
-#song-player .volume-row output {min-width:4ch;text-align:right;font:14px ui-monospace,monospace}
-#song-player .hint {color:var(--dim);font-size:12px; margin:4px 0 0; text-align:center}
-#song-player fieldset:disabled {opacity:.55; pointer-events:none}
-#song-player .feedback {text-align:center;color:#fed48c;font-size:14px;margin:14px 0 0}
-#song-player .feedback:empty {display:none}
-@media (max-width:620px) {
-  #song-player .deck {max-width:420px;border-radius:22px}
-  #song-player .layout {grid-template-columns:minmax(0,1fr);gap:18px}
-  #song-player .art {width:min(100%,30vh,255px);margin:auto}
-  #song-player h1 {text-align:center;margin-bottom:6px}
-  #song-player header {margin-bottom:16px}
+#song-player .tools {display:grid; align-items:center; gap:18px; grid-template-columns:auto minmax(0,1fr) minmax(140px,24%); margin-top:6px}
+#song-player .volume-row {width:100%}
+body.with-song .subtitle-card.song-only {display:none}
+body.with-song .subtitle-dock {bottom:calc(var(--song-space) + 8px);left:16px;right:16px}
+body.with-song .subtitle-card {padding:10px 16px;max-height:calc((100vh - var(--song-space)) * .44);overflow-y:auto;pointer-events:auto}
+body.with-song .subtitle-card:not(.visible) {pointer-events:none}
+body.with-song .reply-line {font-size:clamp(16px,2.2vw,24px)}
+body.with-song .fallback-stage {bottom:var(--song-space);padding-bottom:min(14vh,100px)}
+body.with-song .avatar-orb {width:min(36vw, 30vh, 202px);height:min(36vw, 30vh, 202px); flex:none}
+@media (max-width:600px) {
+  #song-player {padding:0 8px max(8px, env(safe-area-inset-bottom))}
+  #song-player .deck {padding:10px 12px 8px; column-gap:10px;
+    grid-template-areas:"art title" "tools tools" "feedback feedback"}
+  #song-player .cover, #song-player .deck.listener .cover {height:42px}
+  #song-player .headline {display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 6px}
+  #song-player .time {grid-column:2}
+  #song-player .state span {position:absolute;clip-path:inset(50%)}
+  #song-player .state.paused svg {display:none}
+  #song-player .state.paused span {position:static;clip-path:none}
+  #song-player #song-title {font-size:14px}
+  #song-player .time {font-size:12px}
+  #song-player .tools {margin:0; grid-template-columns:auto minmax(0,1fr); gap:0 16px}
+  #song-player .transport {gap:2px}
+  #song-player #song-seek {grid-row:1; grid-column:1/-1; height:32px}
+  #song-player .volume-row {gap:6px; max-width:190px; justify-self:end}
+  body.with-song .subtitle-dock {left:8px; right:8px}
 }
 @media (max-height:460px) {
-  #song-player .deck {padding:14px 20px}
-  #song-player header {margin-bottom:8px}
-  #song-player .art {max-width:62vh;margin:auto}
-  #song-player h1 {max-height:2.9em;margin:0}
-  #song-player .transport {margin:4px 0}
-  #song-player #song-toggle {width:48px;height:48px}
+  #song-player {padding-bottom:max(5px, env(safe-area-inset-bottom))}
+  #song-player .deck {padding:5px 12px}
+  #song-player .cover {height:52px}
+  #song-player .tools {margin-top:0}
+  body.with-song .topbar {top:5px; left:8px; right:8px}
+  body.with-song .pill {font-size:11px; padding:3px 8px}
+  body.with-song .subtitle-card {padding:6px 12px}
+  body.with-song .sub-header {font-size:13px;margin-bottom:1px}
+  body.with-song .state-badge {font-size:11px}
+  body.with-song .heard-line,body.with-song .reply-line {font-size:14px}
+  body.with-song .fallback-hint {display:none}
 }
-@media (max-height:460px) and (max-width:620px) {#song-player .art {display:none}}
 `;
 
 const jump = (forward: boolean) => `
@@ -81,15 +115,10 @@ const jump = (forward: boolean) => `
   </button>`;
 
 export const playerMarkup = `
-<section id="song-player" hidden aria-label="大肥魚私人播放器">
+<section id="song-player" hidden aria-label="舞台播放器"></section>
+<template id="song-template">
   <div class="deck">
-    <header>
-      <div class="brand"><svg viewBox="0 0 36 24" fill="currentColor" aria-hidden="true">
-        <path d="M8 9Q22 -5 35 12Q22 29 8 15L1 20V4Z"/><circle cx="26" cy="10" r="2" fill="#0a1729"/>
-      </svg>大肥魚 · 私人播放器</div>
-      <div class="status" id="song-state" role="status">連線中</div>
-    </header>
-    <div class="layout">
+    <div class="cover" id="song-cover" aria-hidden="true">
       <svg class="art" viewBox="0 0 300 300" aria-hidden="true">
         <defs>
           <linearGradient id="ocean" x2=".35" y2="1"><stop stop-color="#32daca"/><stop offset=".56" stop-color="#17618f"/><stop offset="1" stop-color="#122950"/></linearGradient>
@@ -119,131 +148,186 @@ export const playerMarkup = `
         <path fill="#0b2945" opacity=".78" d="M-1 244C62 287 168 218 303 263V301H0Z"/>
         <path fill="none" stroke="#9df6de" stroke-width="2" d="M0 277Q89 298 170 266T325 260"/>
       </svg>
-      <fieldset class="controls" id="song-controls" disabled>
-        <h1 id="song-title">正在取得歌曲…</h1>
-        <input id="song-seek" type="range" min="0" max="1" value="0" step="0.1" aria-label="播放位置" />
-        <div class="time-row"><output id="song-time" for="song-seek">00:00</output><span id="song-length">00:00</span></div>
-        <div class="transport">
-          ${jump(false)}
-          <button type="button" id="song-toggle" aria-label="暫停">
-            <svg viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path id="song-symbol" d="M8 6h6v20H8zM18 6h6v20h-6z"/></svg>
-          </button>
-          ${jump(true)}
-        </div>
-        <div class="volume-row">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M2 9h4l6-5v16l-6-5H2Z"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M15 8q4 4 0 8M18 5q7 7 0 14"/></svg>
-          <input id="song-volume" type="range" min="0" max="100" step="1" value="100" aria-label="頻道播放音量" />
-          <output id="song-percent" for="song-volume">100%</output>
-        </div>
-        <p class="hint">音量調整會影響同語音頻道的所有聽眾</p>
-      </fieldset>
     </div>
-    <p id="song-feedback" class="feedback" role="status"></p>
+    <div class="headline">
+      <div class="state">
+        <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2.4">
+          <path d="M2 8v4M6 4v12M10 7v6M14 2v16M18 8v4"/>
+        </svg>
+        <span id="song-state"></span>
+      </div>
+      <div id="song-title"></div>
+      <div class="time"><span id="song-time"></span> / <span id="song-length"></span></div>
+    </div>
+    <progress id="song-progress" aria-label="播放進度"></progress>
+    <div class="tools" id="song-controls" hidden>
+      <div class="transport">
+        ${jump(false)}
+        <button type="button" id="song-toggle" aria-label="暫停">
+          <svg viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path id="song-symbol" d="M8 6h6v20H8zM18 6h6v20h-6z"/></svg>
+        </button>
+        ${jump(true)}
+      </div>
+      <input id="song-seek" type="range" min="0" max="1" value="0" step="0.1" aria-label="播放位置" />
+      <div class="volume-row">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M2 9h4l6-5v16l-6-5H2Z"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M15 8q4 4 0 8M18 5q7 7 0 14"/></svg>
+        <input id="song-volume" type="range" min="0" max="100" step="1" value="100" aria-label="全頻道歌曲音量" title="調整所有聽眾的歌曲音量" />
+        <output id="song-percent" for="song-volume">100%</output>
+      </div>
+    </div>
+    <p class="feedback" id="song-feedback" role="status"></p>
   </div>
-</section>
+</template>
 `;
 
 export const playerScript = `
-    function songPlayer() {
-      const byId = name => document.getElementById("song-" + name);
-      const controls = byId("controls"), seek = byId("seek"), volume = byId("volume");
-      const toggle = byId("toggle"), status = byId("state"), feedback = byId("feedback");
+    function createStagePlayer() {
+      const dock = document.getElementById("song-player");
+      const template = document.getElementById("song-template");
       const clock = t => [Math.floor(t / 60), Math.floor(t % 60)].map(n => String(n).padStart(2, "0")).join(":");
-      let state, sampledAt, ended = false;
-      const dragging = new Set();
-      byId("player").hidden = false;
-      document.title = "大肥魚私人播放器";
+      let current = null;
+      function resize() {
+        const height = dock.offsetHeight;
+        if (height === stageState.songHeight) return;
+        stageState.songHeight = height;
+        document.body.style.setProperty("--song-space", height + "px");
+        layoutLive2dModel(stageState.live2dApp, stageState.live2dModel);
+      }
+      new ResizeObserver(resize).observe(dock);
 
-      function send(action, value) {
-        const ws = stageState.ws;
-        if (!state || ended || controls.disabled || !ws || ws.readyState !== 1) return;
-        feedback.textContent = "";
-        ws.send(JSON.stringify({ action, value }));
+      function clear() {
+        if (!current) return;
+        clearInterval(current.timer);
+        current = null;
+        els.subtitleCard.classList.remove("song-only");
+        dock.hidden = true;
+        dock.replaceChildren();
+        microphone.hide();
+        document.body.classList.remove("with-song");
+        resize();
       }
-      function paint(input) {
-        input.style.setProperty("--fill", (input.valueAsNumber / Number(input.max)) * 100 + "%");
-        if (input === seek) {
-          byId("time").textContent = clock(input.valueAsNumber);
-          input.setAttribute("aria-valuetext", byId("time").textContent);
-        } else {
-          byId("percent").textContent = input.value + "%";
-          input.setAttribute("aria-valuetext", input.value + "%");
+
+      // 每首歌使用自己的 DOM 及歌曲 ID。上一首拖曳到一半時換歌，放開也不會改到新歌。
+      function mount(songId, videoId) {
+        dock.replaceChildren(template.content.cloneNode(true));
+        const byId = name => document.getElementById("song-" + name);
+        const controls = byId("controls"), seek = byId("seek"), volume = byId("volume");
+        const progress = byId("progress"), toggle = byId("toggle"), feedback = byId("feedback");
+        const cover = byId("cover");
+        cover.classList.toggle("wide", !!videoId);
+        cover.parentElement.classList.toggle("listener", !songId);
+        const dragging = new Set();
+        let state, sampledAt;
+        progress.hidden = !!songId;
+        if (songId) controls.hidden = false;
+        else controls.remove();
+        dock.hidden = false;
+        document.body.classList.add("with-song");
+        function send(action, value) {
+          const ws = stageState.ws;
+          if (!songId || current?.songId !== songId || !ws || ws.readyState !== 1) return;
+          feedback.textContent = "";
+          ws.send(JSON.stringify({ songId, action, value }));
         }
-      }
-      function bind(input, action) {
-        input.addEventListener("pointerdown", () => dragging.add(input));
-        input.addEventListener("input", () => paint(input));
-        for (const event of ["pointerup", "pointercancel", "lostpointercapture", "blur"]) {
-          input.addEventListener(event, () => dragging.delete(input));
-        }
-        input.addEventListener("change", () => {
-          dragging.delete(input);
-          const value = input.valueAsNumber;
-          if (!state || !Number.isFinite(value)) return;
+        function paint(input) {
+          input.style.setProperty("--fill", (input.valueAsNumber / Number(input.max)) * 100 + "%");
           if (input === seek) {
-            state.position = value;
-            sampledAt = performance.now();
+            byId("time").textContent = clock(input.valueAsNumber);
+            input.setAttribute("aria-valuetext", byId("time").textContent);
+          } else {
+            byId("percent").textContent = input.value + "%";
+            input.setAttribute("aria-valuetext", input.value + "%");
           }
-          send(action, value);
-        });
-      }
-      bind(seek, "seek");
-      bind(volume, "volume");
-      toggle.onclick = () => send(state.paused ? "resume" : "pause");
-      for (const button of controls.querySelectorAll("[data-jump]")) button.onclick = () => send(button.dataset.jump);
-
-      function tick() {
-        if (!state || controls.disabled || ended) return;
-        const elapsed = (performance.now() - sampledAt) / 1000;
-        if (elapsed > 5) {
-          controls.disabled = true;
-          status.textContent = "等待同步";
-          return;
         }
-        if (dragging.has(seek)) return;
-        seek.value = Math.min(state.duration, state.position + (state.paused ? 0 : elapsed));
-        paint(seek);
+        function bind(input, action) {
+          input.addEventListener("pointerdown", () => dragging.add(input));
+          input.addEventListener("input", () => paint(input));
+          for (const event of ["pointerup", "pointercancel", "lostpointercapture", "blur"]) {
+            input.addEventListener(event, () => dragging.delete(input));
+          }
+          input.addEventListener("change", () => {
+            dragging.delete(input);
+            const value = input.valueAsNumber;
+            if (!Number.isFinite(value)) return;
+            if (input === seek) {
+              state.position = value;
+              sampledAt = performance.now();
+            }
+            send(action, value);
+          });
+        }
+        if (songId) {
+          bind(seek, "seek");
+          bind(volume, "volume");
+          toggle.onclick = () => send(state.paused ? "resume" : "pause");
+          for (const button of controls.querySelectorAll("[data-jump]")) button.onclick = () => send(button.dataset.jump);
+        }
+        function tick() {
+          const elapsed = (performance.now() - sampledAt) / 1000;
+          if (elapsed > 5) return clear();
+          if (dragging.has(seek)) return;
+          const position = Math.min(state.duration, state.position + (state.paused ? 0 : elapsed));
+          if (songId) {
+            seek.value = position;
+            paint(seek);
+          } else {
+            progress.value = position;
+            byId("time").textContent = clock(position);
+          }
+        }
+        return {
+          songId, videoId, timer: setInterval(tick, 100),
+          error(text) { if (songId) feedback.textContent = text; },
+          update(msg) {
+            if (msg.cover && videoId) {
+              const image = new Image();
+              image.alt = "";
+              image.onload = () => cover.appendChild(image);
+              image.src = "data:image/jpeg;base64," + msg.cover;
+            }
+            state = msg;
+            sampledAt = performance.now();
+            byId("state").parentElement.classList.toggle("paused", msg.paused);
+            byId("state").textContent = msg.paused ? "已暫停" : "播放中";
+            byId("title").textContent = msg.title;
+            byId("title").title = msg.title;
+            byId("length").textContent = clock(Math.round(msg.duration));
+            if (songId) {
+              seek.max = Math.max(0.1, (Math.ceil(msg.duration * 10) - 1) / 10);
+              if (!dragging.has(volume)) {
+                volume.value = msg.volume;
+                paint(volume);
+              }
+              toggle.setAttribute("aria-label", msg.paused ? "繼續" : "暫停");
+              byId("symbol").setAttribute("d", msg.paused ? "M10 5L27 16 10 27Z" : "M8 6h6v20H8zM18 6h6v20h-6z");
+            } else {
+              progress.max = msg.duration;
+            }
+            tick();
+          }
+        };
       }
-      const timer = setInterval(tick, 100);
 
+      // 隱藏只有同一個曲名的重複提示，對話與其他字幕照常顯示。
+      function syncSubtitle() {
+        const room = stageState.room;
+        const title = document.getElementById("song-title")?.textContent;
+        els.subtitleCard.classList.toggle("song-only", !!title && !room?.userText && room?.replyText === "♪ " + title);
+      }
       return {
-        disconnect() {
-          if (ended) return;
-          dragging.clear();
-          controls.disabled = true;
-          status.textContent = "重新連線中";
-        },
+        clear, syncSubtitle,
         receive(msg) {
-          if (ended) return;
-          if (msg.type === "player_end") {
-            ended = true;
-            clearInterval(timer);
-            controls.disabled = true;
-            status.textContent = "已結束";
-            feedback.textContent = "這首歌的控制已結束，請回到 Discord 查看點歌訊息。";
-            stageState.reconnectStopped = true;
-            stageState.ws?.close();
-            return;
+          if (msg.type === "player_end") return clear();
+          if (msg.type === "player_error") return current?.error(msg.error);
+          const songId = msg.canControl ? msg.songId : null;
+          if (!current || current.songId !== songId || current.videoId !== msg.videoId) {
+            clear();
+            current = mount(songId, msg.videoId);
           }
-          if (msg.type === "player_error") {
-            feedback.textContent = msg.error;
-            return;
-          }
-          if (msg.type !== "player") return;
-          state = msg;
-          sampledAt = performance.now();
-          controls.disabled = false;
-          status.textContent = msg.paused ? "已暫停" : "播放中";
-          byId("title").textContent = msg.title;
-          byId("length").textContent = clock(Math.round(msg.duration));
-          seek.max = Math.max(0.1, (Math.ceil(msg.duration * 10) - 1) / 10);
-          if (!dragging.has(volume)) {
-            volume.value = msg.volume;
-            paint(volume);
-          }
-          toggle.setAttribute("aria-label", msg.paused ? "繼續" : "暫停");
-          byId("symbol").setAttribute("d", msg.paused ? "M10 5L27 16 10 27Z" : "M8 6h6v20H8zM18 6h6v20h-6z");
-          tick();
+          current.update(msg);
+          syncSubtitle();
+          resize();
+          microphone.show(msg.paused);
         }
       };
     }

@@ -1,4 +1,5 @@
-import { GuildSongQueue, type PlaybackCommand, type PlayerCommand, type SongUI } from "./song-queue.js";
+import { randomUUID } from "node:crypto";
+import { GuildSongQueue, stagePlayback, type StageCommand, type StageTrack, type PlayerCommand, type SongUI } from "./song-queue.js";
 import { songMessage } from "./song-error.js";
 import { voicePreferences, type WorkingMemory } from "../memory/working.js";
 import type { AsrProvider } from "./asr.js";
@@ -354,6 +355,7 @@ export interface VoiceChatPipelineOptions {
   asr: AsrProvider | null;
   tts: TtsProvider | null;
   singing?: SongRenderer;
+  stagePlayerEnabled?: boolean;
   wakeWords?: readonly string[];
   /** 多人同時講話或有其他 ASR 正在執行時的聚合等待上限（毫秒，預設 800；單人無其他人講話時為 0）。 */
   multiSpeakerCoalesceMs?: number;
@@ -386,6 +388,7 @@ interface ActiveTurn {
   gen: number;
   userIds: Set<string>;
   singing?: boolean;
+  voiceSong?: StageTrack;
 }
 
 interface GuildTurnState {
@@ -593,11 +596,19 @@ export class VoiceChatPipeline {
   }
 
   songMemberLeft(guildId: string, userId: string, channelId: string) {
-    this.guildStates.get(guildId)?.queue?.leave(userId, channelId);
+    const state = this.guildStates.get(guildId);
+    state?.queue?.leave(userId, channelId);
+    const song = state?.activeTurn?.voiceSong;
+    if (song?.owner === userId && song.channel === channelId) state?.abortController?.abort();
   }
 
-  activityPlayer(guildId: string, owner: string, channel: string, id: string, command?: PlaybackCommand) {
-    return this.guildStates.get(guildId)?.queue?.activityPlayer(owner, channel, id, command);
+  activityPlayer(guildId: string, viewer: string, channel: string, command?: StageCommand) {
+    const state = this.guildStates.get(guildId);
+    const track = state?.activeTurn?.voiceSong ?? state?.queue?.currentTrack();
+    if (!track || track.channel !== channel) return;
+    const bot = this.options.voice.getStatus(guildId);
+    if (!bot?.connected || bot.channelId !== channel) return;
+    return stagePlayback(track, viewer, command);
   }
 
   async controlSong(guildId: string, userId: string, command: PlayerCommand) {
@@ -785,7 +796,16 @@ export class VoiceChatPipeline {
         await songs.perform(action, owner, signal, announce, async (title, pcm) => {
           this.log("Giant + RVC C 歌曲準備耗時 " + (Date.now() - renderStart) + " ms");
           show("♪ " + title, "speaking");
-          await voice.playPcmAndWait(guildId, pcm, signal);
+          try {
+            await voice.playPcmAndWait(guildId, pcm, signal, this.options.stagePlayerEnabled ? playback => {
+              turn.voiceSong = {
+                videoId: action.kind === "sing" && "videoId" in action.song ? action.song.videoId : undefined,
+                id: randomUUID(), title, owner: owner.userId, channel: owner.channelId, bytes: pcm.length, playback,
+              };
+            } : undefined);
+          } finally {
+            turn.voiceSong = undefined;
+          }
         }, (stage, eta) => {
           if (signal.aborted) return;
           const status = stage + "｜" + remainingTime(eta);

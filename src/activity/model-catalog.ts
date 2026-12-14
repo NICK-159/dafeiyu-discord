@@ -17,6 +17,8 @@ export interface ActivityModelCatalog {
   modelEntryFile: string;
   /** 模型顯示名稱（檔名去副檔名）。 */
   modelName: string;
+  /** Cubism 顯示資訊內的嘴線部件，用來定位舞台立麥。 */
+  mouthParts?: string[];
   /** 允許使用的表情清單（已套用排除關鍵字）。 */
   expressions: ActivityExpressionEntry[];
   /** 依繁簡正規化名稱解析對應的表情項目。 */
@@ -79,6 +81,20 @@ function walkFiles(dir: string, depth: number, out: string[]): void {
   }
 }
 
+function mouthPartsFromDisplayInfo(root: string, modelDir: string, reference: unknown): string[] {
+  if (typeof reference !== "string" || !reference.toLowerCase().endsWith(".cdi3.json")) return [];
+  const file = resolveSafeAssetPath(root, toPosixRelative(root, path.resolve(modelDir, reference)));
+  if (!file) return [];
+  try {
+    const parts = JSON.parse(readFileSync(file, "utf8")).Parts;
+    if (!Array.isArray(parts)) return [];
+    return parts.filter(p => typeof p?.Id === "string" && /^(嘴[線线]|唇[線线]|口線|mouth[ _-]?line)$/i.test(p.Name))
+      .map(p => p.Id);
+  } catch {
+    return [];
+  }
+}
+
 /**
  * 掃描本機 Live2D 模型目錄（Cubism 4 `.model3.json` + `.exp3.json`），
  * 建立表情對照表並套用排除關鍵字；目錄不存在或找不到 `.model3.json` 時回傳 null。
@@ -109,11 +125,13 @@ export function loadActivityModelCatalog(
   const byFile = new Map<string, ActivityExpressionEntry>();
   const excludedFiles = new Set<string>();
 
+  let mouthParts: string[] = [];
   // 1. 先讀取 .model3.json 內宣告的 Expressions
   try {
     const parsed = JSON.parse(readFileSync(model3Path, "utf8")) as {
-      FileReferences?: { Expressions?: Array<{ Name?: unknown; File?: unknown }> };
+      FileReferences?: { DisplayInfo?: unknown; Expressions?: Array<{ Name?: unknown; File?: unknown }> };
     };
+    mouthParts = mouthPartsFromDisplayInfo(rootDir, modelBaseDir, parsed.FileReferences?.DisplayInfo);
     const declared = parsed.FileReferences?.Expressions ?? [];
     for (const item of declared) {
       if (typeof item.File !== "string" || !item.File.trim()) continue;
@@ -186,6 +204,7 @@ export function loadActivityModelCatalog(
     rootDir,
     modelEntryFile,
     modelName,
+    mouthParts,
     expressions,
     resolveExpression,
     getPromptCapabilitySection,
