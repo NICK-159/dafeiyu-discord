@@ -1,4 +1,11 @@
-export type SongProgress = (stage: string, readyAt?: number) => void;
+export type SongProgress = (stage: string, readyAt?: number, retryAt?: number) => void;
+
+// 倒數只代表下次下載的時間，不當成整首轉唱的完成時間。
+export function progressTime(readyAt?: number, retryAt?: number, now = Date.now()): string {
+  if (retryAt === undefined) return remainingTime(readyAt, now);
+  const seconds = Math.ceil((retryAt - now) / 1000);
+  return seconds > 0 ? seconds + " 秒後重試" : "即將重試";
+}
 
 export function remainingTime(readyAt: number | undefined, now = Date.now()): string {
   if (readyAt === undefined) return "正在估算";

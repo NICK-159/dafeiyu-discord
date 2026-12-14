@@ -10,6 +10,7 @@ import { SongQueue } from "./song-jobs.js";
 const hour = 3600000;
 const day = 24 * hour;
 const gap = 10000;
+const downloadRetrySeconds = [10, 30, 60] as const;
 type Track = { title: string; videoId: string };
 
 export function queryKey(title: string) {
@@ -23,7 +24,8 @@ export class SongYouTube {
   private db?: DatabaseSync;
 
   constructor(private readonly file: string, private readonly now = () => Date.now(),
-    private readonly wait = (ms: number, signal: AbortSignal) => sleep(ms, undefined, { signal })) {}
+    private readonly wait = (ms: number, signal: AbortSignal) => sleep(ms, undefined, { signal }),
+    private readonly random = Math.random) {}
 
   private open() {
     if (this.db) return this.db;
@@ -34,6 +36,7 @@ export class SongYouTube {
       db.exec("CREATE TABLE IF NOT EXISTS videos(id TEXT PRIMARY KEY, title TEXT NOT NULL, checked INTEGER NOT NULL);" +
         "CREATE TABLE IF NOT EXISTS searches(hash TEXT PRIMARY KEY, id TEXT NOT NULL, checked INTEGER NOT NULL);" +
         "CREATE TABLE IF NOT EXISTS limits(singleton INTEGER PRIMARY KEY, resume INTEGER, hours INTEGER, nextDownload INTEGER);" +
+        "CREATE TABLE IF NOT EXISTS failures(at INTEGER, phase TEXT, kind TEXT, attempt INTEGER);" +
         "INSERT OR IGNORE INTO limits VALUES(1,0,0,0)");
       this.db = db;
       return db;
@@ -77,28 +80,50 @@ export class SongYouTube {
       if (resume > this.now()) throw new SongError("cooldown", resume);
       let next = download ? Number(limits.nextDownload) : 0;
       for (let attempt = 0; ; attempt++) {
+        const stage = "① 下載 YouTube 原曲" + (attempt ? "（重試 " + attempt + "/" + downloadRetrySeconds.length + "）" : "");
         const delay = next - this.now();
         if (delay > 0) {
-          progress?.(attempt ? "① 等待重試下載" : "① 等待下載間隔");
+          if (download && attempt) progress?.(stage, undefined, next);
+          else if (download) progress?.("① 等待下載間隔");
           await this.wait(delay, signal);
         }
         signal.throwIfAborted();
-        if (download) progress?.("① 下載 YouTube 原曲");
+        if (download) progress?.(stage);
+        signal.throwIfAborted();
+        let retryDelay = gap;
         try {
           return await execute();
         } catch (error) {
           signal.throwIfAborted();
           if (!(error instanceof SongError)) throw error;
+          // 只留最近 20 筆分類，不保存網址、歌名、命令列、使用者或子程序的原始輸出。
+          try {
+            db.prepare("INSERT INTO failures(at,phase,kind,attempt) VALUES(?,?,?,?)")
+              .run(this.now(), kind, error.kind, attempt + 1);
+            db.exec("DELETE FROM failures WHERE rowid NOT IN (SELECT rowid FROM failures ORDER BY rowid DESC LIMIT 20)");
+          } catch { /* 診斷記錄失敗不影響原本的錯誤與冷卻處理 */ }
           if (error.kind === "verification" || error.kind === "limited") {
             const hours = resume && this.now() - resume < day ? Math.min(8, Number(limits.hours) * 2) : 1;
             const until = this.now() + hours * hour;
             db.prepare("UPDATE limits SET resume=?, hours=? WHERE singleton=1").run(until, hours);
             throw new SongError(error.kind, until);
           }
-          if (attempt || (error.kind !== "network" && error.kind !== "timeout")) throw error;
+          const transient = error.kind === "network" || error.kind === "timeout" || (download && error.kind === "interrupted");
+          if (!transient) throw error;
+          if (download) {
+            const base = downloadRetrySeconds[attempt];
+            if (base === undefined) throw error;
+            // 每輪只抽一次整秒延遲，增加 0～20%，保留最短等待時間。
+            const jitter = Math.floor(this.random() * (Math.floor(base * 0.2) + 1));
+            retryDelay = (base + jitter) * 1000;
+          } else if (attempt > 0) {
+            throw error; // 查歌仍只重試一次。
+          }
         } finally {
-          next = this.now() + gap;
-          if (download && db.isOpen) db.prepare("UPDATE limits SET nextDownload=? WHERE singleton=1").run(next);
+          const finished = this.now();
+          next = finished + retryDelay;
+          // 取消只結束該首的退避，後續歌曲仍須遵守共用下載間隔。
+          if (download && db.isOpen) db.prepare("UPDATE limits SET nextDownload=? WHERE singleton=1").run(finished + gap);
         }
       }
     });

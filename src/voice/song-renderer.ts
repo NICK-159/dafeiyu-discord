@@ -1,7 +1,7 @@
 import { createSongThumbnailLoader } from "./song-thumbnail.js";
 import { SongJobs, SongQueue } from "./song-jobs.js";
 import { SongYouTube, queryKey } from "./song-youtube.js";
-import { SongError, processFailure } from "./song-error.js";
+import { SongError, processFailure, skippedDownload } from "./song-error.js";
 import { SongSources, inputSeconds } from "./song-sources.js";
 import { execFile } from "node:child_process";
 import { SongWorker } from "./song-worker.js";
@@ -313,10 +313,16 @@ export class GiantRvcRenderer implements SongRenderer {
           progress("① 讀取已保存的原曲");
         } else {
           if (!this.settings.youtube) throw new SongError("unavailable");
-          await this.youtube.request("download", signal, () => this.ytDlp(["--max-filesize", "80M", "--match-filter",
-            "duration <= 360 & !is_live", "-f", "bestaudio/best", "-o", source,
-            "--", videoUrl(song.videoId)], signal, 120000), progress);
-          if (!existsSync(source)) throw new SongError("youtube");
+          await this.youtube.request("download", signal, async () => {
+            const output = await this.ytDlp(["--max-filesize", "80M", "--match-filter",
+              "duration <= 360 & !is_live", "-f", "bestaudio/best", "-o", source,
+              "--", videoUrl(song.videoId)], signal, 120000);
+            signal.throwIfAborted();
+            const file = await stat(source).catch(error => {
+              if (error.code !== "ENOENT") throw new SongError("storage");
+            });
+            if (!file?.isFile() || file.size === 0) throw skippedDownload(output);
+          }, progress);
           downloaded = true;
         }
       }

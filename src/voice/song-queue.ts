@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Song, SongRenderer } from "./song-renderer.js";
 import type { SongPlayback, VoiceController } from "./voice.js";
-import { remainingTime } from "./song-eta.js";
+import { progressTime } from "./song-eta.js";
 import { songMessage } from "./song-error.js";
 
 export interface SongView {
@@ -62,6 +62,7 @@ interface Entry {
   phase: SongView["phase"];
   status: string;
   eta?: number;
+  retryAt?: number;
   started: number;
   timer?: ReturnType<typeof setInterval>;
   pcm?: Buffer;
@@ -136,7 +137,7 @@ export class GuildSongQueue {
     let status = item.status;
     if (item.phase === "preparing") {
       const elapsed = Math.floor((Date.now() - item.started) / 1000);
-      status = remainingTime(item.eta) + "｜已用 " + elapsed + " 秒\n" + status;
+      status = progressTime(item.eta, item.retryAt) + "｜已用 " + elapsed + " 秒\n" + status;
     }
     return {
       id: item.id, title: item.song.title, phase: item.phase, status, ahead,
@@ -222,11 +223,15 @@ export class GuildSongQueue {
       if (item.editing) await item.editing;
       if (signal.aborted) return;
       this.tick(item, 3000);
-      const pcm = await this.renderer.render(item.song, signal, (step, eta) => {
+      const pcm = await this.renderer.render(item.song, signal, (step, eta, retryAt) => {
         if (signal.aborted) return;
+        const retryChanged = item.retryAt !== retryAt;
         item.status = step;
         item.eta = eta;
-        if (item === this.items[0]) this.show(item.channel, "thinking", step + "｜" + remainingTime(eta));
+        item.retryAt = retryAt;
+        // 等待開始、結束時立即更新私人訊息，其餘倒數沿用三秒更新。
+        if (retryChanged && item.panels.length) this.publish(item);
+        if (item === this.items[0]) this.show(item.channel, "thinking", step + "｜" + progressTime(eta, retryAt));
       });
       if (signal.aborted) return;
       clearInterval(item.timer);

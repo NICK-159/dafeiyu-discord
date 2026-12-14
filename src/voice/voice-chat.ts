@@ -5,7 +5,7 @@ import { voicePreferences, type WorkingMemory } from "../memory/working.js";
 import type { AsrProvider } from "./asr.js";
 import type { SongRenderer } from "./song-renderer.js";
 import { SingingSession } from "./singing.js";
-import { remainingTime } from "./song-eta.js";
+import { progressTime } from "./song-eta.js";
 import { sanitizeSpeaker, type Replier } from "../core/chat.js";
 import { stripLeadingMoodTags, type VoiceTextBridgeContext } from "../discord/liveness.js";
 import type { OverlayUpdate } from "../live2d/overlay.js";
@@ -806,9 +806,9 @@ export class VoiceChatPipeline {
           } finally {
             turn.voiceSong = undefined;
           }
-        }, (stage, eta) => {
+        }, (stage, eta, retryAt) => {
           if (signal.aborted) return;
-          const status = stage + "｜" + remainingTime(eta);
+          const status = stage + "｜" + progressTime(eta, retryAt);
           this.log("唱歌 " + status);
           show(status, "thinking");
         });
