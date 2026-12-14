@@ -4,7 +4,7 @@ import type { ChatCompleter } from "./core/llm.js";
 import { estimateTokens, truncateToTokens } from "./core/text.js";
 import type { ReaderConfig } from "./tools/threads-reader.js";
 
-export type Topic = { source?: "interest" | "feed" | "explore" | "trend"; guild?: string; key?: string; topic: string; summary?: string; fingerprint?: string; fun?: true };
+export type Topic = { permalink?: string; source?: "interest" | "feed" | "explore" | "trend"; guild?: string; key?: string; topic: string; summary?: string; fingerprint?: string; fun?: true };
 type Evidence = { author: string; id: string; text: string; media?: string; replies: string[] };
 type Stats = { status: "success" | "failed" | "partial" | "cached" | "busy" | "cancelled"; count: number; comments?: number; stories?: number };
 export type TrendSpan = {
@@ -18,6 +18,7 @@ export type DigestOptions = {
   random?: () => number;
   seen?: ReadonlySet<string>;
   onRepeat?: () => void;
+  onBrowse?: (stage: "feed" | "explore" | "trend" | "interest", publicTopic?: string) => void;
   describe?: import("./tools/threads-vision.js").ThreadsDescriber;
   idle?: () => boolean;
   trace?: (startup: boolean) => TrendSpan | undefined;
@@ -215,6 +216,7 @@ async function recommendations(names: string[], reader: ReaderConfig, options: D
   const available = () => !signal.aborted && Date.now() - started < 215000;
   async function select(source: NonNullable<Topic["source"]>, query: string | undefined, quota: number, guild?: string) {
     if (!available()) return;
+    options.onBrowse?.(source, guild ? undefined : query);
     let posts = fetched.get(query);
     if (!posts) {
       posts = await readTopic(query, reader, options, signal, trace, source === "trend" ? 4 : 6);
@@ -269,6 +271,7 @@ async function recommendations(names: string[], reader: ReaderConfig, options: D
       const [key, fingerprint] = keys(post);
       for (const id of [key, fingerprint]) used.add(scope + id);
       result.push({ source, guild, topic: query ?? "首頁推薦", fun: fun || undefined,
+        permalink: "https://www.threads.com/@" + post.author + "/post/" + post.id,
         key, fingerprint, summary: shorten(summary, 230) });
       stage?.end({ status: "success", count: 1 }, { summary });
     }

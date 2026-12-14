@@ -150,7 +150,7 @@ cp .env.example .env
 | `ACTIVITY_DEV_PREVIEW` | 僅供本機瀏覽器預覽用（`ACTIVITY_HOST` 必須為 loopback，只接受本機直連、不經 Tunnel 的請求，且只能看到 `dev:` 預覽房），正式對外應維持關閉 | `false` |
 | `DISCORD_BURST_REPLY` | 短篇文字回覆拆成 2～3 則短訊並搭配「正在輸入…」停頓（不拆程式碼區塊） | `true` |
 | `DISCORD_REACTIONS_ENABLED` | 允許模型偶爾對原訊息加一個 Unicode 或本伺服器自訂表情。與 `VISION_ENABLED` 同時開啟時，會將伺服器表情拼圖交給已設定的模型做背景辨識 | `true` |
-| `DISCORD_PRESENCE_ENABLED` | 依台灣時段自動同步 Discord 線上狀態與作息 | `true` |
+| `DISCORD_PRESENCE_ENABLED` | 依台灣時段同步作息，滑 Threads 時顯示瀏覽進度，結束後顯示共用話題 10 分鐘 | `true` |
 | `LIVENESS_MOOD_ENABLED` | 同頻道依成員延續心情，火氣最多保留 5 分鐘，多人語音同輪不共用 | `true` |
 | `DIARY_ENABLED` | 啟用每日頻道觀察小日記（背景閒置寫入資料庫） | `true` |
 | `FOLLOWUP_ENABLED` | 允許偶發補話（受每頻道冷卻保護） | `true` |
@@ -321,7 +321,7 @@ Discord 文字對話的模型歷史會將同一帳號連續發出的訊息以換
 
 在專案的本機 `.env` 設定 `THREADS_READER_URL=http://127.0.0.1:8787` 和 `THREADS_READER_KEY`。請用密碼管理員產生 64 位隨機英數字作為金鑰，避免提交或分享。設定讀取服務後，搜尋優先使用此服務。停用 `TOOLS_ENABLED` 會停用所有模型工具。
 
-啟用 Reader 時，Bot 與 Mastra Studio 共用 `data/threads-trends.sqlite`。每次啟動 Bot 或單獨開啟 Studio 都會立即在背景讀取 Threads 搜尋頁，更新前可暫用有效快取。由 Bot 帶起的 Studio 不重複查詢。更新後每 60 分鐘加上隨機 0～15 分鐘更新一次。每輪每個伺服器最多選 4 篇群組興趣、3 篇首頁見聞、2 篇隨機探索與 1 篇熱門話題。匿名讀取公開貼文與每篇最多 10 則可見留言，先按文字與核心人設篩選，只有入選貼文才會在啟用視覺時補讀附圖和影片六格抽樣。以貼文 ID 和內文雜湊在 24 小時內去重。系統提示最多約 2,500 tokens，空間不足時保留完整段落。
+啟用 Reader 時，Bot 與 Mastra Studio 共用 `data/threads-trends.sqlite`。每次啟動 Bot 或單獨開啟 Studio 都會立即在背景讀取 Threads 搜尋頁，更新前可暫用有效快取。由 Bot 帶起的 Studio 不重複查詢。更新後每 60 分鐘加上隨機 0～15 分鐘更新一次。每輪每個伺服器最多選 4 篇群組興趣、3 篇首頁見聞、2 篇隨機探索與 1 篇熱門話題。匿名讀取公開貼文與每篇最多 10 則可見留言，先按文字與核心人設篩選，只有入選貼文才會在啟用視覺時補讀附圖和影片六格抽樣。以貼文 ID 和內文雜湊在 24 小時內去重。Discord 預設在本輪脈絡加入最多約 2,500 tokens 的見聞，未變更時不重複追加。狀態全伺服器共用，僅顯示公開話題名稱或一般進度，不顯示群組興趣、原文和留言。
 
 啟用歷史封存時，Bot 在本機依各伺服器的記憶頻道分別計分。每個頻道取 14 天內最近 600 則封存訊息，另讀最近 100 則補充表情反應與分享預覽。發言、不同成員回覆、分享、反應會增加分數，每 3 天權重減半。興趣搜尋只使用程式預設的公開詞彙，群聊原文不送往 Threads。群組見聞可在該伺服器其他頻道使用。單獨使用 Studio、無法辨識伺服器或缺乏興趣資料時只使用共用見聞。Studio 的「執行追蹤」可查 `threads.trends.refresh` 下的 `interests`、`list`、`search`、`read`、`shortlist`、`summarize`、`feed`、`vision`、`pick`。關閉內容追蹤時只保留觸發方式與統計。更新不會發文，也不會主動傳送 Discord 訊息。Reader 忙碌時 1 分鐘後重試，其他失敗 10 分鐘後重試。超過 2 小時的舊資料不再使用。設定 `THREADS_TRENDS_ENABLED=false` 可單獨停用背景更新與注入。
 
@@ -540,6 +540,7 @@ npm run debug:chat -- --bot-id 123456789012345678
 
 - `/reset`：從這個時間點重新起算對話上下文（不會刪除頻道訊息）。
 - `/remember`：儲存或更新你在這個伺服器的個人記憶。
+- `/threads` 私下查看本伺服器的近期見聞與共用公開見聞，包含更新時間、摘要與可用的原文連結。只讀兩小時內的快取，不會觸發搜尋。開啟背景閱讀才會註冊此指令。
 - `/memories`：私密查看你已儲存的個人記憶。
 - `/forget`：刪除指定名稱的個人記憶。
 - `/forget-all`：刪除你在這個伺服器的全部個人記憶。

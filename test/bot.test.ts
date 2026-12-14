@@ -208,6 +208,12 @@ test("handleSlashCommand：/reset 與個人記憶指令遵守黑／白名單策�
       },
     });
 
+    const threadsReport = (guild: string) => "近期見聞 " + guild;
+    await handleSlashCommand(makeInteraction("threads"), whitelistPolicy, replier, { threadsReport });
+    assert.deepEqual(replies.pop(), { content: threadsReport(GUILD), flags: MessageFlags.Ephemeral });
+    await handleSlashCommand(makeInteraction("threads", { guildId: null }), whitelistPolicy, replier, { threadsReport });
+    assert.match(replies.pop()!.content, /沒有開放/);
+
     // 白名單模式：非白名單頻道與私訊皆拒絕
     await handleSlashCommand(makeInteraction("reset", { channelId: OTHER_CHANNEL }), whitelistPolicy, replier, { memoryStore: store });
     await handleSlashCommand(makeInteraction("memories", { guildId: null }), whitelistPolicy, replier, { memoryStore: store });

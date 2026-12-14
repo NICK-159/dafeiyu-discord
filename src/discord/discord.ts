@@ -76,6 +76,11 @@ const RESET_COMMAND = new SlashCommandBuilder()
   .setDescription("清除這個頻道的近期對話")
   .toJSON();
 
+const THREADS_COMMAND = new SlashCommandBuilder()
+  .setName("threads")
+  .setDescription("看看大肥魚剛滑到哪些 Threads 貼文（僅本人可見）")
+  .toJSON();
+
 const MEMORY_COMMANDS = [
   new SlashCommandBuilder()
     .setName("remember")
@@ -441,6 +446,7 @@ export async function handleSlashCommand(
   commandChannels: CommandChannelPolicy,
   replier: Replier,
   options: {
+    threadsReport?: (guild: string) => string;
     workingMemory?: WorkingMemory;
     memoryStore?: MemoryStore | null;
     guildPersonaStore?: GuildPersonaStore | null;
@@ -464,6 +470,7 @@ export async function handleSlashCommand(
   const { commandName } = interaction;
   const supported = new Set([
     "reset",
+    "threads",
     "remember",
     "memories",
     "forget",
@@ -486,6 +493,14 @@ export async function handleSlashCommand(
       content: interaction.guildId
         ? "這個頻道沒有開放大肥魚的斜線指令。"
         : "大肥魚沒有開放私訊使用斜線指令。",
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (commandName === "threads") {
+    await interaction.reply({
+      content: options.threadsReport?.(interaction.guildId) ?? "目前沒有啟用 Threads 背景閱讀。",
       flags: MessageFlags.Ephemeral,
     });
     return;
@@ -984,6 +999,8 @@ export interface DiscordBotOptions {
   recentTextBridge?: RecentGuildTextBridge | null;
   /** 活人感互動設定與狀態追蹤器（選填）。 */
   liveness?: LivenessConfig;
+  threadsReport?: (guild: string) => string;
+  threadsPresence?: () => string | undefined;
   livenessTracker?: LivenessTracker | null;
   diaryStore?: ChannelDiaryStore | null;
   diaryWriter?: ChannelDiaryWriter | null;
@@ -1708,6 +1725,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
   const resetTimestamps = new Map<string, number>();
   const slashCommands = [
     RESET_COMMAND,
+    ...(options.threadsReport ? [THREADS_COMMAND] : []),
     ...(options.memoryStore ? MEMORY_COMMANDS : []),
     ...(options.workingMemory ? PROFILE_COMMANDS : []),
     ...(options.guildPersonaStore ? [PERSONA_COMMAND] : []),
@@ -1743,25 +1761,28 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
     );
 
     if (options.liveness?.presenceEnabled) {
+      let lastActivity: string | undefined;
       const updatePresence = (): void => {
         try {
-          const schedule = getTaipeiSchedule();
+          const activity = options.threadsPresence?.() ?? getTaipeiSchedule().activity;
+          if (activity === lastActivity) return;
           ready.user.setPresence({
             status: "online",
             activities: [
               {
-                name: schedule.activity,
-                state: schedule.activity,
+                name: activity,
+                state: activity,
                 type: ActivityType.Custom,
               },
             ],
           });
+          lastActivity = activity;
         } catch {
           // 忽略狀態更新失敗
         }
       };
       updatePresence();
-      const presenceTimer = setInterval(updatePresence, 15 * 60 * 1000);
+      const presenceTimer = setInterval(updatePresence, 15_000);
       presenceTimer.unref?.();
     }
     void Promise.all(
@@ -1917,6 +1938,7 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
       commandChannels,
       options.replier,
       {
+        threadsReport: options.threadsReport,
         workingMemory: options.workingMemory,
         memoryStore: options.memoryStore ?? null,
         guildPersonaStore: options.guildPersonaStore ?? null,

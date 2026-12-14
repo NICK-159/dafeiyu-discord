@@ -125,7 +125,7 @@ async function main(): Promise<void> {
   }
   let trends: ReturnType<typeof import("./threads-trends.js").startTrends>;
   const engine = new ChatEngine({
-    getSystemPromptTail: (budget, channelId) => {
+    getThreadsContext: (budget, channelId) => {
       if (!trends) return;
       const channel = client.channels.cache.get(channelId.replace(/^voice:/, ""));
       return trends.prompt(budget, channel && !channel.isDMBased() ? channel.guildId : undefined);
@@ -597,6 +597,10 @@ async function main(): Promise<void> {
   try {
     client = await startDiscordBot({
       emojiCatalog,
+      ...(config.tools.reader && !/^(0|false|off|no)$/i.test(process.env.THREADS_TRENDS_ENABLED?.trim() ?? "") ? {
+        threadsReport: (guild: string) => trends?.report(guild) ?? "Threads 見聞尚未就緒。",
+        threadsPresence: () => trends?.presence(),
+      } : {}),
       token: discordConfig.token,
       activityAwarenessEnabled: discordConfig.activityAwarenessEnabled,
       activityEntryPointEnabled: config.activity.enabled,

@@ -44,7 +44,7 @@ test("背景話題僅取六個短名稱，排除指令、網址與控制字元�
   assert.equal(startTrends(".", undefined), undefined);
 });
 
-test("Bot 與跟隨啟動的 Studio 共用一次請求，更新後才變更 system", async t => {
+test("Bot 與跟隨啟動的 Studio 共用一次請求，更新只追加本輪脈絡並維持 system", async t => {
   let calls = 0;
   const { start, advance } = setup(t, async (url, init) => {
     assert.equal(String(url), reader.url + "/threads/trending");
@@ -61,12 +61,13 @@ test("Bot 與跟隨啟動的 Studio 共用一次請求，更新後才變更 syst
   studio.close();
   const restarted = start(true);
   assert.equal(restarted.prompt(), bot.prompt());
-  const systems: string[] = [];
+  const systems: string[] = [], contexts: string[] = [];
   const engine = new ChatEngine({
     persona: "大肥魚", contextTokens: 8192, maxOutputTokens: 512, historyMaxMessages: 10, queueMaxPending: 8,
-    getSystemPromptTail: bot.prompt, completer: { async complete(messages) {
+    getThreadsContext: bot.prompt, completer: { async complete(messages) {
       assert.equal(messages[0]?.role, "system");
       systems.push(String(messages[0]?.content));
+      contexts.push(messages.slice(1).map(m => m.content).join("\n"));
       return "嗨";
     } },
   });
@@ -75,15 +76,19 @@ test("Bot 與跟隨啟動的 Studio 共用一次請求，更新後才變更 syst
   await engine.reply("test", "哈囉");
   assert.equal(calls, 1);
   assert.equal(systems[0], systems[1]);
-  assert.match(systems[0]!, /觀音山/);
-  assert.doesNotMatch(systems[0]!, /不可信任的正文/);
+  assert.doesNotMatch(systems[0]!, /觀音山/);
+  assert.match(contexts[0]!, /觀音山/);
+  assert.doesNotMatch(contexts[0]!, /不可信任的正文/);
   await advance(1);
   await advance(3000);
   assert.equal(calls, 2);
   assert.equal(restarted.prompt(), bot.prompt());
   await engine.reply("test", "在嗎");
-  assert.match(systems[2]!, /貓咪/);
-  assert.doesNotMatch(systems[2]!, /觀音山/);
+  assert.equal(systems[0], systems[2]);
+  assert.match(contexts[2]!, /貓咪/);
+  assert.equal(contexts[1]!.match(/觀音山/g)?.length, 1);
+  assert.equal(contexts[2]!.match(/觀音山/g)?.length, 1);
+  assert.match(contexts[2]!, /觀音山[\s\S]*貓咪/);
 });
 
 test("獨立重啟立即刷新未到期快取，等待期間沿用舊資料，成功後重新計時", async t => {
@@ -289,7 +294,18 @@ test("四種來源限額、跨群隔離、重啟去重及過期，Studio 只看�
     } },
   };
   const first = start(false, options);
+  assert.match(first.presence()!, /正在滑 Threads/);
+  assert.match(first.report("111"), /更新中/);
   await advance(0);
+  assert.match(first.presence()!, /流行話題/);
+  assert.doesNotMatch(first.presence()!, /動漫|遊戲/);
+  assert.match(first.report("111"), /動漫第/);
+  assert.match(first.report("111"), /https:\/\/www.threads.com\/@public\/post\//);
+  assert.doesNotMatch(first.report("111"), /遊戲/);
+  assert.doesNotMatch(first.report("222"), /動漫/);
+  assert.ok(first.report("111").length <= 2000);
+  await advance(10 * minute);
+  assert.equal(first.presence(), undefined);
   const left = first.prompt(2500, "111")!;
   const right = first.prompt(2500, "222")!;
   assert.equal(left.split("・").length - 1, 10);
@@ -302,6 +318,7 @@ test("四種來源限額、跨群隔離、重啟去重及過期，Studio 只看�
   first.close();
   const next = start(false, options);
   assert.equal(next.prompt(2500, "111"), left);
+  assert.match(next.report("111"), /threads.com\/@public/);
   await advance(0);
   assert.match(next.prompt(2500, "111")!, /動漫第4篇/);
   assert.doesNotMatch(next.prompt(2500, "111")!, /動漫第[0-35]篇|遊戲/);
@@ -317,10 +334,11 @@ test("按記憶頻道與存取權讀封存，補最近反應和 Threads 預覽�
   add.run("1", "user", Date.now(), "動漫", "a");
   add.run("2", "bot", Date.now(), "遊戲", "a");
   add.run("3", "user", Date.now(), "手機", "b");
+  const createdTimestamp = Date.now();
   const client = { user: { id: "bot" }, channels: { cache: { get(id: string) {
     return { isTextBased: () => true, isDMBased: () => false, viewable: id === "a", guildId: id,
       permissionsFor: () => ({ has: () => true }), messages: { fetch: async () => new Map([["4", {
-        id: "4", author: { id: "other" }, createdTimestamp: Date.now(), content: "https://www.threads.com/@example/post/abc",
+        id: "4", author: { id: "other" }, createdTimestamp, content: "https://www.threads.com/@example/post/abc",
         embeds: [{ url: "https://www.threads.com/@example/post/abc", description: "顯卡" }],
         reactions: { cache: [{ count: 3, me: true }] },
       }]]) } };

@@ -331,7 +331,7 @@ export interface ChatEngineOptions {
    */
   promptCacheLayout?: boolean;
   /** 有剩餘預算才放入的背景話題，不排擠人設與互動規則。 */
-  getSystemPromptTail?: (budget: number, channelId: string) => string | undefined;
+  getThreadsContext?: (budget: number, channelId: string) => string | undefined;
   /** 每次組裝 prompt 時附加於 system prompt 尾端的補充段落（例如 Live2D 可用表情）；內容應跨輪穩定。 */
   getSystemPromptAddon?: (channelId: string, opts?: ReplyHookOptions) => string | undefined;
   /** 每次組裝 prompt 時附加於「本輪脈絡」的變動段落（例如目前時間、心情、Live2D 目前表情）。 */
@@ -480,7 +480,7 @@ export class ChatEngine implements Replier {
   private readonly systemTokens: number;
   private readonly baseTools: ToolRegistry | undefined;
   private readonly budgetPercentages: BudgetPercentages;
-  private readonly getSystemPromptTail: ChatEngineOptions["getSystemPromptTail"];
+  private readonly getThreadsContext: ChatEngineOptions["getThreadsContext"];
   private readonly getSystemPromptAddon:
     | ((channelId: string, opts?: ReplyHookOptions) => string | undefined)
     | undefined;
@@ -522,7 +522,7 @@ export class ChatEngine implements Replier {
       throw new RangeError("記憶／RAG／近期對話預算比例總和必須為 100，且本次訊息上限須介於 10%～80%");
     }
     this.getSystemPromptAddon = options.getSystemPromptAddon;
-    this.getSystemPromptTail = options.getSystemPromptTail;
+    this.getThreadsContext = options.getThreadsContext;
     this.getTurnContextAddon = options.getTurnContextAddon;
     this.promptCacheLayout = options.promptCacheLayout ?? true;
     this.transformReply = options.transformReply;
@@ -968,8 +968,11 @@ export class ChatEngine implements Replier {
       }
     }
     const remaining = this.promptBudget - systemTokens - toolOverheadTokens;
-    const tail = this.getSystemPromptTail?.(Math.max(0, remaining - 800), channelId)?.trim();
-    if (tail) {
+    const reserved = this.promptCacheLayout ? turnSections.reduce((sum, s) => sum + estimateMessageTokens(s.text), 0) : 0;
+    const tail = this.getThreadsContext?.(Math.max(0, remaining - reserved - 800), channelId)?.trim();
+    if (tail && this.promptCacheLayout) {
+      turnSections.push({ key: "近期 Threads 見聞", text: tail, always: false });
+    } else if (tail) {
       const candidate = systemContent + "\n\n" + tail;
       const tokens = estimateMessageTokens(candidate);
       if (this.promptBudget - tokens - toolOverheadTokens >= MIN_DYNAMIC_TOKENS) {
