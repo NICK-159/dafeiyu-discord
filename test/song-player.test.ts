@@ -5,11 +5,14 @@ import { MessageFlags, type ButtonInteraction, type VoiceBasedChannel } from "di
 import { handleSlashCommand } from "../src/discord/discord.js";
 import { handlePlayerComponent, playerMessage, playerValue, privatePanel } from "../src/discord/song-player.js";
 import { SongActivity } from "../src/activity/song-activity.js";
+import { SongError } from "../src/voice/song-error.js";
+import { SongYouTube } from "../src/voice/song-youtube.js";
+import type { SongRenderer } from "../src/voice/song-renderer.js";
 import { VoiceChatPipeline } from "../src/voice/voice-chat.js";
 import type { SongPanel, SongView, PlayerCommand } from "../src/voice/song-queue.js";
 import type { SongPlayback, VoiceController } from "../src/voice/voice.js";
 
-function fixture() {
+function fixture(render?: SongRenderer["render"]) {
   const prepared: string[] = [];
   const plays: { guild: string; player: SongPlayback; finish: (ok: boolean) => void }[] = [];
   const messages = new Map<string, SongView[]>();
@@ -37,12 +40,12 @@ function fixture() {
     singing: {
       local: () => undefined,
       async find(title) { return { title, file: title + ".wav" }; },
-      async render(song, _, progress) {
+      render: render ?? (async (song, _, progress) => {
         prepared.push(song.title);
         progress?.("分軌中");
         if (song.title === "fail") throw new Error("PRIVATE");
         return Buffer.alloc(192000 * 30);
-      },
+      }),
     },
   });
   function panel(key: string): SongPanel {
@@ -393,4 +396,46 @@ test("Activity 跳轉和音量限原伺服器、語音頻道、點歌者及歌�
   assert.equal(s.last("A").position, 21.3);
   s.plays[0]!.finish(true);
   await done;
+});
+
+test("私人 /sing 與 /player 依同一個重試期限倒數，取消後不再下載或編輯", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: 1000000 });
+  let calls = 0;
+  const first = Promise.withResolvers<void>();
+  const waits: number[] = [];
+  const requests = new SongYouTube(":memory:", () => Date.now(), (ms, signal) => {
+    waits.push(ms);
+    if (waits.length === 1) return first.promise;
+    return new Promise<void>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  }, () => 0.5);
+  const s = fixture((_song, signal, progress) => requests.request("download", signal, async () => {
+    calls++;
+    throw new SongError("network");
+  }, progress));
+  t.after(() => { s.pipeline.cancelGuild("g"); requests.close(); });
+  const pending = s.slash("u", "A");
+  await setImmediate();
+  const id = s.last("A").id;
+  assert.match(s.last("A").status, /11 秒後重試[\s\S]*重試 1\/3/);
+  assert.match(JSON.stringify(playerMessage(s.last("A"))), /player:cancel:/);
+  t.mock.timers.tick(3000);
+  assert.match(s.last("A").status, /8 秒後重試/);
+  await s.slash("u", "1", "player", "g", "reopened");
+  assert.equal(s.last("reopened").status, s.last("A").status);
+  t.mock.timers.tick(8000);
+  first.resolve();
+  await setImmediate();
+  assert.deepEqual(waits, [11000, 33000]);
+  assert.match(s.last("reopened").status, /33 秒後重試[\s\S]*重試 2\/3/);
+  await s.controls("u", { action: "cancel", id });
+  await pending;
+  await setImmediate();
+  assert.match(s.last("A").status, /已取消/);
+  assert.equal(s.last("reopened").phase, "ended");
+  const edits = s.messages.get("A")!.length;
+  t.mock.timers.tick(120000);
+  assert.equal(s.messages.get("A")!.length, edits);
+  assert.equal(calls, 2);
 });
