@@ -1,0 +1,90 @@
+import type { Client } from "discord.js";
+import type { DatabaseSync } from "node:sqlite";
+
+// Discord 資料只在本機計分。可向外搜尋的詞彙限於這份公開字典。
+const categories: [string, RegExp][] = [
+  ["生成式AI", /\b(?:AI|LLM|GPT|Claude|Gemini|DeepSeek|Codex|ChatGPT|OpenAI)\b|人工智慧|大語言模型|生成式/i],
+  ["動漫", /動漫|動畫|漫畫|二次元|新番|輝耀姬|咒術迴戰|cosplay/i],
+  ["遊戲", /遊戲|電玩|打團|副本|手遊|電競|\b(?:steam|switch|PS5|GTA|任天堂)\b/i],
+  ["迷因", /迷因|地獄梗|諧音梗|梗圖|meme/i],
+  ["電腦硬體", /顯卡|顯示卡|記憶體|主機板|處理器|\b(?:CPU|GPU|RTX|AMD|NVIDIA)\d*/i],
+  ["程式設計", /程式|寫扣|開源|除錯|gitHub|python|javascript|typescript|docker/i],
+  ["美食", /美食|好吃|餐廳|火鍋|拉麵|便當|甜點|宵夜|燒肉|珍奶/],
+  ["日本旅遊", /日本旅遊|東京|大阪|京都|北海道|沖繩|日旅/],
+  ["台灣旅遊", /旅遊|景點|露營|爬山|登山|一日遊|環島/],
+  ["音樂", /音樂|演唱會|唱歌|樂團|新歌|吉他|鋼琴|作曲|歌手/],
+  ["影劇", /電影|影集|戲劇|台劇|韓劇|日劇|追劇|netflix/i],
+  ["貓咪", /貓咪|喵星人|貓貓|養貓|橘貓|我家貓/],
+  ["狗狗", /狗狗|汪星人|柴犬|柯基|養狗|我家狗/],
+  ["棒球", /棒球|中職|大聯盟|全壘打|投手|大谷翔平|MLB/i],
+  ["籃球", /籃球|灌籃|NBA|三分球/i],
+  ["攝影", /攝影|鏡頭|相機|拍照|拍片/],
+  ["汽車", /汽車|電動車|特斯拉|跑車|試駕|新車/],
+  ["手機", /手機|iphone|android|pixel|三星/i],
+  ["台灣時事", /立法院|選舉|總統|政策|政治/],
+];
+
+export type Interest = { query: string; weight: number };
+export type Profiles = Map<string, Interest[]>;
+type Sample = { id: string; author: string; at: number; text: string; parent?: string; reactions?: number };
+const day = 86400000;
+
+export function rankInterests(messages: Sample[], now: number): Interest[] {
+  const replies = new Map<string, Set<string>>();
+  const recent = messages.filter(m => m.at <= now && now - m.at < 14 * day);
+  for (const m of recent) {
+    if (!m.parent) continue;
+    const authors = replies.get(m.parent) ?? new Set<string>();
+    authors.add(m.author);
+    replies.set(m.parent, authors);
+  }
+  const scores = new Map<string, Map<string, number>>();
+  for (const m of recent) {
+    const shared = /https?:\/\/(?:www\.)?threads\.(?:net|com)\//i.test(m.text);
+    const body = m.text.replace(/https?:\/\/\S+|<[^>]+>/gi, "");
+    const people = replies.get(m.id);
+    people?.delete(m.author);
+    const engagement = 1 + Math.min(3, people?.size ?? 0) + Math.min(3, m.reactions ?? 0) + (shared ? 2 : 0);
+    const value = engagement * 2 ** ((m.at - now) / (3 * day));
+    for (const [query, pattern] of categories) {
+      if (!pattern.test(body)) continue;
+      const authors = scores.get(query) ?? new Map<string, number>();
+      authors.set(m.author, (authors.get(m.author) ?? 0) + value);
+      scores.set(query, authors);
+    }
+  }
+  return Array.from(scores, ([query, authors]) => ({
+    query, weight: [...authors.values()].reduce((sum, n) => sum + Math.log1p(n), 0),
+  })).filter(item => item.weight >= 0.5).sort((a, b) => b.weight - a.weight);
+}
+
+export async function guildInterests(client: Client<true>, db: DatabaseSync, channels: ReadonlySet<string>, signal: AbortSignal) {
+  const groups = new Map<string, Sample[]>();
+  const recent = db.prepare("SELECT message_id id, author_id author, created_at atTime, content, reply_to_id parent " +
+    "FROM channel_messages WHERE channel_id=? AND created_at>=? AND author_id<>? ORDER BY created_at DESC LIMIT 600");
+  const now = Date.now();
+  for (const id of channels) {
+    signal.throwIfAborted();
+    const channel = client.channels.cache.get(id);
+    if (!channel?.isTextBased() || channel.isDMBased() || !channel.viewable ||
+        !channel.permissionsFor(client.user)?.has("ReadMessageHistory")) continue;
+    const messages = new Map<string, Sample>();
+    for (const row of recent.all(id, now - 14 * day, client.user.id)) {
+      messages.set(String(row.id), { id: String(row.id), author: String(row.author), at: Number(row.atTime),
+        text: String(row.content), parent: row.parent ? String(row.parent) : undefined });
+    }
+    // 歷史表沒有反應和連結預覽。只補最近一頁，不另存訊息或成員身分。
+    const page = await channel.messages.fetch({ limit: 100, cache: false }).catch(() => undefined);
+    for (const m of page?.values() ?? []) {
+      if (m.author.bot || m.system || m.webhookId) continue;
+      const embeds = m.embeds.filter(e => /^https?:\/\/(?:www\.)?threads\.(com|net)\//i.test(e.url ?? ""));
+      messages.set(m.id, { id: m.id, author: m.author.id, at: m.createdTimestamp, parent: m.reference?.messageId,
+        text: [m.content, ...embeds.map(e => e.description)].join(" "),
+        reactions: m.reactions.cache.reduce((sum, r) => sum + Math.max(0, r.count - Number(r.me)), 0) });
+    }
+    const group = groups.get(channel.guildId) ?? [];
+    group.push(...messages.values());
+    groups.set(channel.guildId, group);
+  }
+  return new Map([...groups].map(([guild, messages]) => [guild, rankInterests(messages, now)]));
+}

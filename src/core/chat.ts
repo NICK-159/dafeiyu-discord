@@ -331,7 +331,7 @@ export interface ChatEngineOptions {
    */
   promptCacheLayout?: boolean;
   /** 有剩餘預算才放入的背景話題，不排擠人設與互動規則。 */
-  getSystemPromptTail?: (budget: number) => string | undefined;
+  getSystemPromptTail?: (budget: number, channelId: string) => string | undefined;
   /** 每次組裝 prompt 時附加於 system prompt 尾端的補充段落（例如 Live2D 可用表情）；內容應跨輪穩定。 */
   getSystemPromptAddon?: (channelId: string, opts?: ReplyHookOptions) => string | undefined;
   /** 每次組裝 prompt 時附加於「本輪脈絡」的變動段落（例如目前時間、心情、Live2D 目前表情）。 */
@@ -968,7 +968,7 @@ export class ChatEngine implements Replier {
       }
     }
     const remaining = this.promptBudget - systemTokens - toolOverheadTokens;
-    const tail = this.getSystemPromptTail?.(Math.max(0, remaining - 800))?.trim();
+    const tail = this.getSystemPromptTail?.(Math.max(0, remaining - 800), channelId)?.trim();
     if (tail) {
       const candidate = systemContent + "\n\n" + tail;
       const tokens = estimateMessageTokens(candidate);

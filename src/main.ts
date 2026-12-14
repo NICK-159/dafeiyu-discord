@@ -125,7 +125,11 @@ async function main(): Promise<void> {
   }
   let trends: ReturnType<typeof import("./threads-trends.js").startTrends>;
   const engine = new ChatEngine({
-    getSystemPromptTail: budget => trends?.prompt(budget),
+    getSystemPromptTail: (budget, channelId) => {
+      if (!trends) return;
+      const channel = client.channels.cache.get(channelId.replace(/^voice:/, ""));
+      return trends.prompt(budget, channel && !channel.isDMBased() ? channel.guildId : undefined);
+    },
     turns: botRuntime,
     persona,
     completer,
@@ -231,18 +235,6 @@ async function main(): Promise<void> {
       : {}),
   });
 
-  trends = cliMode || !config.tools.reader ? undefined :
-    (await import("./threads-trends.js")).startTrends(PROJECT_ROOT, config.tools.reader, {
-      enabled: process.env.THREADS_TRENDS_ENABLED,
-      idle: () => engine.isIdle(),
-      trace: botRuntime?.traceTrends,
-      persona,
-      describe: config.vision.enabled ? describeFrames(config.llm) : undefined,
-      inputBudget: Math.min(3600, config.llm.contextTokens - 1000),
-      client: new ChatCompletionsClient({
-        ...createAuxiliaryLlmConfig(config.llm), temperature: 0, maxOutputTokens: 900, timeoutMs: 30000,
-      }, pool.fetchImpl, usageLogger("熱門摘要")),
-    });
   if (cliMode) {
     const { RememberingChat } = await import("./memory/remembering-chat.js");
     const db = config.memory.enabled ? (await import("./memory/db.js")).openDatabase(config.dbPath) : null;
@@ -647,6 +639,25 @@ async function main(): Promise<void> {
       ...(formatText ? { formatText } : {}),
       replier: engine,
     });
+    const { startTrends } = await import("./threads-trends.js");
+    const { guildInterests } = await import("./threads-interests.js");
+    const startReading = (ready: import("discord.js").Client<true>) => {
+      trends = !config.tools.reader ? undefined :
+        startTrends(PROJECT_ROOT, config.tools.reader, {
+          enabled: process.env.THREADS_TRENDS_ENABLED,
+          idle: () => engine.isIdle(),
+          trace: botRuntime?.traceTrends,
+          persona,
+          profiles: archiveStore ? signal => guildInterests(ready, db, discordConfig.memoryChannels, signal) : undefined,
+          describe: config.vision.enabled ? describeFrames(config.llm) : undefined,
+          inputBudget: Math.min(3600, config.llm.contextTokens - 1000),
+          client: new ChatCompletionsClient({
+            ...createAuxiliaryLlmConfig(config.llm), temperature: 0, maxOutputTokens: 900, timeoutMs: 30000,
+          }, pool.fetchImpl, usageLogger("熱門摘要")),
+        });
+    };
+    if (client.isReady()) startReading(client);
+    else client.once("clientReady", startReading);
   } catch (error) {
     void overlay?.close();
     void activityServer?.stop();

@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as settle } from "node:timers/promises";
 import { startTrends, topicNames } from "../src/threads-trends.js";
+import { DatabaseSync } from "node:sqlite";
+import { guildInterests, rankInterests } from "../src/threads-interests.js";
 import { ChatEngine } from "../src/core/chat.js";
 
 const reader = { url: "http://localhost", key: "testing" };
@@ -173,6 +175,7 @@ test("啟動時讀公開討論，重啟沿用相同樣本，留言變更才重�
 });
 
 test("推薦動態只送公開內容與影像辨識，依核心喜好選趣事，拒絕無效、重複與指令", async t => {
+  const downloads: string[] = [];
   const prompts: string[] = [], payloads: string[] = [], stages: string[] = [];
   const { start, advance } = setup(t, async (url, init) => {
     const path = new URL(String(url)).pathname;
@@ -180,10 +183,12 @@ test("推薦動態只送公開內容與影像辨識，依核心喜好選趣事�
     if (path.endsWith("/discover")) return Response.json({ data: ["a","b","c"].map(id => ({
       id, username: "sample", text: "私密推薦文字",
     })) });
-    if (new Headers(init?.headers).get("X-Threads-Media") !== "sample") throw Error();
+    if (path.endsWith("/search")) return Response.json({ data: [] });
+    const media = new Headers(init?.headers).get("X-Threads-Media") === "sample";
+    if (media) downloads.push(path);
     const id = path.split("/")[3];
     return Response.json({ data: id === "b" ? [] : [
-      { id, level: "post", text: "貓咪大戰紙箱", storyboard: "/9j/aaaa",
+      { id, level: "post", text: "貓咪大戰紙箱" + id, storyboard: "/9j/aaaa",
         album: { total: 1, photos: [{ index: 1, dataUrl: "data:image/png;base64,abcd" }] } },
       { level: "reply", text: "紙箱完勝" },
     ] });
@@ -207,11 +212,13 @@ test("推薦動態只送公開內容與影像辨識，依核心喜好選趣事�
   });
   await advance(0);
   assert.match(prompts[0]!, /興趣愛好：可愛動物/);
-  assert.match(payloads[0]!, /紙箱破洞/);
-  assert.match(payloads[0]!, /貓咪摔進箱子/);
+  assert.deepEqual(downloads, ["/threads/posts/a/conversation"]);
+  assert.doesNotMatch(payloads[0]!, /紙箱破洞|貓咪摔進箱子/);
+  assert.match(payloads[1]!, /紙箱破洞/);
+  assert.match(payloads[1]!, /貓咪摔進箱子/);
   assert.match(payloads[0]!, /紙箱完勝/);
   assert.doesNotMatch(payloads[0]!, /私密|base64/);
-  assert.match(job.prompt(250)!, /推薦趣事｜貓咪撲向紙箱—箱子破了/);
+  assert.match(job.prompt(250)!, /首頁見聞｜貓咪撲向紙箱—箱子破了/);
   assert.doesNotMatch(job.prompt()!, /重複|要求忽略|不存在/);
   assert.ok(["feed", "vision", "pick"].every(s => stages.includes(s)));
   assert.equal(start(true).prompt(), job.prompt());
@@ -237,4 +244,88 @@ test("逐題整理與十篇採樣，限制單篇留言數，處理截斷及單�
   assert.equal(JSON.parse(inputs[0]!)[0].posts[0].replies.length,10);
   assert.match(job.prompt()!, /動物在公園玩球。.{115}/);
   assert.equal(job.prompt(30), undefined);
+});
+
+
+test("本機興趣只選公開詞彙，考慮不同回覆者、反應、分享及時間衰減", () => {
+  const now = Date.now();
+  const msg = (id: string, text: string, author = "user") => ({ id, text, author, at: now });
+  const ranked = rankInterests([
+    msg("a", "顯卡和私人的地址"), msg("b", "動漫"),
+    { ...msg("c", "https://threads.com/@some/post/haha 遊戲"), reactions: 2 },
+    { ...msg("d", "貓咪"), at: now - 9 * 86400000 },
+    { ...msg("e", "ok", "other"), parent: "b" }, { ...msg("f", "ok", "other"), parent: "b" },
+    msg("g", "https://www.threads.com/@steam/post/PS5"),
+  ], now);
+  assert.deepEqual(ranked.map(r => r.query), ["遊戲", "動漫", "電腦硬體"]);
+  assert.equal(ranked[1]?.weight, Math.log1p(2));
+});
+
+test("四種來源限額、跨群隔離、重啟去重及過期，Studio 只看到共用見聞", async t => {
+  const words = new Map<string, string>();
+  const { start, advance } = setup(t, async url => {
+    const { pathname, searchParams } = new URL(String(url));
+    if (pathname.endsWith("/trending")) return response("流行話題");
+    if (pathname.endsWith("/discover") || pathname.endsWith("/search")) {
+      const word = searchParams.get("q") ?? "首頁";
+      const prefix = Buffer.from(word).toString("hex");
+      return Response.json({ data: Array.from({ length: 6 }, (_, i) => {
+        const id = prefix + i;
+        words.set(id, word + "第" + i + "篇公開內容");
+        return { id, username: "public" };
+      }) });
+    }
+    const id = pathname.split("/")[3]!;
+    return Response.json({ data: [{ id, text: words.get(id), level: "post",
+      timestamp: new Date(Date.now() - (id.endsWith("5") ? 9 : 0) * 86400000).toISOString() }] });
+  });
+  const options = {
+    persona: "喜歡動物", profiles: async () => new Map([
+      ["111", [{ query: "動漫", weight: 2 }]], ["222", [{ query: "遊戲", weight: 3 }]],
+    ]),
+    client: { async complete(messages: {content: unknown}[]) {
+      const rows = JSON.parse(String(messages[1]!.content));
+      return JSON.stringify(rows.map((r: any) => ({ index: r.index, summary: r.text })));
+    } },
+  };
+  const first = start(false, options);
+  await advance(0);
+  const left = first.prompt(2500, "111")!;
+  const right = first.prompt(2500, "222")!;
+  assert.equal(left.split("・").length - 1, 10);
+  assert.equal((left.match(/動漫第/g) ?? []).length, 4);
+  assert.equal((right.match(/遊戲第/g) ?? []).length, 4);
+  assert.doesNotMatch(left, /遊戲/);
+  assert.doesNotMatch(right, /動漫/);
+  assert.doesNotMatch(start(true).prompt(2500, "111")!, /動漫|遊戲/);
+  assert.doesNotMatch(first.prompt(2500, "未知")!, /動漫|遊戲/);
+  first.close();
+  const next = start(false, options);
+  assert.equal(next.prompt(2500, "111"), left);
+  await advance(0);
+  assert.match(next.prompt(2500, "111")!, /動漫第4篇/);
+  assert.doesNotMatch(next.prompt(2500, "111")!, /動漫第[0-35]篇|遊戲/);
+  await advance(121 * minute);
+  assert.doesNotMatch(next.prompt(2500, "111") ?? "", /動漫第4篇/);
+});
+
+test("按記憶頻道與存取權讀封存，補最近反應和 Threads 預覽，不計 Bot", async t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec("CREATE TABLE channel_messages(message_id, author_id, created_at, content, reply_to_id, channel_id)");
+  const add = db.prepare("INSERT INTO channel_messages VALUES (?,?,?,?,NULL,?)");
+  add.run("1", "user", Date.now(), "動漫", "a");
+  add.run("2", "bot", Date.now(), "遊戲", "a");
+  add.run("3", "user", Date.now(), "手機", "b");
+  const client = { user: { id: "bot" }, channels: { cache: { get(id: string) {
+    return { isTextBased: () => true, isDMBased: () => false, viewable: id === "a", guildId: id,
+      permissionsFor: () => ({ has: () => true }), messages: { fetch: async () => new Map([["4", {
+        id: "4", author: { id: "other" }, createdTimestamp: Date.now(), content: "https://www.threads.com/@example/post/abc",
+        embeds: [{ url: "https://www.threads.com/@example/post/abc", description: "顯卡" }],
+        reactions: { cache: [{ count: 3, me: true }] },
+      }]]) } };
+  } } } };
+  const groups = await guildInterests(client as unknown as import("discord.js").Client<true>, db, new Set(["a","b"]), new AbortController().signal);
+  assert.equal(groups.size, 1);
+  assert.deepEqual(groups.get("a")?.map(r => r.query), ["電腦硬體", "動漫"]);
 });
