@@ -1,3 +1,4 @@
+import type { LaunchPlayer } from "../activity/song-activity.js";
 import {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, ModalBuilder, TextInputBuilder, TextInputStyle,
   escapeMarkdown, type ButtonInteraction, type ModalSubmitInteraction,
@@ -13,10 +14,10 @@ function bar(fraction: number) {
   return "━".repeat(pos) + "●" + "─".repeat(16 - pos);
 }
 
-export function playerMessage(view: SongView) {
+export function playerMessage(view: SongView, activity = false) {
   const lines = ["🎵 **" + safe(view.title) + "**"];
   const components: ActionRowBuilder<ButtonBuilder>[] = [];
-  const button = (op: PlayerAction, label: string, style: ButtonStyle = ButtonStyle.Secondary) =>
+  const button = (op: PlayerAction | "activity", label: string, style: ButtonStyle = ButtonStyle.Secondary) =>
     new ButtonBuilder().setCustomId("player:" + op + ":" + view.id).setLabel(label).setStyle(style);
   const row = (...buttons: ButtonBuilder[]) => components.push(new ActionRowBuilder<ButtonBuilder>().addComponents(buttons));
   const refresh = button("refresh", "重新整理");
@@ -34,6 +35,7 @@ export function playerMessage(view: SongView) {
     row(button("back", "倒退 10 秒"), view.paused ? button("resume", "繼續", ButtonStyle.Success)
       : button("pause", "暫停", ButtonStyle.Primary), button("forward", "快轉 10 秒"), button("skip", "跳過", ButtonStyle.Danger));
     row(button("restart", "從頭播放"), button("seek", "跳轉"), button("volume", "音量"), list, refresh);
+    if (activity) row(button("activity", "開啟完整播放器", ButtonStyle.Success));
   } else {
     if (view.ahead > 0) lines.push("待播第 " + view.ahead + " 首" +
       (view.waitSeconds === undefined ? "" : " · 預計等待 " + clock(view.waitSeconds)));
@@ -51,7 +53,7 @@ export function playerMessage(view: SongView) {
 const editLifetime = 15 * 60000 - 15000;
 const edits = new Map<string, Promise<unknown>>();
 export function privatePanel(key: string, created: number,
-  edit: (payload: ReturnType<typeof playerMessage>) => Promise<{ id: string }>): SongPanel {
+  edit: (payload: ReturnType<typeof playerMessage>) => Promise<{ id: string }>, activity = false): SongPanel {
   return {
     key,
     async send(view) {
@@ -60,7 +62,7 @@ export function privatePanel(key: string, created: number,
       const oldKey = this.key;
       const send = async () => {
         if (Date.now() - created >= editLifetime) return;
-        const message = await edit(playerMessage(view));
+        const message = await edit(playerMessage(view, activity));
         this.key = message.id;
       };
       const pending = previous ? previous.then(send, send) : send();
@@ -80,8 +82,8 @@ export function playerValue(action: "seek" | "volume", text: string) {
 
 type Control = (guild: string, user: string, command: PlayerCommand) => Promise<string | undefined>;
 export async function handlePlayerComponent(interaction: ButtonInteraction | ModalSubmitInteraction, allowed: boolean,
-  control?: Control) {
-  const match = /^player:(refresh|queue|cancel|skip|pause|resume|back|forward|restart|seek|volume|again):([a-f0-9-]{36})$/.exec(interaction.customId);
+  control?: Control, launchPlayer?: LaunchPlayer) {
+  const match = /^player:(activity|refresh|queue|cancel|skip|pause|resume|back|forward|restart|seek|volume|again):([a-f0-9-]{36})$/.exec(interaction.customId);
   if (!match) return;
   const reply = (content: string) => interaction.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
   const guild = interaction.guild;
@@ -91,8 +93,21 @@ export async function handlePlayerComponent(interaction: ButtonInteraction | Mod
     await reply("這裡不能使用點歌控制。");
     return;
   }
-  const action = match[1] as PlayerAction;
   const id = match[2]!;
+  if (match[1] === "activity") {
+    const channelId = await memberChannel();
+    if (!interaction.isButton() || !launchPlayer || !channelId ||
+        !await launchPlayer({ guildId: guild.id, userId: user, channelId, songId: id }, interaction.channelId, async () => {
+          const response = await interaction.launchActivity({ withResponse: true });
+          return response.resource?.activityInstance?.id ?? response.interaction.activityInstanceId;
+        })) {
+      const content = "無法開啟完整播放器。請確認自己的歌仍在播放，並留在原語音頻道。私人按鈕仍可使用。";
+      if (interaction.replied) await interaction.followUp({ content, flags: MessageFlags.Ephemeral });
+      else await reply(content);
+    }
+    return;
+  }
+  const action = match[1] as PlayerAction;
   let value: number | undefined;
   if (action === "seek" || action === "volume") {
     if (interaction.isButton()) {
@@ -116,7 +131,7 @@ export async function handlePlayerComponent(interaction: ButtonInteraction | Mod
     return;
   }
   await interaction.deferUpdate();
-  const panel = privatePanel(interaction.message.id, interaction.createdTimestamp, opts => interaction.editReply(opts));
+  const panel = privatePanel(interaction.message.id, interaction.createdTimestamp, opts => interaction.editReply(opts), !!launchPlayer);
   const result = await control(guild.id, user, { action, id, value, panel, memberChannel });
   if (result) await interaction.followUp({ content: result, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
 }

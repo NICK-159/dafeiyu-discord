@@ -1,4 +1,4 @@
-import { GuildSongQueue, type PlayerCommand, type SongUI } from "./song-queue.js";
+import { GuildSongQueue, type PlaybackCommand, type PlayerCommand, type SongUI } from "./song-queue.js";
 import { songMessage } from "./song-error.js";
 import { voicePreferences, type WorkingMemory } from "../memory/working.js";
 import type { AsrProvider } from "./asr.js";
@@ -594,6 +594,10 @@ export class VoiceChatPipeline {
 
   songMemberLeft(guildId: string, userId: string, channelId: string) {
     this.guildStates.get(guildId)?.queue?.leave(userId, channelId);
+  }
+
+  activityPlayer(guildId: string, owner: string, channel: string, id: string, command?: PlaybackCommand) {
+    return this.guildStates.get(guildId)?.queue?.activityPlayer(owner, channel, id, command);
   }
 
   async controlSong(guildId: string, userId: string, command: PlayerCommand) {

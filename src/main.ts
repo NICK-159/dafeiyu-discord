@@ -486,13 +486,14 @@ async function main(): Promise<void> {
       vendorDir: config.activity.vendorDir,
       allowDevPreview: config.activity.allowDevPreview,
       strictVoiceCheck: config.activity.strictVoiceCheck,
+      player: singing && voiceChat ? voiceChat.activityPlayer.bind(voiceChat) : undefined,
       // 只讀 gateway 快取（GuildVoiceStates），不發 REST；伺服器不在快取時回傳 undefined 不中斷
       isMemberInVoiceChannel: (guildId, channelId, userId) => {
         const guild = client?.guilds.cache.get(guildId);
         if (!guild) return undefined;
         return guild.voiceStates.cache.get(userId)?.channelId === channelId;
       },
-      authorizeMember: async (guildId, channelId, userId) => {
+      authorizeMember: async (guildId, channelId, userId, playerVoiceChannel) => {
         const guild = client?.guilds.cache.get(guildId);
         if (!guild) {
           return { allowed: false, reason: "大肥魚尚未加入此伺服器或連線尚未就緒" };
@@ -506,7 +507,7 @@ async function main(): Promise<void> {
         if (!member) {
           return { allowed: false, reason: "無法驗證你在這個伺服器的成員身分" };
         }
-        if (config.activity.strictVoiceCheck && member.voice?.channelId !== channelId) {
+        if ((playerVoiceChannel || config.activity.strictVoiceCheck) && member.voice?.channelId !== (playerVoiceChannel ?? channelId)) {
           return { allowed: false, reason: "請先進入這個語音頻道，再開啟大肥魚舞台" };
         }
         return { allowed: true };
@@ -605,6 +606,7 @@ async function main(): Promise<void> {
       token: discordConfig.token,
       activityAwarenessEnabled: discordConfig.activityAwarenessEnabled,
       activityEntryPointEnabled: config.activity.enabled,
+      launchPlayer: activityServer?.songs?.launch,
       memoryChannels: discordConfig.memoryChannels,
       usedLegacyAllowedChannels: discordConfig.usedLegacyAllowedChannels,
       commandChannels: discordConfig.commandChannels,

@@ -1,3 +1,5 @@
+import { playerMarkup, playerScript, playerStyle } from "./player-page.js";
+
 export interface ActivityPageRenderOptions {
   clientId: string;
   fadeMs: number;
@@ -259,9 +261,11 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
   }
   .error-title { font-size: 18px; font-weight: 700; margin-bottom: 8px; color: #fecaca; }
   .error-detail { font-size: 14px; color: #e2e8f0; }
+${playerStyle}
 </style>
 </head>
 <body>
+  ${playerMarkup}
   <div class="canvas-layer">
     <canvas id="live2d-canvas" hidden></canvas>
   </div>
@@ -833,6 +837,7 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     }
 
     function animationLoop(nowMs) {
+      if (stageState.player) return;
       const targetMouth = sampleMouthOpen(nowMs);
       stageState.smoothedMouth += (targetMouth - stageState.smoothedMouth) * 0.42;
       if (stageState.smoothedMouth < 0.005) stageState.smoothedMouth = 0;
@@ -853,7 +858,10 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
       requestAnimationFrame(animationLoop);
     }
 
+    ${playerScript}
+
     function handleServerMessage(msg) {
+      if (stageState.player) return stageState.player.receive(msg);
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "snapshot" || msg.type === "stage_update" || msg.type === "live2d_update") {
         const room = msg.room;
@@ -918,11 +926,17 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
         stageState.lipSync = null;
         clearTimeout(stageState.reconnectTimer);
         clearTimeout(stageState.stableTimer);
+        if (stageState.reconnectStopped) return;
+        stageState.player?.disconnect();
         const code = ev && typeof ev.code === "number" ? ev.code : 0;
         if (code === WS_CLOSE_LEFT_VOICE) {
           // 已離開語音頻道：重新授權也會被拒，停止自動重連。
           stageState.reconnectStopped = true;
           setConnStatus("已離開語音頻道", "err");
+          if (stageState.player) {
+            stageState.player.receive({ type: "player_end" });
+            return;
+          }
           showError("已離開語音頻道", "舞台連線已停止。請重新加入語音頻道後，關閉並重新開啟活動。");
           return;
         }
@@ -1036,6 +1050,9 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
             signal: AbortSignal.timeout(15000),
             body: JSON.stringify({
               ...(oauthAccessToken ? { accessToken: oauthAccessToken } : { code: authPrompt.code }),
+              instanceId: sdk.instanceId || urlParams.get("instance_id") || "",
+              playerOnly: !!stageState.player,
+              playerSongId: stageState.playerSongId,
               guildId: sdk.guildId || urlParams.get("guild_id") || "",
               channelId: sdk.channelId || urlParams.get("channel_id") || "",
             }),
@@ -1054,12 +1071,16 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
           }
         }
 
+        if (authResJson.playerOnly && !stageState.player) {
+          stageState.playerSongId = authResJson.playerSongId;
+          stageState.player = songPlayer();
+        }
         stageState.wsToken = authResJson.wsToken;
         // 不在此歸零失敗計數：授權成功不代表 WebSocket 可連上，僅在連線穩定後歸零。
         connectWebSocket(authResJson.wsToken);
         // WebSocket 已建立即解除鎖定：Live2D 初始化不可阻塞斷線後的重新授權。
         authenticating = false;
-        if (!stageState.live2dReady && !stageState.live2dInitializing) {
+        if (!stageState.player && !stageState.live2dReady && !stageState.live2dInitializing) {
           stageState.live2dInitializing = true;
           Promise.resolve()
             .then(() => tryInitLive2d(authResJson.model))
@@ -1069,7 +1090,11 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
       } catch (err) {
         setConnStatus("驗證失敗", "err");
         const message = err instanceof Error ? err.message : String(err);
-        showError("無法啟動大肥魚語音舞台", message);
+        if (stageState.player && err && err.stopReconnect) {
+          stageState.player.receive({ type: "player_end" });
+          return;
+        }
+        showError(stageState.player ? "無法連線到播放器" : "無法啟動大肥魚語音舞台", message);
         if (err && err.stopReconnect) {
           stageState.reconnectStopped = true;
           showError("無法觀看此語音房的舞台", message + "。請確認仍在語音頻道內，再關閉並重新開啟活動。");

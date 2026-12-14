@@ -4,6 +4,7 @@ import { setImmediate } from "node:timers/promises";
 import { MessageFlags, type ButtonInteraction, type VoiceBasedChannel } from "discord.js";
 import { handleSlashCommand } from "../src/discord/discord.js";
 import { handlePlayerComponent, playerMessage, playerValue, privatePanel } from "../src/discord/song-player.js";
+import { SongActivity } from "../src/activity/song-activity.js";
 import { VoiceChatPipeline } from "../src/voice/voice-chat.js";
 import type { SongPanel, SongView, PlayerCommand } from "../src/voice/song-queue.js";
 import type { SongPlayback, VoiceController } from "../src/voice/voice.js";
@@ -313,4 +314,83 @@ test("同一則私人訊息慢速編輯也依序完成，不會以舊進度覆�
   await Promise.all([progress, done]);
   assert.match(statuses[0]!, /轉唱中/);
   assert.match(statuses[1]!, /唱完了/);
+});
+
+test("私人訊息只在播放期間提供 Activity，點歌者可從文字頻道開啟", async t => {
+  const s = fixture();
+  t.after(() => s.pipeline.cancelGuild("g"));
+  const a = s.slash("u", "A");
+  const b = s.slash("u", "B");
+  await setImmediate();
+  const id = s.last("A").id;
+  const button = "player:activity:" + id;
+  assert.ok(JSON.stringify(playerMessage(s.last("A"), true)).includes(button));
+  assert.ok(!JSON.stringify(playerMessage(s.last("A"))).includes("player:activity:"));
+  assert.ok(!JSON.stringify(playerMessage(s.last("B"), true)).includes("player:activity:"));
+
+  const songs = new SongActivity(s.pipeline.activityPlayer.bind(s.pipeline), () => true);
+  let launches = 0, denials = 0;
+  const click = (user: string, ephemeral = true) => handlePlayerComponent({
+    customId: button, user: { id: user }, channelId: "text", isButton: () => true,
+    guild: { id: "g", voiceStates: { cache: new Map([[user, { channelId: "vc" }]]) } },
+    message: { flags: { has: (flag: number) => ephemeral && flag === MessageFlags.Ephemeral } },
+    async reply(opts: { flags: number }) {
+      assert.equal(opts.flags, MessageFlags.Ephemeral);
+      denials++;
+    },
+    async launchActivity(opts: { withResponse: boolean }) {
+      assert.equal(opts.withResponse, true);
+      launches++;
+      return { resource: { activityInstance: { id: "instance" } } };
+    },
+  } as unknown as ButtonInteraction, true, s.pipeline.controlSong.bind(s.pipeline), songs.launch);
+  await click("v");
+  await click("u", false);
+  assert.equal(denials, 2);
+  assert.equal(launches, 0);
+  await click("u");
+  assert.equal(launches, 1);
+  const launch = await songs.match("g", "u", "text", "instance");
+  assert.deepEqual(launch?.room, { guildId: "g", userId: "u", channelId: "vc", songId: id });
+  assert.equal(await songs.match("g", "u", "text", "wrong"), undefined);
+
+  s.plays[0]!.finish(true);
+  await a;
+  await setImmediate();
+  assert.equal(s.last("B").phase, "playing");
+  assert.ok(!JSON.stringify(playerMessage(s.last("A"), true)).includes("player:activity:"));
+  assert.equal(songs.state(launch!.room, { action: "pause" }), undefined);
+  assert.equal(s.plays[1]!.player.paused, false);
+  assert.equal(await songs.match("g", "u", "text", "instance"), undefined);
+  s.plays[1]!.finish(true);
+  await b;
+});
+
+test("Activity 跳轉和音量限原伺服器、語音頻道、點歌者及歌曲，與私人訊息同步", async t => {
+  const s = fixture();
+  t.after(() => s.pipeline.cancelGuild("g"));
+  const done = s.slash("u", "A");
+  await setImmediate();
+  const id = s.last("A").id;
+  const act = s.pipeline.activityPlayer.bind(s.pipeline);
+  const player = s.plays[0]!.player;
+  const seek = { action: "seek", value: 21.3 } as const;
+  assert.equal(act("g", "v", "vc", id, seek), undefined);
+  assert.equal(act("g", "u", "other", id, seek), undefined);
+  assert.equal(act("other", "u", "vc", id, seek), undefined);
+  assert.equal(act("g", "u", "vc", "other", seek), undefined);
+  assert.ok(act("g", "u", "vc", id, { action: "seek", value: 30 })?.error);
+  assert.ok(act("g", "u", "vc", id, { action: "volume", value: -1 })?.error);
+  assert.equal(player.position, 12);
+  assert.equal(player.volume, 100);
+  act("g", "u", "vc", id, seek);
+  act("g", "u", "vc", id, { action: "volume", value: 0 });
+  await s.controls("u", { action: "pause", id });
+  assert.deepEqual(act("g", "u", "vc", id), {
+    title: "A", duration: 30, position: 21.3, paused: true, volume: 0,
+  });
+  assert.equal(s.last("A").volume, 0);
+  assert.equal(s.last("A").position, 21.3);
+  s.plays[0]!.finish(true);
+  await done;
 });

@@ -940,6 +940,7 @@ export interface DiscordBotOptions {
   activityAwarenessEnabled?: boolean;
   /** 是否自動向 Discord 註冊全域 Activity 進入點指令（PRIMARY_ENTRY_POINT / handler=2）。 */
   activityEntryPointEnabled?: boolean;
+  launchPlayer?: import("../activity/song-activity.js").LaunchPlayer;
   /**
    * 選填：轉交所有成員（含機器人本人）的語音狀態變更，供 Discord Activity 舞台
    * 追蹤機器人所在頻道並中斷已離開語音頻道的觀眾連線。設定時會一併訂閱 GuildVoiceStates intent。
@@ -1875,12 +1876,12 @@ export async function startDiscordBot(options: DiscordBotOptions): Promise<Clien
     if ((interaction.isButton() || interaction.isModalSubmit()) && interaction.customId.startsWith("player:")) {
       void handlePlayerComponent(interaction,
         !!interaction.channelId && isCommandChannelAllowed(interaction.channelId, commandChannels),
-        options.voiceChat?.controlSong?.bind(options.voiceChat))
+        options.voiceChat?.controlSong?.bind(options.voiceChat), options.launchPlayer)
         .catch(() => console.warn("[discord] 私人播放器互動未完成。"));
       return;
     }
     if (!interaction.isChatInputCommand()) return;
-    const songPanel = privatePanel(interaction.id, interaction.createdTimestamp, opts => interaction.editReply(opts));
+    const songPanel = privatePanel(interaction.id, interaction.createdTimestamp, opts => interaction.editReply(opts), !!options.launchPlayer);
     handleSlashCommand(
       {
         commandName: interaction.commandName,
