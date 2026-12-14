@@ -1,71 +1,100 @@
-import type { PlaybackCommand } from "../voice/song-queue.js";
+import type { StageCommand } from "../voice/song-queue.js";
 import type { VoiceChatPipeline } from "../voice/voice-chat.js";
+import type { RoomSessionPayload } from "./activity-server.js";
 
-export interface PlayerRoom {
-  guildId: string;
-  channelId: string;
-  userId: string;
-  songId: string;
-}
 export type ActivityPlayer = VoiceChatPipeline["activityPlayer"];
-export type LaunchPlayer = (room: PlayerRoom, source: string, launch: () => Promise<string | null>) => Promise<boolean>;
 
-interface Launch {
-  room: PlayerRoom;
-  source: string;
-  instance: Promise<string | null>;
-  expires: number;
-}
-
-/** Discord 按鈕與 iframe 的身分由不同管道取得，必須同時核對啟動實例與 OAuth 使用者。 */
-export class SongActivity {
-  private readonly launches = new Map<string, Launch>();
-
-  constructor(private readonly player: ActivityPlayer,
-    private readonly inVoice: (guild: string, channel: string, user: string) => boolean | undefined) {}
-
-  state(room: PlayerRoom, command?: PlaybackCommand) {
-    const { guildId, channelId, userId, songId } = room;
-    if (this.inVoice(guildId, channelId, userId) !== true) return;
-    return this.player(guildId, userId, channelId, songId, command);
-  }
-
-  readonly launch: LaunchPlayer = async (room, source, launch) => {
-    if (!this.state(room)) return false;
-    for (const [key, entry] of this.launches) if (entry.expires <= Date.now()) this.launches.delete(key);
-    const key = room.guildId + "/" + room.userId;
-    // iframe 可能在 Discord 的啟動回應抵達之前就開始授權。
-    const entry = { room, source, instance: launch(), expires: Date.now() + 30 * 60000 };
-    this.launches.set(key, entry);
-    try {
-      if (await entry.instance) return true;
-    } catch {
-      // 不記錄互動錯誤原文，避免夾帶憑證。
-    }
-    if (this.launches.get(key) === entry) this.launches.delete(key);
-    return false;
-  };
-
-  async match(guild: string, user: string, channel: string, instance: unknown) {
-    if (!instance || typeof instance !== "string") return;
-    const key = guild + "/" + user;
-    const entry = this.launches.get(key);
-    if (!entry || (channel !== entry.source && channel !== entry.room.channelId)) return;
-    if (await entry.instance.catch(() => null) !== instance || this.launches.get(key) !== entry) return;
-    if (entry.expires <= Date.now() || !this.state(entry.room)) return;
-    return entry;
-  }
-}
-
-export function playbackCommand(raw: string): PlaybackCommand | undefined {
+export function playbackCommand(raw: string): StageCommand | undefined {
   let data;
   try { data = JSON.parse(raw); } catch { return; }
-  if (!data || typeof data !== "object" || Object.keys(data).some(k => k !== "action" && k !== "value")) return;
-  switch (data.action) {
+  if (!data || typeof data !== "object" || typeof data.songId !== "string" || !data.songId ||
+      Object.keys(data).some(k => k !== "action" && k !== "value" && k !== "songId")) return;
+  const { action, songId, value } = data;
+  switch (action) {
     case "back": case "forward": case "restart": case "pause": case "resume":
-      return { action: data.action };
+      if (value === undefined) return { action, songId };
+      return;
     case "seek": case "volume":
-      if (!Number.isFinite(data.value) || data.value < 0 || data.value > (data.action === "volume" ? 100 : 360)) return;
-      return { action: data.action, value: data.value };
+      if (!Number.isFinite(value) || value < 0 || value > (action === "volume" ? 100 : 360)) return;
+      return { action, songId, value };
   }
+}
+
+/** 觀眾可以先進舞台再點歌。收起控制列時保留訂閱，讓下一首也能自動顯示。 */
+export function subscribeStagePlayer(
+  session: RoomSessionPayload,
+  player: ActivityPlayer,
+  inVoice: (guild: string, channel: string, user: string) => boolean | undefined,
+  send: (message: object) => void,
+  thumbnail?: (id: string) => Promise<string | undefined>,
+) {
+  const { guildId, channelId, userId, exp } = session;
+  // 僅在換曲時讀圖。隨下一次合格的舞台快照傳一次，避免跨曲或重複傳輸。
+  let artwork: { videoId: string; songId?: string; jpeg?: string } | undefined;
+  let visible = false;
+  let stopped = false;
+  let resetAt = 0;
+  let count = 0;
+
+  function sync(command?: StageCommand) {
+    if (stopped || Date.now() >= exp) return;
+    let state;
+    try {
+      // 即使一般舞台允許旁觀，歌曲資訊與操作仍要求語音頻道成員身分。
+      if (inVoice(guildId, channelId, userId) === true) {
+        state = player(guildId, userId, channelId, command);
+      }
+    } catch {
+      if (command) send({ type: "player_error", error: "無法同步播放狀態，請稍後再試。" });
+    }
+    if (!state) {
+      if (visible) send({ type: "player_end" });
+      visible = false;
+      artwork = undefined;
+    } else if (!("title" in state)) {
+      send({ type: "player_error", error: state.error });
+    } else {
+      visible = true;
+      const songId = state.canControl ? state.songId : undefined;
+      if (!state.videoId || !thumbnail) {
+        artwork = undefined;
+      } else if (!artwork || artwork.videoId !== state.videoId || artwork.songId !== songId) {
+        const next = { videoId: state.videoId, songId };
+        artwork = next;
+        void thumbnail(next.videoId).then(jpeg => {
+          if (jpeg && !stopped && artwork === next) {
+            artwork.jpeg = jpeg;
+            sync();
+          }
+        }).catch(() => {});
+      }
+      send({ type: "player", ...state, ...(artwork?.jpeg ? { cover: artwork.jpeg } : {}) });
+      if (artwork) artwork.jpeg = undefined;
+    }
+  }
+
+  sync();
+  const timer = setInterval(sync, 1000);
+  timer.unref();
+  return {
+    stop() {
+      stopped = true;
+      clearInterval(timer);
+    },
+    command(raw: string) {
+      const now = Date.now();
+      if (stopped || now >= exp) return;
+      if (now >= resetAt) {
+        resetAt = now + 1000;
+        count = 0;
+      }
+      if (++count > 12) {
+        if (count === 13) send({ type: "player_error", error: "操作太頻繁，請稍候再試。" });
+        return;
+      }
+      const command = playbackCommand(raw);
+      if (!command) return send({ type: "player_error", error: "無效的播放操作。" });
+      sync(command);
+    },
+  };
 }

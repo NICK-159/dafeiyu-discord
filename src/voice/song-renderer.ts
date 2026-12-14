@@ -1,3 +1,4 @@
+import { createSongThumbnailLoader } from "./song-thumbnail.js";
 import { SongJobs, SongQueue } from "./song-jobs.js";
 import { SongYouTube, queryKey } from "./song-youtube.js";
 import { SongError, processFailure } from "./song-error.js";
@@ -15,6 +16,7 @@ import { fileURLToPath } from "node:url";
 type LocalSong = { title: string; aliases?: string[]; file: string; language?: "ja" | "en" | "zh" };
 export type Song = LocalSong | { title: string; videoId: string };
 export interface SongRenderer {
+  thumbnail?: (id: string) => Promise<string | undefined>;
   close?(): void;
   local(title: string): Song | undefined;
   find(title: string, signal: AbortSignal): Promise<Song | undefined>;
@@ -154,6 +156,7 @@ async function cachedMix(file: string) {
 }
 
 export class GiantRvcRenderer implements SongRenderer {
+  readonly thumbnail: ReturnType<typeof createSongThumbnailLoader>;
   private readonly youtube: SongYouTube;
   private readonly lookups = new SongJobs<Song | undefined>();
   private readonly renders = new SongJobs<Buffer>();
@@ -181,6 +184,7 @@ export class GiantRvcRenderer implements SongRenderer {
       throw new Error("唱歌設定需要完整路徑");
     }
     this.settings = cfg;
+    this.thumbnail = createSongThumbnailLoader(path.join(this.cache, "covers"), cfg.youtube === true);
     if (cfg.keepSources) this.sources = new SongSources(path.join(path.dirname(config), "sources"));
   }
 

@@ -39,6 +39,8 @@ export type PlaybackCommand = {
   value?: number;
 };
 
+export type StageCommand = PlaybackCommand & { songId: string };
+
 export interface PlayerCommand {
   action: PlayerAction;
   slot?: number;
@@ -72,6 +74,48 @@ const pcmBytesPerSecond = 48000 * 2 * 2;
 const moved = "請和我在同一個語音頻道，再用 /sing 點歌。";
 const expired = "這首歌的控制已結束，請用 /player 查看自己的點歌。";
 const songKey = (song: Song) => "file" in song ? song.file : song.videoId;
+
+export interface StageTrack {
+  id: string;
+  owner: string;
+  channel: string;
+  title: string;
+  videoId?: string;
+  bytes: number;
+  playback: SongPlayback;
+}
+
+// 文字與語音點歌共用權限檢查。每次操作核對歌曲 ID，避免舊的滑桿影響下一首。
+export function stagePlayback(track: StageTrack, viewer: string, command?: StageCommand) {
+  const canControl = track.owner === viewer;
+  const duration = track.bytes / pcmBytesPerSecond;
+  if (command) {
+    if (!canControl || command.songId !== track.id) return { error: "只有目前這首歌的點歌者可以操作。" };
+    const error = adjust(track.playback, duration, command);
+    if (error) return { error };
+  }
+  const { position, volume, paused } = track.playback;
+  const info = { title: track.title, duration, position, paused, ...(track.videoId ? { videoId: track.videoId } : {}) };
+  return canControl ? { ...info, canControl, songId: track.id, volume } : { ...info, canControl };
+}
+
+function adjust(player: SongPlayback, duration: number, cmd: PlaybackCommand) {
+  switch (cmd.action) {
+    case "pause": if (!player.pause()) return "目前無法暫停。"; break;
+    case "resume": if (!player.resume()) return "目前無法繼續。"; break;
+    case "back": player.seek(player.position - 10); break;
+    case "forward": player.seek(player.position + 10); break;
+    case "restart": player.seek(0); break;
+    case "seek":
+      if (cmd.value === undefined || !Number.isFinite(cmd.value) || cmd.value < 0 || cmd.value >= duration) return "時間超出歌曲範圍。";
+      player.seek(cmd.value);
+      break;
+    case "volume":
+      if (cmd.value === undefined || !Number.isFinite(cmd.value) || cmd.value < 0 || cmd.value > 100) return "音量範圍為 0 到 100。";
+      player.setVolume(cmd.value);
+      break;
+  }
+}
 
 /** 每個伺服器一份。只有隊首與播放中的下一首可以持有整首 PCM。 */
 export class GuildSongQueue {
@@ -267,39 +311,14 @@ export class GuildSongQueue {
     this.release = undefined;
   }
 
-  // 只提供隊首播放快照。舊視窗的歌曲 ID 不得隨著換歌指向新資源。
-  activityPlayer(owner: string, channel: string, id: string, command?: PlaybackCommand) {
-    const bot = this.voice.getStatus(this.guild);
+  currentTrack(): StageTrack | undefined {
     const item = this.items[0];
-    if (!bot?.connected || bot.channelId !== channel || !item || item.channel !== channel ||
-        item.id !== id || item.owner !== owner || item.phase !== "playing" || !item.playback || !item.pcm) return;
-    if (command) {
-      const error = this.adjust(item, command);
-      if (error) return { error };
-      // 私人訊息沿用五秒更新，避免拖曳造成大量 Discord 編輯。
-    }
-    const { position, volume, paused } = item.playback;
-    return { title: item.song.title, duration: item.pcm.length / pcmBytesPerSecond, position, volume, paused };
-  }
-
-  private adjust(item: Entry, cmd: PlaybackCommand) {
-    const player = item.playback;
-    if (!player) return "還沒開始播放，請稍後再試。";
-    switch (cmd.action) {
-      case "pause": if (!player.pause()) return "目前無法暫停。"; break;
-      case "resume": if (!player.resume()) return "目前無法繼續。"; break;
-      case "back": player.seek(player.position - 10); break;
-      case "forward": player.seek(player.position + 10); break;
-      case "restart": player.seek(0); break;
-      case "seek":
-        if (cmd.value === undefined || !Number.isFinite(cmd.value) || cmd.value < 0 || cmd.value >= item.pcm!.length / pcmBytesPerSecond) return "時間超出歌曲範圍。";
-        player.seek(cmd.value);
-        break;
-      case "volume":
-        if (cmd.value === undefined || !Number.isFinite(cmd.value) || cmd.value < 0 || cmd.value > 100) return "音量範圍為 0 到 100。";
-        player.setVolume(cmd.value);
-        break;
-    }
+    if (!item || item.phase !== "playing" || !item.playback || !item.pcm) return;
+    return {
+      id: item.id, owner: item.owner, channel: item.channel, title: item.song.title,
+      videoId: "videoId" in item.song ? item.song.videoId : undefined,
+      bytes: item.pcm.length, playback: item.playback,
+    };
   }
 
   async control(owner: string, cmd: PlayerCommand): Promise<string | undefined> {
@@ -343,7 +362,8 @@ export class GuildSongQueue {
       return panel ? undefined : result;
     }
     if (action !== "refresh") {
-      const error = this.adjust(item, { action, value: cmd.value });
+      if (!item.playback || !item.pcm) return "還沒開始播放，請稍後再試。";
+      const error = adjust(item.playback, item.pcm.length / pcmBytesPerSecond, { action, value: cmd.value });
       if (error) return error;
     }
     this.publish(item);

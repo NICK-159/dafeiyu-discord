@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import type { Duplex } from "node:stream";
 import { isLoopbackHost } from "../config.js";
-import { SongActivity, playbackCommand, type ActivityPlayer, type PlayerRoom } from "./song-activity.js";
+import { subscribeStagePlayer, type ActivityPlayer } from "./song-activity.js";
 import { renderActivityHtml } from "./activity-page.js";
 import { resolveSafeAssetPath, type ActivityModelCatalog } from "./model-catalog.js";
 import type { ActivityStageHub } from "./stage-hub.js";
@@ -14,7 +14,7 @@ const SESSION_COOKIE_NAME = "dafeiyu_activity_session";
 const DEFAULT_TOKEN_TTL_MS = 30 * 60 * 1000;
 const MAX_JSON_BODY_BYTES = 16 * 1024;
 const WS_PING_INTERVAL_MS = 25_000;
-/** 播放器只送小型控制指令，限制單一 WebSocket 訊息大小。 */
+/** 前端不會主動送資料給伺服器，限制單一 WebSocket 訊息大小避免記憶體濫用。 */
 const WS_MAX_PAYLOAD_BYTES = 4096;
 /** 憑證到期與成員離開語音頻道時的關閉代碼（前端收到任何關閉都會重新走授權流程）。 */
 const WS_CLOSE_SESSION_EXPIRED = 4001;
@@ -45,7 +45,6 @@ export interface RoomSessionPayload {
   channelId: string;
   userId: string;
   exp: number;
-  songId?: string;
 }
 
 export interface DiscordOAuthResult {
@@ -72,7 +71,6 @@ export interface ActivityServerOptions {
     guildId: string,
     channelId: string,
     userId: string,
-    playerVoiceChannel?: string,
   ) => ActivityMemberAuthResult | Promise<ActivityMemberAuthResult>;
   /** 測試可注入：覆寫與 Discord OAuth2 換取 access_token 與 userId 的網路請求。 */
   exchangeOAuthCode?: (code: string) => Promise<DiscordOAuthResult>;
@@ -91,12 +89,13 @@ export interface ActivityServerOptions {
   strictVoiceCheck?: boolean;
   /**
    * 選填：以本機快取（如 guild.voiceStates.cache）確認成員是否仍在語音頻道，不應發出 REST 請求。
-   * 回傳 undefined 表示無法判斷（例如伺服器不在快取），此時一般舞台不中斷，私人播放器停止控制。
+   * 回傳 undefined 表示無法判斷（例如伺服器不在快取），此時不中斷連線。
    */
   isMemberInVoiceChannel?: (guildId: string, channelId: string, userId: string) => boolean | undefined;
   /** 測試用固定密鑰；未指定時每次啟動隨機產生 32 bytes。 */
   sessionSecret?: Buffer;
   player?: ActivityPlayer;
+  thumbnail?: (id: string) => Promise<string | undefined>;
   tokenTtlMs?: number;
   onLog?: (message: string) => void;
 }
@@ -107,9 +106,9 @@ interface WsClientLike {
   ping(): void;
   close(code?: number, reason?: string): void;
   terminate(): void;
-  on(event: "message", listener: (data: Buffer, binary: boolean) => void): void;
   on(event: "close", listener: () => void): void;
   on(event: "error", listener: () => void): void;
+  on(event: "message", listener: (data: Buffer, binary: boolean) => void): void;
   on(event: "pong", listener: () => void): void;
 }
 
@@ -256,7 +255,6 @@ export function verifyRoomSessionToken(
       channelId: parsed.channelId,
       userId: parsed.userId,
       exp: parsed.exp,
-      ...(typeof parsed.songId === "string" && parsed.songId ? { songId: parsed.songId } : {}),
     };
   } catch {
     return null;
@@ -451,7 +449,6 @@ export async function verifyDiscordOAuthAccessToken(
  * - WebSocket 推播與本機 Live2D 模型檔皆強制驗證憑證，杜絕跨服串台與外人存取
  */
 export class ActivityServer {
-  readonly songs?: SongActivity;
   private server: Server | null = null;
   private wss: WsServerLike | null = null;
   private readonly sessionSecret: Buffer;
@@ -463,9 +460,6 @@ export class ActivityServer {
   private readonly rejectionLoggedAt = new Map<string, number>();
 
   constructor(private readonly options: ActivityServerOptions) {
-    if (options.player && options.isMemberInVoiceChannel) {
-      this.songs = new SongActivity(options.player, options.isMemberInVoiceChannel);
-    }
     this.sessionSecret = options.sessionSecret ?? randomBytes(32);
     this.tokenTtlMs = Math.max(60_000, options.tokenTtlMs ?? DEFAULT_TOKEN_TTL_MS);
     this.actualPort = options.port;
@@ -524,6 +518,7 @@ export class ActivityServer {
       enabled: true,
       entryFile: catalog.modelEntryFile,
       name: catalog.modelName,
+      mouthParts: catalog.mouthParts,
       expressions: catalog.expressions.map((e) => e.name),
     };
   }
@@ -587,12 +582,12 @@ export class ActivityServer {
 
   /**
    * 由 Discord voiceStateUpdate 事件轉入：成員離開（或切換出）憑證綁定的語音頻道時立即中斷其連線。
-   * 私人播放器一律檢查。一般舞台依 ACTIVITY_STRICT_VOICE_CHECK 決定。
+   * ACTIVITY_STRICT_VOICE_CHECK=false 時不處理（憑證效期仍照常套用）。
    */
   handleMemberVoiceStateUpdate(guildId: string, userId: string, channelId: string | null): void {
+    if (!this.options.strictVoiceCheck) return;
     for (const entry of [...this.activeSockets]) {
       const { session } = entry;
-      if (!session.songId && !this.options.strictVoiceCheck) continue;
       if (session.guildId !== guildId || session.userId !== userId) continue;
       if (session.channelId === channelId) continue;
       this.log("觀眾已離開語音頻道，中斷其舞台連線");
@@ -755,7 +750,7 @@ export class ActivityServer {
         return;
       }
       const session = verifyRoomSessionToken(token, this.sessionSecret);
-      if (!session || session.songId) {
+      if (!session) {
         sendJson(res, 401, { error: "未授權存取模型資產" });
         return;
       }
@@ -804,27 +799,12 @@ export class ActivityServer {
       return;
     }
 
-    const launch = await this.songs?.match(guildId, oauth.userId, channelId, body.instanceId);
-    if (body.playerOnly === true && (!launch || body.playerSongId !== launch.room.songId)) {
-      sendJson(res, 403, { error: "這首歌的播放已結束。" });
-      return;
-    }
-    const decision = await this.options.authorizeMember(guildId, launch?.source ?? channelId, oauth.userId, launch?.room.channelId);
+    const decision = await this.options.authorizeMember(guildId, channelId, oauth.userId);
     if (!decision.allowed) {
       sendJson(res, 403, { error: decision.reason || "無權限觀看此語音房的舞台" });
       return;
     }
 
-    // 播放器憑證只綁定本人這首歌，不能訂閱舞台、讀取模型或取代舞台 Cookie。
-    if (launch) {
-      sendJson(res, 200, {
-        access_token: oauth.accessToken,
-        wsToken: signRoomSessionToken({ ...launch.room, exp: Date.now() + this.tokenTtlMs }, this.sessionSecret),
-        playerOnly: true,
-        playerSongId: launch.room.songId,
-      });
-      return;
-    }
     const wsToken = signRoomSessionToken(
       {
         guildId,
@@ -949,51 +929,6 @@ export class ActivityServer {
     res.end(data);
   }
 
-  private connectPlayer(ws: WsClientLike, room: PlayerRoom, expires: number) {
-    const send = (message: object) => {
-      if (ws.readyState !== 1) return;
-      try { ws.send(JSON.stringify(message)); } catch { ws.terminate(); }
-    };
-    const maxCommandsPerSecond = 12;
-    let resetAt = 0;
-    let count = 0;
-    let ended = false;
-    const sync = (raw?: string) => {
-      if (ended || ws.readyState !== 1 || Date.now() >= expires) return;
-      if (raw !== undefined) {
-        const now = Date.now();
-        if (now >= resetAt) {
-          resetAt = now + 1000;
-          count = 0;
-        }
-        if (++count === maxCommandsPerSecond + 1) return send({ type: "player_error", error: "操作太頻繁，請稍候再試。" });
-        if (count > maxCommandsPerSecond) return;
-      }
-      const command = raw === undefined ? undefined : playbackCommand(raw);
-      if (raw !== undefined && !command) return send({ type: "player_error", error: "無效的播放操作。" });
-      let state;
-      try {
-        state = this.songs?.state(room, command);
-      } catch {
-        return send({ type: "player_error", error: "無法同步播放狀態，請稍後再試。" });
-      }
-      if (!state) {
-        ended = true;
-        clearInterval(timer);
-        send({ type: "player_end" });
-      } else if (state.error) {
-        send({ type: "player_error", error: state.error });
-      } else {
-        send({ type: "player", ...state });
-      }
-    };
-    const timer = setInterval(sync, 1000);
-    timer.unref();
-    ws.on("message", (data, binary) => { if (!binary) sync(data.toString("utf8")); });
-    sync();
-    return () => { ended = true; clearInterval(timer); };
-  }
-
   private handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     if (!this.wss) {
       socket.destroy();
@@ -1034,20 +969,22 @@ export class ActivityServer {
         expiryTimer: null,
         unsubscribe: () => undefined,
       };
-      entry.unsubscribe = session.songId
-        ? this.connectPlayer(ws, { ...session, songId: session.songId }, session.exp)
-        : this.options.hub.subscribe(
-            session.guildId,
-            (message) => {
-              if (ws.readyState !== 1) return;
-              try {
-                ws.send(JSON.stringify(message));
-              } catch {
-                // 略過已關閉連線
-              }
-            },
-            session.channelId,
-          );
+      const send = (message: object) => {
+        if (ws.readyState !== 1) return;
+        try { ws.send(JSON.stringify(message)); } catch { /* 連線已關閉 */ }
+      };
+      const unsubscribeStage = this.options.hub.subscribe(session.guildId, send, session.channelId);
+      const { player, isMemberInVoiceChannel } = this.options;
+      // 沿用同一條已驗證的舞台連線，個人控制權不經共用舞台廣播。
+      if (player && isMemberInVoiceChannel && !session.guildId.startsWith(DEV_GUILD_PREFIX)) {
+        const songs = subscribeStagePlayer(session, player, isMemberInVoiceChannel, send, this.options.thumbnail);
+        ws.on("message", (data, binary) => {
+          if (!binary && ws.readyState === 1) songs.command(data.toString("utf8"));
+        });
+        entry.unsubscribe = () => { songs.stop(); unsubscribeStage(); };
+      } else {
+        entry.unsubscribe = unsubscribeStage;
+      }
       this.activeSockets.add(entry);
       // 憑證只在連線時驗證一次，因此依 exp 排程到期即中斷；前端斷線後會重新授權取得新憑證
       entry.expiryTimer = setTimeout(() => {

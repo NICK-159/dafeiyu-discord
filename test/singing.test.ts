@@ -6,7 +6,7 @@ import { GiantRvcRenderer, parseSearchResult, type SongRenderer } from "../src/v
 
 const song = { title: "ブレインロット", file: "test.wav" };
 
-function setup(renderer?: SongRenderer, wakeWords = ["大肥魚"]) {
+function setup(renderer?: SongRenderer, wakeWords = ["大肥魚"], stage = false) {
   const played: Buffer[] = [];
   const lookups: string[] = [];
   let now = 1000;
@@ -22,7 +22,7 @@ function setup(renderer?: SongRenderer, wakeWords = ["大肥魚"]) {
     },
   };
   const pipeline = new VoiceChatPipeline({
-    voice, wakeWords, now: () => now, onLog() {},
+    voice, wakeWords, stagePlayerEnabled: stage, now: () => now, onLog() {},
     asr: { name: "mock", async transcribe() { return ""; } },
     tts: { name: "mock", speechLangTags: true, defaultVoice: "mock", async synthesizeToPcm48k(text) { return Buffer.from(text); } },
     replier: { async reply() { return "一般回覆。"; }, resetChannel() {} },
@@ -37,7 +37,7 @@ function setup(renderer?: SongRenderer, wakeWords = ["大肥魚"]) {
       liveTranscript: Promise.resolve(text), pcm48kStereo: Buffer.alloc(0),
       durationMs: 600, startedAt: now - 600, endedAt: now });
   }
-  return { speak, played, lookups, pipeline, renders: () => renders, expire: () => { now += 91000; } };
+  return { speak, played, lookups, pipeline, voice, renders: () => renders, expire: () => { now += 91000; } };
 }
 
 test("點歌先問歌名，確認限定在原頻道的本人，單字確認只生效一次", async () => {
@@ -151,4 +151,39 @@ test("語音點歌也會說明影片無法觀看的原因", async () => {
   await s.speak("大肥魚，點歌 某首新歌");
   assert.match(String(s.played[0]), /私人影片/);
   assert.doesNotMatch(String(s.played[0]), /PRIVATE_DATA/);
+});
+
+test("語音點歌僅在正式唱歌時顯示舞台控制，點歌者離開後結束暫停中的歌曲並收起", async () => {
+  const s = setup({
+    local: () => song, async find() { return song; }, async render() { return Buffer.alloc(192000 * 6); },
+  }, [], true);
+  const act = s.pipeline.activityPlayer.bind(s.pipeline);
+  s.voice.getStatus = () => ({ guildId: "g", channelId: "c", channelName: "房", connected: true,
+    listening: false, playing: false, daveEnabled: true });
+  const started = Promise.withResolvers<void>();
+  const playback = {
+    position: 1, paused: false, volume: 100,
+    pause() { this.paused = true; return true; }, resume() { this.paused = false; return true; },
+    seek(value: number) { this.position = value; }, setVolume(value: number) { this.volume = value; },
+  };
+  s.voice.playPcmAndWait = async (_guild, _pcm, signal, attach) => {
+    if (!attach) return true;
+    attach(playback);
+    started.resolve();
+    return new Promise(resolve => signal!.addEventListener("abort", () => resolve(false), { once: true }));
+  };
+  await s.speak("點歌，ブレインロット");
+  assert.equal(act("g", "u", "c"), undefined);
+  const songTask = s.speak("確認");
+  await started.promise;
+  const track = act("g", "u", "c");
+  assert.ok(track?.canControl && track.songId);
+  assert.equal(track.duration, 6);
+  const pause = { action: "pause", songId: track.songId } as const;
+  assert.ok(act("g", "v", "c", pause)?.error);
+  assert.equal(playback.paused, false);
+  assert.ok(act("g", "u", "c", pause)?.paused);
+  s.pipeline.songMemberLeft("g", "u", "c");
+  await songTask;
+  assert.equal(act("g", "u", "c"), undefined);
 });

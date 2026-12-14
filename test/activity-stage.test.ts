@@ -13,6 +13,7 @@ import {
   verifyRoomSessionToken,
   verifyDiscordOAuthAccessToken,
 } from "../src/activity/activity-server.js";
+import { microphoneScript } from "../src/activity/stage-microphone.js";
 import { renderActivityHtml } from "../src/activity/activity-page.js";
 import {
   loadActivityModelCatalog,
@@ -194,6 +195,7 @@ function makeTempModelDir(): string {
       Version: 3,
       FileReferences: {
         Moc: "dafeiyu.moc3",
+        DisplayInfo: "dafeiyu.cdi3.json",
         Textures: ["texture_00.png"],
         Expressions: [
           { Name: "臉紅", File: "expressions/blush.exp3.json" },
@@ -203,6 +205,9 @@ function makeTempModelDir(): string {
     }),
     "utf8",
   );
+  writeFileSync(path.join(dir, "dafeiyu.cdi3.json"), JSON.stringify({
+    Parts: [{ Id: "PartTest", Name: "嘴线" }, { Id: "PartEye", Name: "眼睛" }],
+  }));
   writeFileSync(path.join(dir, "dafeiyu.moc3"), Buffer.from("mock-moc3"));
   writeFileSync(
     path.join(dir, "expressions", "blush.exp3.json"),
@@ -221,6 +226,67 @@ function makeTempModelDir(): string {
   );
   return dir;
 }
+
+test("立麥依嘴部定位，半身全身切換後重新定位，暫停熄燈，收起後嘴型不會喚醒立麥", () => {
+  const layer = { classList: new Set<string>() };
+  const stand = { style: { transform: "" } };
+  const light = { style: { opacity: "" } };
+  const nodes = new Map<string, unknown>([
+    ["stage-mic", { classList: { add: (k: string) => layer.classList.add(k), remove: (k: string) => layer.classList.delete(k) } }],
+    ["mic-stand", stand], ["mic-light", light],
+  ]);
+  let moves = 0;
+  const model = {
+    internalModel: {
+      originalHeight: 1200,
+      coreModel: { _model: {
+        parts: { ids: ["Head", "Lip"] },
+        drawables: { count: 3, parentPartIndices: [0, 1, 1], opacities: [1, 0, 1] },
+      } },
+      getDrawableBounds(index: number) {
+        assert.equal(index, 2);
+        return { x: 10, y: 20, width: 20, height: 4 };
+      },
+      localTransform: { apply: (point: unknown) => point },
+    },
+    toGlobal(point: { x: number; y: number }) {
+      moves++;
+      return { x: 100 + point.x, y: 50 + point.y };
+    },
+  };
+  const context = {
+    document: { getElementById: (key: string) => nodes.get(key) },
+    window: { innerWidth: 600, addEventListener() {}, PIXI: { Point: class { constructor(public x: number, public y: number) {} } } },
+    stageState: { live2dModel: model, mouthParts: ["Lip"] },
+    baseModelX: 300, baseModelY: 360, baseModelScale: 1,
+  };
+  const mic = runInNewContext(microphoneScript + "; createMicrophone()", context);
+  mic.light(1);
+  assert.equal(layer.classList.size, 0);
+  mic.show(false);
+  assert.ok(layer.classList.has("raised"));
+  const initial = stand.style.transform;
+  assert.equal(moves, 1);
+  mic.show(false);
+  assert.equal(moves, 1, "進度更新時支架不追著頭部左右晃");
+  mic.light(1);
+  assert.equal(light.style.opacity, "1");
+  mic.show(true);
+  mic.light(1);
+  assert.equal(light.style.opacity, "0");
+  assert.ok(layer.classList.has("raised"));
+  context.baseModelScale = 0.5;
+  mic.place();
+  assert.notEqual(stand.style.transform, initial);
+  assert.equal(moves, 2);
+  context.stageState.mouthParts = [];
+  mic.place();
+  assert.doesNotMatch(stand.style.transform, /NaN|undefined/);
+  assert.equal(moves, 2);
+  mic.hide();
+  mic.light(1);
+  assert.equal(layer.classList.size, 0);
+});
 
 test("loadActivityModelCatalog 掃描 .model3.json 與 .exp3.json、支援繁簡對應與排除清單", () => {
   const dir = makeTempModelDir();
@@ -403,6 +469,7 @@ test("ActivityServer 驗證 OAuth2、保護模型資產並透過 WebSocket 依�
     assert.ok(authA.wsToken);
     assert.equal(authA.model.enabled, true);
     assert.equal(authA.model.entryFile, "dafeiyu.model3.json");
+    assert.deepEqual(authA.model.mouthParts, ["PartTest"]);
 
     const modelRes = await fetch(`${base}/assets/model/dafeiyu.model3.json?token=${encodeURIComponent(authA.wsToken)}`);
     assert.equal(modelRes.status, 200);
