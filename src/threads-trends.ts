@@ -30,11 +30,11 @@ export function topicNames(data: unknown): string[] {
 
 function restore(rows: Topic[], scoped: boolean) {
   const restored: Topic[] = [];
-  for (const item of rows.slice(0, 6)) {
-    if (!item?.source || (scoped ? item.source !== "interest" : !["feed", "explore", "trend"].includes(item.source))) continue;
+  for (const item of rows.slice(0, scoped ? 7 : 6)) {
+    if (!item?.source || (scoped ? !["interest", "share"].includes(item.source) : !["feed", "explore", "trend"].includes(item.source))) continue;
     const topic = topicNames([item])[0];
     const summary = safeSummary(item.summary);
-    if (topic && summary) restored.push({ topic, summary, permalink: item.permalink, source: item.source, fun: item.fun === true || undefined });
+    if (topic && summary) restored.push({ topic, summary, key: item.key, permalink: item.permalink, source: item.source, fun: item.fun === true || undefined });
   }
   return restored;
 }
@@ -154,6 +154,10 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
       let names: string[] = [];
       let busy = false;
       const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(5 * minute)]);
+      // 讀取封存與查詢熱門榜並行，不等公開搜尋才開始補讀。
+      const profiles = options.profiles?.(signal);
+      // 在等待熱門榜期間先接住拒絕，原始 Promise 仍交給摘要流程記錄成功或失敗。
+      void profiles?.catch(() => undefined);
       try {
         const result = await readerRows(reader, "trending", signal, options.request);
         busy = result.busy;
@@ -166,7 +170,7 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
       const seen = new Set(seenRows.all(cutoff).map(row => String(row.key)));
       let repeated = false;
       const topics = await digestTopics(names, expires > now ? previous : [], reader,
-        { ...options, seen, onRepeat: () => { repeated = true; } }, signal, trace);
+        { ...options, profiles: profiles ? () => profiles : undefined, seen, onRepeat: () => { repeated = true; } }, signal, trace);
       signal.throwIfAborted();
       const finished = Date.now();
       const stories = topics.filter(p => p.fun).length;
@@ -204,7 +208,7 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
         const next = nextTime(due);
         if (personal) {
           const total = (source: Topic["source"]) => topics.filter(p => p.source === source).length;
-          log("[threads] 近期見聞已更新｜群組興趣 " + total("interest") + "｜首頁 " + total("feed") +
+          log("[threads] 近期見聞已更新｜分享延伸 " + total("share") + "｜群組興趣 " + total("interest") + "｜首頁 " + total("feed") +
             "｜探索 " + total("explore") + "｜熱門 " + total("trend") + "｜下次預計 " + next + "（台北時間）");
         } else log("[threads] 熱門話題已更新｜摘要 " + count + "/" + names.length + "｜推薦趣事 " + stories + " 篇｜下次預計 " + next + "（台北時間）");
         schedule(delay);
@@ -232,6 +236,15 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
       } catch { /* 個別快取損壞時仍可用公開見聞。 */ }
     }
   }
+  function publicFor(local: Topic[]) {
+    if (!local.some(p => p.source === "share")) return previous;
+    const used = new Set(local.map(p => p.key));
+    const ids = new Set(local.map(p => p.permalink));
+    const pool = previous.filter(p => !ids.has(p.permalink) && !(p.key && used.has(p.key)));
+    const first = [...pool.filter(p => p.source === "feed").slice(0, 2),
+      ...pool.filter(p => p.source === "explore").slice(0, 1), ...pool.filter(p => p.source === "trend")];
+    return [...first, ...pool.filter(p => !first.includes(p))].slice(0, 10 - local.length);
+  }
   void tick();
   return {
     report(guild: string) {
@@ -250,8 +263,11 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
           lines.push("• " + link + "　" + summary.slice(0, 64).join("") + (summary.length > 64 ? "…" : ""));
         }
       }
-      if (local) section("這個伺服器的興趣", local.topics, local.fetched);
-      if (now < expires) section("公開見聞", previous, expires - ttl);
+      if (local) {
+        section("群友分享延伸", local.topics.filter(p => p.source === "share"), local.fetched);
+        section("這個伺服器的興趣", local.topics.filter(p => p.source !== "share"), local.fetched);
+      }
+      if (now < expires) section("公開見聞", publicFor(local?.topics ?? []), expires - ttl);
       if (lines.length === 1) lines.push(owned ? "還在看第一批，等一下再來找我～" : "目前沒有兩小時內的見聞。");
       while (lines.join("\n").length > 1970) lines.pop();
       return lines.join("\n");
@@ -259,7 +275,7 @@ function scheduleTrends(db: ReturnType<typeof openDatabase>, reader: ReaderConfi
     prompt(budget = 2500, guild?: string) {
       const now = Date.now();
       const local = guild && scoped(guild, now);
-      if (local) return trendPrompt([...local.topics, ...(now < expires ? previous : [])], budget);
+      if (local) return trendPrompt([...local.topics, ...(now < expires ? publicFor(local.topics) : [])], budget);
       return now < expires ? (budget >= 2500 ? snapshot : trendPrompt(previous, budget)) : undefined;
     },
     close() {

@@ -343,3 +343,43 @@ test("按記憶頻道與存取權讀封存，補最近反應和 Threads 預覽�
   assert.equal(groups.size, 1);
   assert.deepEqual(groups.get("a")?.map(r => r.query), ["電腦硬體", "動漫"]);
 });
+
+test("有分享時先找作品延伸，排除原貼文並只供對應伺服器使用", async t => {
+  const queries: string[] = [];
+  const posts = new Map<string, string>();
+  const { start, advance } = setup(t, async url => {
+    const { pathname, searchParams } = new URL(String(url));
+    if (pathname.endsWith("/trending")) return response("公開新聞");
+    if (pathname.endsWith("/discover") || pathname.endsWith("/search")) {
+      const word = searchParams.get("q") ?? "首頁";
+      queries.push(word);
+      return Response.json({ data: Array.from({length: 6}, (_,i) => {
+        const id = queries.length + "_" + i;
+        posts.set(id, word + "文章編號" + i);
+        return { id, username: "test" };
+      }) });
+    }
+    const id = pathname.split("/")[3]!;
+    return Response.json({data:[{ id, level:"post", text: posts.get(id) }]});
+  });
+  const job = start(false, {
+    persona: "喜歡有趣的故事",
+    profiles: async () => new Map([["A", [
+      {query:"遊戲",weight:10}, {query:"超時空輝耀姬",weight:3,shared:true, originals:new Set(["1_0"])},
+    ]]]),
+    client: { async complete(messages) {
+      return JSON.stringify(JSON.parse(String(messages[1]?.content)).map((r: {index:number;text:string}) => ({index:r.index,summary:r.text})));
+    } },
+  });
+  await advance(0);
+  assert.equal(queries[0],"超時空輝耀姬");
+  const prompt = job.prompt(2500,"A")!;
+  assert.doesNotMatch(prompt,/超時空輝耀姬文章編號0/);
+  assert.equal(prompt.match(/超時空輝耀姬文章/g)?.length,4);
+  assert.equal(prompt.match(/遊戲文章/g)?.length,2);
+  assert.equal(prompt.match(/首頁文章/g)?.length,2);
+  assert.equal(prompt.split("・").length-1,10);
+  assert.match(job.report("A"), /群友分享延伸/);
+  assert.doesNotMatch(job.report("B"), /超時空輝耀姬|遊戲/);
+  assert.doesNotMatch(job.prompt()!,/超時空輝耀姬/);
+});

@@ -4,7 +4,7 @@ import type { ChatCompleter } from "./core/llm.js";
 import { estimateTokens, truncateToTokens } from "./core/text.js";
 import type { ReaderConfig } from "./tools/threads-reader.js";
 
-export type Topic = { permalink?: string; source?: "interest" | "feed" | "explore" | "trend"; guild?: string; key?: string; topic: string; summary?: string; fingerprint?: string; fun?: true };
+export type Topic = { permalink?: string; source?: "share" | "interest" | "feed" | "explore" | "trend"; guild?: string; key?: string; topic: string; summary?: string; fingerprint?: string; fun?: true };
 type Evidence = { author: string; id: string; text: string; media?: string; replies: string[] };
 type Stats = { status: "success" | "failed" | "partial" | "cached" | "busy" | "cancelled"; count: number; comments?: number; stories?: number };
 export type TrendSpan = {
@@ -223,7 +223,9 @@ async function recommendations(names: string[], reader: ReaderConfig, options: D
     const scope = guild ?? "";
     const keys = (p: Evidence) => [hash(p.id), hash(p.text.replace(/[\p{P}\s]/gu, "").toLowerCase())];
     const unique = new Set<string>();
+    const originals = guild ? profiles?.get(guild)?.find(item => item.shared)?.originals : undefined;
     const pool = posts.filter(post => {
+      if (originals?.has(post.id)) return false;
       const ids = keys(post);
       if (ids.some(key => options.seen?.has(key) || options.seen?.has(scope + key))) {
         options.onRepeat?.();
@@ -274,18 +276,31 @@ async function recommendations(names: string[], reader: ReaderConfig, options: D
       stage?.end({ status: "success", count: 1 }, { summary });
     }
   }
-  // 共用的六個名額先選，同一輪同一查詢只讀一次。伺服器之間不共用選取紀錄。
+  // 分享優先。半數輪次多留一格給群聊，另一半給熱門，平均每十篇有 2.5 篇群聊及 0.5 篇熱門。
+  const chatSlots = new Map<string, number>();
+  for (const [guild, list] of profiles ?? []) {
+    const shares = list.filter(item => item.shared);
+    if (!shares.length || !available()) continue;
+    const first = shares[0]!;
+    const second = shares[1];
+    await select("share", first.query, second ? 2 : 4, guild);
+    if (second) await select("share", second.query, 2, guild);
+    chatSlots.set(guild, random() < 0.5 ? 3 : 2);
+  }
+  // 共用候選不得受任一伺服器的分享影響。
   await select("feed", undefined, 3);
   await select("explore", sample(exploration)!, 2);
   if (names.length) await select("trend", sample(names)!, 1);
-  for (const [guild, list] of profiles ?? []) {
+  for (const [guild, all] of profiles ?? []) {
+    const list = all.filter(item => !item.shared && !all.some(s => s.shared && s.query === item.query));
     if (!list.length || !available()) continue;
+    const quota = chatSlots.get(guild) ?? 4;
     const first = list[0]!;
     const rest = list.slice(1, 6);
     let point = random() * rest.reduce((sum, item) => sum + item.weight, 0);
     const second = rest.find(item => (point -= item.weight) <= 0);
-    await select("interest", first.query, second ? 2 : 4, guild);
-    if (second) await select("interest", second.query, 2, guild);
+    await select("interest", first.query, second ? Math.ceil(quota / 2) : quota, guild);
+    if (second) await select("interest", second.query, Math.floor(quota / 2), guild);
   }
   return result;
 }

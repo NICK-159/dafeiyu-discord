@@ -1,7 +1,7 @@
 import type { Client } from "discord.js";
 import type { DatabaseSync } from "node:sqlite";
 
-// Discord 資料只在本機計分。可向外搜尋的詞彙限於這份公開字典。
+// 日常聊天僅用這份字典在本機計分。分享延伸詞彙另從公開 Threads 貼文提取。
 const categories: [string, RegExp][] = [
   ["生成式AI", /\b(?:AI|LLM|GPT|Claude|Gemini|DeepSeek|Codex|ChatGPT|OpenAI)\b|人工智慧|大語言模型|生成式/i],
   ["動漫", /動漫|動畫|漫畫|二次元|新番|輝耀姬|咒術迴戰|cosplay/i],
@@ -24,9 +24,9 @@ const categories: [string, RegExp][] = [
   ["台灣時事", /立法院|選舉|總統|政策|政治/],
 ];
 
-export type Interest = { query: string; weight: number };
+export type Interest = { query: string; weight: number; shared?: boolean; originals?: ReadonlySet<string> };
 export type Profiles = Map<string, Interest[]>;
-type Sample = { id: string; author: string; at: number; text: string; parent?: string; reactions?: number };
+export type Sample = { mentioned?: boolean; id: string; author: string; at: number; text: string; parent?: string; reactions?: number };
 const day = 86400000;
 
 export function rankInterests(messages: Sample[], now: number): Interest[] {
@@ -58,7 +58,8 @@ export function rankInterests(messages: Sample[], now: number): Interest[] {
   })).filter(item => item.weight >= 0.5).sort((a, b) => b.weight - a.weight);
 }
 
-export async function guildInterests(client: Client<true>, db: DatabaseSync, channels: ReadonlySet<string>, signal: AbortSignal) {
+export async function guildInterests(client: Client<true>, db: DatabaseSync, channels: ReadonlySet<string>, signal: AbortSignal,
+  shares?: import("./threads-shares.js").ShareLearning) {
   const groups = new Map<string, Sample[]>();
   const recent = db.prepare("SELECT message_id id, author_id author, created_at atTime, content, reply_to_id parent " +
     "FROM channel_messages WHERE channel_id=? AND created_at>=? AND author_id<>? ORDER BY created_at DESC LIMIT 600");
@@ -78,7 +79,7 @@ export async function guildInterests(client: Client<true>, db: DatabaseSync, cha
     for (const m of page?.values() ?? []) {
       if (m.author.bot || m.system || m.webhookId) continue;
       const embeds = m.embeds.filter(e => /^https?:\/\/(?:www\.)?threads\.(com|net)\//i.test(e.url ?? ""));
-      messages.set(m.id, { id: m.id, author: m.author.id, at: m.createdTimestamp, parent: m.reference?.messageId,
+      messages.set(m.id, { id: m.id, author: m.author.id, at: m.createdTimestamp, parent: m.reference?.messageId, mentioned: m.mentions?.users.has(client.user.id),
         text: [m.content, ...embeds.map(e => e.description)].join(" "),
         reactions: m.reactions.cache.reduce((sum, r) => sum + Math.max(0, r.count - Number(r.me)), 0) });
     }
@@ -86,5 +87,11 @@ export async function guildInterests(client: Client<true>, db: DatabaseSync, cha
     group.push(...messages.values());
     groups.set(channel.guildId, group);
   }
-  return new Map([...groups].map(([guild, messages]) => [guild, rankInterests(messages, now)]));
+  const profiles: Profiles = new Map();
+  for (const [guild, messages] of groups) {
+    signal.throwIfAborted();
+    const learned = await shares?.profile(guild, messages, signal).catch(() => []);
+    profiles.set(guild, [...(learned ?? []), ...rankInterests(messages, now)]);
+  }
+  return profiles;
 }

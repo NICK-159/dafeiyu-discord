@@ -999,6 +999,7 @@ export interface DiscordBotOptions {
   recentTextBridge?: RecentGuildTextBridge | null;
   /** 活人感互動設定與狀態追蹤器（選填）。 */
   liveness?: LivenessConfig;
+  observeThreads?: (guild: string, text: string) => void;
   threadsReport?: (guild: string) => string;
   livenessTracker?: LivenessTracker | null;
   diaryStore?: ChannelDiaryStore | null;
@@ -1314,6 +1315,10 @@ async function handleMessage(
         console.warn("[discord] 寫入頻道歷史失敗：", error instanceof Error ? error.message : error);
       }
     }
+  }
+
+  if (isMemoryChannel && message.guildId && !message.author.bot && !message.system && message.webhookId === null) {
+    options.observeThreads?.(message.guildId, message.content);
   }
 
   const mentionsBot =

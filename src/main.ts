@@ -593,10 +593,19 @@ async function main(): Promise<void> {
           ...createAuxiliaryLlmConfig(config.llm), temperature: 0, maxOutputTokens: 650, timeoutMs: 20000,
         }, pool.fetchImpl, usageLogger("表情辨識")) : undefined,
       }) : undefined;
+  const shareLearning = archiveStore && tools && config.tools.reader && discordConfig.memoryChannels.size &&
+    !/^(0|false|off|no)$/i.test(process.env.THREADS_TRENDS_ENABLED?.trim() ?? "")
+    ? new (await import("./threads-shares.js")).ShareLearning({
+        db, tools, idle: () => engine.isIdle(), log: line => console.log(line),
+        client: new ChatCompletionsClient({
+          ...createAuxiliaryLlmConfig(config.llm), temperature: 0, maxOutputTokens: 250, timeoutMs: 20000,
+        }, pool.fetchImpl, usageLogger("分享分析")),
+      }) : undefined;
   let client: Awaited<ReturnType<typeof startDiscordBot>>;
   try {
     client = await startDiscordBot({
       emojiCatalog,
+      observeThreads: shareLearning?.observe.bind(shareLearning),
       ...(config.tools.reader && !/^(0|false|off|no)$/i.test(process.env.THREADS_TRENDS_ENABLED?.trim() ?? "") ? {
         threadsReport: (guild: string) => trends?.report(guild) ?? "Threads 見聞尚未就緒。",
       } : {}),
@@ -652,7 +661,7 @@ async function main(): Promise<void> {
           idle: () => engine.isIdle(),
           trace: botRuntime?.traceTrends,
           persona,
-          profiles: archiveStore ? signal => guildInterests(ready, db, discordConfig.memoryChannels, signal) : undefined,
+          profiles: archiveStore ? signal => guildInterests(ready, db, discordConfig.memoryChannels, signal, shareLearning) : undefined,
           describe: config.vision.enabled ? describeFrames(config.llm) : undefined,
           inputBudget: Math.min(3600, config.llm.contextTokens - 1000),
           client: new ChatCompletionsClient({
@@ -672,6 +681,7 @@ async function main(): Promise<void> {
     void ttsProvider?.close?.();
     autoMemory?.stop();
     trends?.close();
+    shareLearning?.close();
     emojiCatalog?.close();
     db?.close();
     throw error;
@@ -684,6 +694,7 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     trends?.close();
+    shareLearning?.close();
     emojiCatalog?.close();
     console.log(`[main] 收到 ${signal}，正在關閉…`);
     void overlay?.close();
