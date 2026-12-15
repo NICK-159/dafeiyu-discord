@@ -14,6 +14,34 @@ import torch
 RATE = 48000
 
 
+class _TiledFeedForward(torch.nn.Sequential):
+    """只分批計算彼此獨立的特徵列，不切時間或頻率注意力的上下文。"""
+
+    def forward(self, x):
+        # 雙段批次的中間層約 776 MiB。較小的批次沿用原始路徑。
+        expanded = x.numel() // x.shape[-1] * self[1].out_features
+        if self.training or expanded * x.element_size() <= 512 * 1024 ** 2:
+            return super().forward(x)
+        rows = x.reshape(-1, x.shape[-1])
+        forward = super().forward
+        return torch.cat([forward(part) for part in rows.chunk(4)]).view_as(x)
+
+
+def _tile_feed_forward(net):
+    # 僅處理已知的逐列前饋層，其他模型結構保留原實作及權重。
+    nn = torch.nn
+    for layer in list(net.modules()):
+        if type(layer).__name__ != "FeedForward":
+            continue
+        seq = getattr(layer, "net", None)
+        if (type(seq) is nn.Sequential and len(seq) == 6
+                and type(seq[0]).__name__ == "RMSNorm"
+                and tuple(type(op) for op in list(seq)[1:]) ==
+                (nn.Linear, nn.GELU, nn.Dropout, nn.Linear, nn.Dropout)
+                and seq[1].in_features == seq[4].out_features):
+            layer.net = _TiledFeedForward(*seq).eval()
+
+
 def load_giant(cfg):
     sys.path[:0] = cfg["giantImports"]
     import yaml
@@ -28,6 +56,7 @@ def load_giant(cfg):
     torch.backends.cuda.matmul.allow_tf32 = True
     net = BSRoformer(**opts)
     net.load_state_dict(torch.load(cfg["giantWeights"], weights_only=True, map_location="cpu"))
+    _tile_feed_forward(net)
     net.eval().cuda()
     chunk = params["audio"]["chunk_size"]
     step = chunk // params["inference"]["num_overlap"]
@@ -171,6 +200,8 @@ def load_rvc(cfg):
 
 
 def convert(cfg, job, vc, model):
+    from concurrent.futures import ThreadPoolExecutor
+
     import soxr
     from scipy.ndimage import gaussian_filter1d
 
@@ -185,30 +216,43 @@ def convert(cfg, job, vc, model):
     def stem(name):
         return sf.read(job / (name + ".wav"), dtype="float32")[0]
 
+    def mix_gain(source, gate):
+        # 這些量只取自原分軌。逐軌讀取，背景工作只回傳每 10 ms 的增益與參考音量。
+        lead = rms(fit(stem("lead")), 480)
+        backing = rms(fit(stem("backing")), 480)
+        rel = 20 * np.log10((backing + 1e-7) / (np.percentile(lead, 90) + 1e-7))
+        support = gaussian_filter1d(np.clip((rel + 31) / 10, 0, 1), 3)
+        source = fit(source)
+        ref = max(1e-7, np.std(source.mean(1)))
+        mask = gaussian_filter1d(np.clip((rms(source, 480) / (.012 * ref) - .5) / 1.5, 0, 1), 1.5)
+        return ref, np.maximum(gate[:len(support)], support) * mask
+
     vocals, music = stem("vocals"), stem("music")
-    with torch.no_grad():
+    with ThreadPoolExecutor(max_workers=1) as cpu, torch.no_grad():
         print("DFY:activity", flush=True)
         gate = activity(model, vocals, music)
+        # 人聲活動偵測已完成，先歸還閒置的暫存區，避免與換聲峰值疊加。
+        # 常駐的模型、權重和仍在使用的張量不受影響。
+        if torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
         torch.manual_seed(42)
         np.random.seed(42)
         random.seed(42)
         print("DFY:convert", flush=True)
+        levels = cpu.submit(mix_gain, vocals, gate)
+        del vocals
         _, (sr, samples) = vc.vc_single(0, str(job / "vocals.wav"), 0, "rmvpe", cfg["rvcIndex"], .35, 0, .25, .33)
-    if samples is None or abs(len(samples) / sr - n / RATE) > .15:
-        raise ValueError("RVC conversion failed")
-    print("DFY:mix", flush=True)
+        if samples is None or abs(len(samples) / sr - n / RATE) > .15:
+            raise ValueError("RVC conversion failed")
+        print("DFY:mix", flush=True)
+        ref, gain = levels.result()
     y = fit(samples.astype("f") / 32768, sr)
     # 保護側聲道和聲。合成後只混入 Giant 伴奏，避免原唱疊回。
-    lead = rms(fit(stem("lead")), 480)
-    backing = rms(fit(stem("backing")), 480)
-    rel = 20 * np.log10((backing + 1e-7) / (np.percentile(lead, 90) + 1e-7))
-    support = gaussian_filter1d(np.clip((rel + 31) / 10, 0, 1), 3)
-    vocals = fit(vocals)
-    ref = max(1e-7, np.std(vocals.mean(1)))
-    mask = gaussian_filter1d(np.clip((rms(vocals, 480) / (.012 * ref) - .5) / 1.5, 0, 1), 1.5)
-    del vocals
-    gain = np.maximum(gate[:len(support)], support) * mask
-    y *= np.interp(np.arange(n) / 480, np.arange(len(gain)), gain).astype("f")
+    # 以全曲樣本位置分段插值，避免同時建立多份整首長度的 double 陣列。
+    positions = np.arange(len(gain))
+    for start in range(0, n, RATE * 10):
+        stop = min(start + RATE * 10, n)
+        y[start:stop] *= np.interp(np.arange(start, stop) / 480, positions, gain).astype("f")
     y *= min(10., ref / max(1e-7, np.std(y)))
     mix = fit(music) * .75 + .85 * y[:, None]
     fade = np.linspace(0, 1, 1200, dtype="f")[:, None]
