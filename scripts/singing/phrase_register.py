@@ -56,3 +56,53 @@ def extend_low_phrases(raw, raised):
         elif median > 215:
             _ease_pickup(result[curr[0]:curr[-1] + 1])
     return result
+
+
+def recover_short_dips(f0, primary):
+    """只採用有主唱佐證的短暫下墜。極低音可能連主唱也跟錯八度。"""
+    if f0.shape != primary.shape:
+        raise ValueError("unaligned primary pitch")
+    candidate = repair_octave_blips(f0)
+    raised = candidate > f0
+    agrees = (primary > 0) & (np.abs(12 * np.log2((candidate + .01) / (primary + .01))) < 1.5)
+    supported = raised & ((f0 < 130) | agrees)
+    # 每次下墜都要整段通過，保留只有部分幀符合的滑音與原有高音。
+    edges = np.flatnonzero(np.diff(np.r_[False, candidate != f0, False]))
+    for start, stop in edges.reshape(-1, 2):
+        if not supported[start:stop].all():
+            candidate[start:stop] = f0[start:stop]
+    return candidate
+
+
+def repair_octave_blips(f0):
+    """只修正有聲段內 10～50 ms 的八度誤判，保留轉音和無聲幀。"""
+    result = f0.copy()
+    edges = np.flatnonzero(np.diff(np.r_[False, f0 > 0, False]))
+    for start, stop in edges.reshape(-1, 2):
+        # 兩側各需兩幀作為穩定的音高參考，不能跨越子音或換氣。
+        pitch = 12 * np.log2(f0[start:stop].astype(float))
+        i = 2
+        while i + 2 < len(pitch):
+            if abs(pitch[i] - pitch[i - 1]) <= 8 or abs(pitch[i - 1] - pitch[i - 2]) > 1.8:
+                i += 1
+                continue
+            for j in range(i + 1, min(i + 6, len(pitch) - 1)):
+                if abs(pitch[j - 1] - pitch[j]) < 8 or abs(pitch[j + 1] - pitch[j]) > 1.8:
+                    continue
+                if abs(pitch[j] - pitch[i - 1]) > min(5.5, 1.7 * (j - i + 1)):
+                    continue
+                # 連線只用於判別八度。中間正確的幀保留，誤判幀只乘二或除二。
+                guide = np.linspace(pitch[i - 1], pitch[j], j - i + 2)[1:-1]
+                delta = pitch[i:j] - guide
+                octaves = np.rint(delta / 12)
+                if not octaves[0] or not octaves[-1] or np.any(np.abs(octaves) > 1):
+                    continue
+                if np.any(np.abs(delta - 12 * octaves) > 1.5):
+                    continue
+                section = slice(start + i, start + j)
+                result[section] = result[section] * np.exp2(-octaves)
+                pitch[i:j] -= 12 * octaves
+                i = j
+                break
+            i += 1
+    return result

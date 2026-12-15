@@ -5,9 +5,9 @@ import unittest
 import numpy as np
 
 if __package__:
-    from .phrase_register import extend_low_phrases
+    from .phrase_register import extend_low_phrases, recover_short_dips, repair_octave_blips
 else:
-    from phrase_register import extend_low_phrases
+    from phrase_register import extend_low_phrases, recover_short_dips, repair_octave_blips
 
 
 def pair(following, *, gap=30, anchor=250, start=160):
@@ -54,6 +54,53 @@ class PhraseRegisterTest(unittest.TestCase):
             pickup[idx] = value
             raw, raised = pair(pickup, start=185)
             np.testing.assert_array_equal(extend_low_phrases(raw, raised), raised)
+
+
+class OctaveBlipTests(unittest.TestCase):
+    def test_only_lower_octaves_supported_for_the_entire_dip_are_used(self):
+        raw = np.array([350., 350., 175., 175., 350., 350., 700., 350., 350.])
+        primary = np.full_like(raw, 350.)
+        corrected = recover_short_dips(raw, primary)
+        np.testing.assert_array_equal(corrected, [350.] * 6 + [700., 350., 350.])
+        primary[3] = 0
+        np.testing.assert_array_equal(recover_short_dips(raw, primary), raw)
+        with self.assertRaisesRegex(ValueError, "unaligned"):
+            recover_short_dips(raw, primary[:-1])
+
+    def test_low_octave_error_can_affect_both_tracks(self):
+        raw = np.array([200., 200., 100., 100., 200., 200.])
+        np.testing.assert_array_equal(recover_short_dips(raw, raw), np.full_like(raw, 200.))
+
+    def test_up_and_down_preserve_gaps_inputs_and_precision(self):
+        for dtype in (np.float32, np.float64):
+            original = np.array([260, 260, 528, 271, 272, 0, 375, 376, 189, 192,
+                                 193, 194, 394, 395], dtype=dtype)
+            before = original.copy()
+            out = repair_octave_blips(original)
+            self.assertEqual(out.dtype, original.dtype)
+            np.testing.assert_array_equal(original, before)
+            np.testing.assert_array_equal(out, [260, 260, 264, 271, 272, 0, 375, 376,
+                                                378, 384, 386, 388, 394, 395])
+
+    def test_mixed_octaves_on_a_glide_keep_the_middle_note(self):
+        raw = np.array([508, 491, 233, 440, 211, 372, 359], dtype="f")
+        np.testing.assert_array_equal(repair_octave_blips(raw), [508, 491, 466, 440, 422, 372, 359])
+
+    def test_corrects_at_most_five_frames(self):
+        raw = np.r_[300., 300., np.full(5, 150.), 300., 300.]
+        np.testing.assert_array_equal(repair_octave_blips(raw), np.full(9, 300.))
+        longer = np.r_[300., 300., np.full(6, 150.), 300., 300.]
+        np.testing.assert_array_equal(repair_octave_blips(longer), longer)
+
+    def test_unvoiced_unstable_and_non_octave_notes_stay_unchanged(self):
+        for values in ([], [0, 0], [300, 300, 150, 0, 300, 300], [300, 150, 300, 300],
+                       [300, 300, 150, 300], [300, 300, 150, 300, 380],
+                       [250, 300, 150, 300, 300], [300, 300, 75, 300, 300],
+                       [300, 300, 180, 300, 300], [300, 300, 150, 400, 400],
+                       [300, 300, 600, 600, 600], [300, 301, 306, 307, 304, 302]):
+            with self.subTest(values=values):
+                raw = np.asarray(values, dtype="f")
+                np.testing.assert_array_equal(repair_octave_blips(raw), raw)
 
 
 if __name__ == "__main__":
