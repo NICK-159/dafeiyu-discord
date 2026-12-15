@@ -241,7 +241,7 @@ def convert(cfg, job, vc, model):
         print("DFY:convert", flush=True)
         levels = cpu.submit(mix_gain, vocals, gate)
         del vocals
-        _, (sr, samples) = vc.vc_single(0, str(job / "vocals.wav"), 0, "rmvpe", cfg["rvcIndex"], .35, 0, .25, .33)
+        _, (sr, samples) = vc.vc_single(0, str(job / "vocals.wav"), 0, "rmvpe", cfg["rvcIndex"], .12, 0, .25, .33)
         if samples is None or abs(len(samples) / sr - n / RATE) > .15:
             raise ValueError("RVC conversion failed")
         print("DFY:mix", flush=True)

@@ -319,7 +319,8 @@ export class GiantRvcRenderer implements SongRenderer {
         path.join(this.secondLeadDir, "A.yaml"), path.join(this.secondLeadDir, "A.ckpt"));
     }
     if ("file" in song) files.push(song.file);
-    const hash = createHash("sha256").update("giant-rvc-c-v1").update("videoId" in song ? song.videoId : "local");
+    // 舊常駐程序仍可能在腳本更新後寫入舊音色，將轉唱快取按版本隔開。
+    const hash = createHash("sha256").update("giant-rvc-c-v2").update("videoId" in song ? song.videoId : "local");
     hash.update(cfg.residentBatch === false ? "single" : "batch2");
     hash.update(cfg.raiseLowPhrases === false ? "original" : "low-octave-v1");
     for (const file of files) {

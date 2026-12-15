@@ -148,17 +148,18 @@ test("主唱校音只切換 RVC 入口，Giant 分軌沿用相同腳本", () => 
   assert.deepEqual(songWorkerScripts(false), { giant, rvc: giant });
 });
 
-test("主唱校音預設開啟，只有停用時才以原雜湊離線播放舊轉唱檔", async t => {
+test("離線轉唱快取區分換聲版本與主唱校音模式，校音預設開啟", async t => {
   const { config, dir, db, models, settings } = await fixture(t);
   const cache = new SongYouTube(db);
   await assert.rejects(cache.request("lookup", signal, async () => { throw new SongError("verification"); }));
   cache.close();
-  const hash = createHash("sha256").update("giant-rvc-c-v1").update(song.videoId).update("batch2").update("low-octave-v1");
+  const hashes = ["giant-rvc-c-v1", "giant-rvc-c-v2"].map(version =>
+    createHash("sha256").update(version).update(song.videoId).update("batch2").update("low-octave-v1"));
   for (const file of [path.resolve("scripts/singing/giant_rvc.py"), config, config, config, ...models]) {
     const info = await stat(file);
-    hash.update(JSON.stringify([file, info.size, info.mtimeMs]));
+    for (const hash of hashes) hash.update(JSON.stringify([file, info.size, info.mtimeMs]));
   }
-  const output = path.join(dir, "cache", hash.digest("hex") + ".wav");
+  const [oldOutput, output] = hashes.map(hash => path.join(dir, "cache", hash.digest("hex") + ".wav"));
   await mkdir(path.dirname(output));
   const wav = Buffer.alloc(44 + 192000);
   wav.write("RIFF");
@@ -171,10 +172,16 @@ test("主唱校音預設開啟，只有停用時才以原雜湊離線播放舊�
   wav.writeUInt16LE(16, 34);
   wav.write("data", 36);
   wav.writeUInt32LE(192000, 40);
-  await writeFile(output, wav);
-  // 保持模型檔的路徑、大小及修改時間相同，只有校音選項不同。
   const alternate = path.join(dir, "mode.json");
   const offline = async () => assert.fail("不能連網");
+  await writeFile(oldOutput, wav);
+  await writeFile(alternate, JSON.stringify({ ...settings, guideLeadPitch: false }));
+  const stale = new GiantRvcRenderer(alternate, offline);
+  try {
+    await assert.rejects(stale.render(song, signal), { kind: "cooldown" });
+  } finally { stale.close(); }
+  // 保持模型檔的路徑、大小及修改時間相同，只有校音選項不同。
+  await writeFile(output, wav);
   await writeFile(alternate, JSON.stringify({ ...settings, guideLeadPitch: true }));
   for (const file of [config, alternate]) {
     const guided = new GiantRvcRenderer(file, offline);

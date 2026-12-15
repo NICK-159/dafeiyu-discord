@@ -51,6 +51,7 @@ class MixGainTests(unittest.TestCase):
         def convert(*args):
             converting.set()
             self.assertTrue(reading.wait(5))
+            self.assertEqual(args[3:], ("rmvpe", "", .12, 0, .25, .33))
             return None, (rvc.RATE, samples)
 
         actual = self.run_mix(read, gate, convert, n)
