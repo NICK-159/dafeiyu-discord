@@ -53,7 +53,7 @@ def _guide(job, pipeline, model, check_duet=False):
     core = f0[pad:pad + n]
     corrected, blend, choir = analyze_pitch(core, primary, lead_audio, lead, backing)
     if check_duet:
-        allowed = duet.candidates(core, primary, lead, backing, choir)
+        allowed = duet.candidates(core, primary, lead, backing, choir, corrected)
     core[:] = corrected
     if not np.isfinite(f0).all():
         raise ValueError("invalid guided pitch")

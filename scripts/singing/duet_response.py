@@ -29,7 +29,7 @@ def energy(x, n):
     return gaussian_filter1d(np.mean(frames(x, n) ** 2, axis=1), 5)
 
 
-def candidates(mixed, primary, lead, backing, choir):
+def candidates(mixed, primary, lead, backing, choir, corrected):
     """僅在持續多聲部干擾且分軌不一致的區域要求第二組主唱。"""
     n = len(primary)
     power = energy(lead.mean(1) + backing.mean(1), n)
@@ -44,7 +44,28 @@ def candidates(mixed, primary, lead, backing, choir):
     for a, b in runs(join(dense & ~exclude, 190) & ~exclude):
         if b - a >= 750:
             mask[max(0, a - 250):b + 460] = True
-    return mask & ~exclude
+    mask &= ~exclude
+    if not mask.any():
+        return mask
+
+    # 第一輪已按頻譜找回高八度時，不再把同一批幀當成未解的衝突。
+    # 保留原候選區的邊界與上下文，不把第二次分離切成許多短片段。
+    recovered = conflict & (np.abs(semitones(corrected, mixed) - 12) < 1.5)
+    remaining = conflict & ~recovered
+    dense_remaining = average(remaining) > .16
+    # 另看一秒內的集中衝突，避免長樂句把短暫的獨立應答稀釋。
+    concentrated = average(remaining, 101) > .5
+    # 合軌和第一主唱也可能一起跟到較低聲部。若仍有連續疊唱，
+    # 且再高八度仍在主唱判定的 820 Hz 上限內，保留整句核對。
+    lower = layered & (corrected > 0) & (corrected * 2 <= 820) & ~recovered
+    sustained_low = average(lower, 161) > .75
+    for a, b in runs(mask):
+        if (recovered[a:b].sum() > remaining[a:b].sum()
+                and dense_remaining[a:b].sum() < 160
+                and not concentrated[a:b].any()
+                and not sustained_low[a:b].any()):
+            mask[a:b] = False
+    return mask
 
 
 def smooth_register(f0):
