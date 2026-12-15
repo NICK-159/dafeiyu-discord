@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { setImmediate } from "node:timers/promises";
 import { SongError, processFailure, songMessage } from "../src/voice/song-error.js";
 import { SongYouTube } from "../src/voice/song-youtube.js";
+import { SongEstimate, SongTimings } from "../src/voice/song-eta.js";
 import { SongJobs } from "../src/voice/song-jobs.js";
 import { GiantRvcRenderer, songWorkerScripts } from "../src/voice/song-renderer.js";
 
@@ -193,6 +194,94 @@ test("主唱校音預設開啟，只有停用時才以原雜湊離線播放舊�
   await writeFile(output, wav.subarray(0, 50));
   await assert.rejects(renderer.find(url, signal), { kind: "cooldown" });
   renderer.close();
+});
+
+test("二次分離只在模型完整時自動啟用，與原校音模式分開快取", async t => {
+  const { dir, settings } = await fixture(t);
+  const config = path.join(dir, "mode.json");
+  const giantWeights = path.join(dir, "giant", "G.ckpt");
+  const root = path.join(dir, "lead15");
+  await mkdir(path.dirname(giantWeights));
+  await writeFile(giantWeights, "fixture");
+  await mkdir(root);
+  await writeFile(path.join(root, "A.yaml"), "fixture");
+  const select = async (options: Record<string, unknown> = {}) => {
+    await writeFile(config, JSON.stringify({ ...settings, giantWeights, ...options }));
+    const renderer = new GiantRvcRenderer(config);
+    try {
+      return {
+        giant: renderer["workerArgs"]("giant"), rvc: renderer["workerArgs"]("rvc"),
+        cache: await renderer["cachePath"](song),
+      };
+    } finally { renderer.close(); }
+  };
+  const original = await select();
+  assert.deepEqual(original.giant, [songWorkerScripts().giant, "giant", config]);
+  assert.deepEqual(original.rvc, [songWorkerScripts().rvc, "rvc", config]);
+  for (const invalid of [true, "lead15", root]) {
+    await assert.rejects(select({ secondLeadDir: invalid }), /secondLeadDir/);
+  }
+  await writeFile(path.join(root, "A.ckpt"), "fixture");
+  const auto = await select();
+  const flags = ["--second-lead", root];
+  assert.deepEqual(auto.giant, [path.resolve("scripts/singing/duet_giant.py"), "giant", config, ...flags]);
+  assert.deepEqual(auto.rvc, [songWorkerScripts().rvc, "rvc", config, ...flags]);
+  assert.notEqual(auto.cache, original.cache);
+  assert.deepEqual(await select({ secondLeadDir: root }), auto);
+  assert.deepEqual(await select({ secondLeadDir: false }), original);
+  const legacy = await select({ guideLeadPitch: false });
+  assert.deepEqual(legacy.giant, original.giant);
+  assert.deepEqual(legacy.rvc, [songWorkerScripts().giant, "rvc", config]);
+  const single = await select({ residentBatch: false });
+  assert.deepEqual(single.giant, auto.giant);
+  assert.deepEqual(single.rvc, auto.rvc);
+  await writeFile(path.join(root, "A.ckpt"), "new weights");
+  const updated = await select();
+  assert.notEqual(updated.cache, auto.cache);
+  await writeFile(path.join(root, "A.yaml"), "new yaml");
+  assert.notEqual((await select()).cache, updated.cache);
+  assert.deepEqual(await select({ secondLeadDir: false }), original);
+});
+
+test("常駐雙重分離只依本次工作的計畫多跑一輪，取消時不執行下一步", async t => {
+  const { dir, config, settings } = await fixture(t);
+  await writeFile(path.join(dir, "A.ckpt"), "fixture");
+  await writeFile(path.join(dir, "A.yaml"), "fixture");
+  await writeFile(config, JSON.stringify({ ...settings, secondLeadDir: dir }));
+  const renderer = new GiantRvcRenderer(config);
+  const calls: string[] = [];
+  const job = path.join(dir, "render-test");
+  await mkdir(job);
+  let plan = false;
+  let cancel: AbortController | undefined;
+  const worker = (name: string) => ({
+    close() {},
+    async run(folder: string, _signal: AbortSignal, report: (line: string) => void) {
+      assert.equal(folder, job);
+      calls.push(name);
+      if (calls.length === 2 && plan) await writeFile(path.join(job, "duet-plan.npz"), "fixture");
+      if (calls.length === 3) {
+        report("DFY:refine");
+        report("DFY:refine:1:2");
+        cancel?.abort();
+      }
+    },
+  });
+  renderer["pair"] = { giant: worker("giant"), rvc: worker("rvc") } as unknown as GiantRvcRenderer["pair"];
+  const progress: string[] = [];
+  const run = () => renderer["infer"](job, new SongEstimate(new SongTimings(), 180),
+    cancel?.signal ?? signal, label => progress.push(label));
+  try {
+    await run();
+    assert.deepEqual(calls.splice(0), ["giant", "rvc"]);
+    plan = true;
+    await run();
+    assert.deepEqual(calls.splice(0), ["giant", "rvc", "giant", "rvc"]);
+    assert.ok(progress.some(label => label.includes("二次分離 50%")));
+    cancel = new AbortController();
+    await assert.rejects(run(), { name: "AbortError" });
+    assert.deepEqual(calls, ["giant", "rvc", "giant"]);
+  } finally { renderer.close(); }
 });
 
 test("拒絕以字串設定主唱校音，避免與 Python 的開關判斷不一致", async t => {

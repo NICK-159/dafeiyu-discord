@@ -8,7 +8,7 @@ import { SongWorker } from "./song-worker.js";
 import { SongEstimate, SongTimings, type SongProgress } from "./song-eta.js";
 import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, open, readFile, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,9 +37,24 @@ interface Settings {
   residentBatch?: boolean;
   raiseLowPhrases?: boolean;
   guideLeadPitch?: boolean;
+  secondLeadDir?: string | false;
 }
 
-// 常駐、單次推論與快取都使用同一組入口。Giant 分軌固定走原本的腳本。
+function resolveSecondLead(cfg: Settings): string | undefined {
+  const dir = cfg.secondLeadDir;
+  if (dir === false) return;
+  if (dir !== undefined && (typeof dir !== "string" || !path.isAbsolute(dir))) {
+    throw new Error("唱歌設定的 secondLeadDir 須為絕對路徑或 false");
+  }
+  if (cfg.guideLeadPitch === false) return;
+  const folder = dir ?? path.resolve(path.dirname(cfg.giantWeights), "..", "lead15");
+  if (["A.yaml", "A.ckpt"].every(name => statSync(path.join(folder, name), { throwIfNoEntry: false })?.isFile())) {
+    return folder;
+  }
+  if (dir !== undefined) throw new Error("唱歌設定的 secondLeadDir 缺少 A.yaml 或 A.ckpt");
+}
+
+// 常駐與單次推論共用入口。二次分離腳本也會載入原始 Giant 模組。
 export function songWorkerScripts(guideLeadPitch = true) {
   const giant = fileURLToPath(new URL("../../scripts/singing/giant_rvc.py", import.meta.url));
   return { giant, rvc: guideLeadPitch ? path.join(path.dirname(giant), "guided_rvc.py") : giant };
@@ -81,14 +96,16 @@ export function workerProgress(line: string): string | undefined {
   if (line === "DFY:octave") return "④ 低音樂句升八度，RVC C 換聲中";
   if (line === "DFY:single") return "② 顯存不足，本首改用單段分軌";
   if (line === "DFY:activity") return "③ 偵測人聲活動";
+  if (line === "DFY:refine") return "③ 載入主唱二次分離模型";
   if (line === "DFY:lead") return "③ 比對主唱與合軌音高";
   if (line === "DFY:convert") return "④ RVC C 合併主唱與和聲換聲";
   if (line === "DFY:mix") return "⑤ 混合伴奏與歌聲";
-  const match = /^DFY:split:(\d{1,4}):(\d{1,4})$/.exec(line);
+  const match = /^DFY:(split|refine):(\d{1,4}):(\d{1,4})$/.exec(line);
   if (!match) return;
-  const done = Number(match[1]), total = Number(match[2]);
+  const done = Number(match[2]), total = Number(match[3]);
   if (done < 1 || done > total) return;
-  return "② Giant 三軌分離 " + Math.floor(100 * done / total) + "%（" + done + "/" + total + " 段）";
+  const stage = match[1] === "refine" ? "③ 主唱二次分離 " : "② Giant 三軌分離 ";
+  return stage + Math.floor(100 * done / total) + "%（" + done + "/" + total + " 段）";
 }
 
 function workerEnv(): NodeJS.ProcessEnv {
@@ -173,12 +190,12 @@ export class GiantRvcRenderer implements SongRenderer {
   private readonly sources?: SongSources;
   private readonly cache: string;
   private readonly settings: Settings;
+  private readonly secondLeadDir?: string;
   private readonly scripts: ReturnType<typeof songWorkerScripts>;
 
   constructor(private readonly config: string,
     private readonly ytDlp = (args: string[], signal: AbortSignal, timeout: number) =>
       run("yt-dlp", [...youtubeArgs, ...args], signal, timeout)) {
-    this.youtube = new SongYouTube(path.join(path.dirname(config), "youtube.sqlite"));
     this.cache = path.join(path.dirname(config), "cache");
     const cfg: Settings = JSON.parse(readFileSync(config, "utf8").replace(/^\uFEFF/, ""));
     if ((cfg.keepSources !== undefined && typeof cfg.keepSources !== "boolean") ||
@@ -192,8 +209,13 @@ export class GiantRvcRenderer implements SongRenderer {
           ...cfg.giantImports, ...cfg.songs.map(s => s.file)].every(p => typeof p === "string" && path.isAbsolute(p))) {
       throw new Error("唱歌設定需要完整路徑");
     }
+    this.secondLeadDir = resolveSecondLead(cfg);
+    this.youtube = new SongYouTube(path.join(path.dirname(config), "youtube.sqlite"));
     this.settings = cfg;
     this.scripts = songWorkerScripts(cfg.guideLeadPitch);
+    if (this.secondLeadDir) {
+      this.scripts.giant = path.join(path.dirname(this.scripts.giant), "duet_giant.py");
+    }
     this.thumbnail = createSongThumbnailLoader(path.join(this.cache, "covers"), cfg.youtube === true);
     if (cfg.keepSources) this.sources = new SongSources(path.join(path.dirname(config), "sources"));
   }
@@ -211,14 +233,19 @@ export class GiantRvcRenderer implements SongRenderer {
     this.release();
   }
 
+  private workerArgs(stage: "giant" | "rvc") {
+    const args = [this.scripts[stage], stage, path.resolve(this.config)];
+    if (this.secondLeadDir) args.push("--second-lead", this.secondLeadDir);
+    return args;
+  }
+
   private async startPair(signal: AbortSignal) {
     signal.throwIfAborted();
     const env = workerEnv();
-    const config = path.resolve(this.config);
     const release = () => this.release();
-    const giant = new SongWorker(this.settings.giantPython, [this.scripts.giant, "giant", config], env, release);
+    const giant = new SongWorker(this.settings.giantPython, this.workerArgs("giant"), env, release);
     try {
-      const rvc = new SongWorker(this.settings.rvcPython, [this.scripts.rvc, "rvc", config], env, release);
+      const rvc = new SongWorker(this.settings.rvcPython, this.workerArgs("rvc"), env, release);
       const pair = { giant, rvc };
       this.pair = pair;
       await Promise.all([giant.ready(signal), rvc.ready(signal)]);
@@ -286,6 +313,11 @@ export class GiantRvcRenderer implements SongRenderer {
       const dir = path.dirname(this.scripts.rvc);
       files.push(this.scripts.rvc, path.join(dir, "lead_pitch.py"), path.join(dir, "phrase_register.py"));
     }
+    if (this.secondLeadDir) {
+      const dir = path.dirname(this.scripts.giant);
+      files.push(path.join(dir, "giant_rvc.py"), path.join(dir, "duet_response.py"),
+        path.join(this.secondLeadDir, "A.yaml"), path.join(this.secondLeadDir, "A.ckpt"));
+    }
     if ("file" in song) files.push(song.file);
     const hash = createHash("sha256").update("giant-rvc-c-v1").update("videoId" in song ? song.videoId : "local");
     hash.update(cfg.residentBatch === false ? "single" : "batch2");
@@ -311,6 +343,41 @@ export class GiantRvcRenderer implements SongRenderer {
       return this.renderQueue.run(shared, () => this.prepare(song, output, shared, report),
         () => report("等待前一首歌曲處理完成"));
     }, progress);
+  }
+
+  private async infer(job: string, estimate: SongEstimate, signal: AbortSignal, progress: SongProgress) {
+    const resident = this.settings.residentBatch !== false;
+    if (resident && !this.pair) progress("② 載入 Giant 和 RVC C 常駐模型", estimate.initial());
+    const pair = resident ? this.pair ?? await this.startPair(signal) : undefined;
+    const step = async (stage: "giant" | "rvc", label: string, readyAt?: number) => {
+      signal.throwIfAborted();
+      progress(label, readyAt);
+      const report = (line: string) => {
+        const title = workerProgress(line);
+        if (!title) return;
+        if (line.startsWith("DFY:split:") || line.startsWith("DFY:refine:")) {
+          const [, kind, done, total] = line.split(":");
+          readyAt = kind === "split" ? estimate.block(Number(done), Number(total))
+            : estimate.refineBlock(Number(done), Number(total));
+        }
+        if (line === "DFY:refine") readyAt = undefined;
+        if (line === "DFY:mix") readyAt = Date.now() + 3000;
+        progress(title, readyAt);
+      };
+      if (pair) await pair[stage].run(job, signal, report);
+      else {
+        const python = stage === "giant" ? this.settings.giantPython : this.settings.rvcPython;
+        await run(python, [...this.workerArgs(stage), job], signal, 600000, report);
+      }
+    };
+    await step("giant", pair ? "② Giant 雙段批次分軌" : "② 載入 Giant 分軌模型", estimate.initial());
+    await step("rvc", pair ? "③ RVC C 準備偵測人聲" : "③ 載入 RVC C 和音高模型", estimate.beginRvc());
+    // 只有第一輪找出持續聲部衝突，才將同一個工作目錄送回兩個程序各一次。
+    if (this.secondLeadDir && existsSync(path.join(job, "duet-plan.npz"))) {
+      estimate.beginRefine();
+      await step("giant", "③ 主唱二次分離");
+      await step("rvc", "③ 核對二次分離主唱", estimate.resumeRvc());
+    }
   }
 
   private async prepare(song: Song, output: string, signal: AbortSignal, progress: SongProgress): Promise<Buffer> {
@@ -348,29 +415,8 @@ export class GiantRvcRenderer implements SongRenderer {
       const seconds = await inputSeconds(path.join(job, "input.wav"));
       if (downloaded && "videoId" in song) await this.sources?.save(song, source, seconds, signal);
       signal.throwIfAborted();
-      const resident = this.settings.residentBatch !== false;
       const estimate = new SongEstimate(this.timings, seconds);
-      if (resident && !this.pair) progress("② 載入 Giant 和 RVC C 常駐模型", estimate.initial());
-      const pair = resident ? this.pair ?? await this.startPair(signal) : undefined;
-      for (const [python, stage] of [[this.settings.giantPython, "giant"], [this.settings.rvcPython, "rvc"]] as const) {
-        let readyAt = stage === "giant" ? estimate.initial() : estimate.beginRvc();
-        const label = stage === "giant"
-          ? (pair ? "② Giant 雙段批次分軌" : "② 載入 Giant 分軌模型")
-          : (pair ? "③ RVC C 準備偵測人聲" : "③ 載入 RVC C 和音高模型");
-        progress(label, readyAt);
-        const report = (line: string) => {
-          const label = workerProgress(line);
-          if (!label) return;
-          if (line.startsWith("DFY:split:")) {
-            const [, , done, total] = line.split(":");
-            readyAt = estimate.block(Number(done), Number(total));
-          }
-          if (line === "DFY:mix") readyAt = Date.now() + 3000;
-          progress(label, readyAt);
-        };
-        if (pair) await pair[stage].run(path.resolve(job), signal, report);
-        else await run(python, [this.scripts[stage], stage, this.config, job], signal, 600000, report);
-      }
+      await this.infer(path.resolve(job), estimate, signal, progress);
       const mix = path.join(job, "mix.wav");
       const pcm = decodeMix(await readFile(mix, { signal }));
       signal.throwIfAborted();

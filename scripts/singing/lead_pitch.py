@@ -188,12 +188,17 @@ def _backing_bridges(mixed, primary, level, choir, backing, result):
 
 def guide_pitch(mixed, primary, audio, lead, backing):
     """回傳校正音高及可改用主唱內容的比例。audio 為 16 kHz 單聲道，兩分軌為 44.1 kHz。"""
+    return analyze_pitch(mixed, primary, audio, lead, backing)[:2]
+
+
+def analyze_pitch(mixed, primary, audio, lead, backing):
+    """額外回傳合唱遮罩，供二次分離排除多人合唱。"""
     result = mixed.copy()
     blend = np.zeros(len(result), dtype="f")
     ratio = primary / np.maximum(mixed, .01)
     candidates = (mixed > 0) & (primary >= 110) & (primary <= 820) & (ratio > 2 ** (1.7 / 12))
     if not (mixed > 0).any():
-        return result, blend
+        return result, blend, np.zeros(len(result), dtype=bool)
     power = np.mean(audio.reshape(len(result), 160) ** 2, axis=1)
     strong = gaussian_filter1d(power, 4) > max(1.e-10, np.percentile(power, 90) * .0007)
     choir = _choir(lead, backing, (ratio > 1.85) & (ratio < 2.15) & strong)
@@ -220,4 +225,4 @@ def guide_pitch(mixed, primary, audio, lead, backing):
     isolate = _backing_bridges(mixed, primary, level, choir, backing, result)
     blend = np.maximum(blend, isolate)
     blend[choir] = 0
-    return result, blend
+    return result, blend, choir

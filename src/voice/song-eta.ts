@@ -38,6 +38,8 @@ export class SongEstimate {
   private firstBlock?: number;
   private rvcStart?: number;
   private readonly expected;
+  private refining = false;
+  private firstRefine?: { done: number; at: number };
 
   constructor(private readonly timings: SongTimings, private readonly seconds: number, private readonly start = Date.now()) {
     this.expected = timings.estimate(seconds);
@@ -58,11 +60,27 @@ export class SongEstimate {
 
   beginRvc(now = Date.now()) {
     this.rvcStart = now;
+    return this.resumeRvc(now);
+  }
+
+  beginRefine() {
+    this.refining = true;
+  }
+
+  refineBlock(done: number, total: number, now = Date.now()) {
+    this.firstRefine ??= { done, at: now };
+    // 排除模型載入，用第一段後的樣本估算剩餘工作。初始每段估一秒。
+    const ms = (now - this.firstRefine.at + 1000) / (done - this.firstRefine.done + 1);
+    return this.resumeRvc(now + (total - done) * ms);
+  }
+
+  resumeRvc(now = Date.now()) {
     return now + this.expected.rvc * 1000;
   }
 
   finish(now = Date.now()) {
-    if (this.firstBlock === undefined || this.rvcStart === undefined) return;
+    // 二次分離只處理部分歌曲，耗時不能併入一般換聲速度。
+    if (this.refining || this.firstBlock === undefined || this.rvcStart === undefined) return;
     this.timings.record(this.seconds, (this.firstBlock - this.start) / 1000,
       (this.rvcStart - this.firstBlock) / 1000, (now - this.rvcStart) / 1000);
   }

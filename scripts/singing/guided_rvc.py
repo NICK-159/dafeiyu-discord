@@ -9,7 +9,8 @@ import soundfile as sf
 from scipy.signal import filtfilt
 import torch
 
-from lead_pitch import guide_pitch
+from lead_pitch import analyze_pitch
+import duet_response as duet
 from phrase_register import extend_low_phrases
 
 
@@ -35,7 +36,7 @@ def _estimate_lead(model, audio):
     return result
 
 
-def _guide(job, pipeline, model):
+def _guide(job, pipeline, model, check_duet=False):
     print("DFY:lead", flush=True)
     audio = np.pad(_audio(job / "vocals.wav"), pipeline.t_pad, mode="reflect")
     f0 = model.infer_from_audio(audio, thred=.03)
@@ -50,7 +51,9 @@ def _guide(job, pipeline, model):
     lead = sf.read(job / "lead.wav", dtype="float32")[0]
     backing = sf.read(job / "backing.wav", dtype="float32")[0]
     core = f0[pad:pad + n]
-    corrected, blend = guide_pitch(core, primary, lead_audio, lead, backing)
+    corrected, blend, choir = analyze_pitch(core, primary, lead_audio, lead, backing)
+    if check_duet:
+        allowed = duet.candidates(core, primary, lead, backing, choir)
     core[:] = corrected
     if not np.isfinite(f0).all():
         raise ValueError("invalid guided pitch")
@@ -63,6 +66,45 @@ def _guide(job, pipeline, model):
             weight = np.interp(np.arange(part.start, part.stop) / 441, np.arange(n), blend)
             lead[part] += backing[part] * (1 - weight[:, None])
         sf.write(path, lead, 44100, subtype="FLOAT")
+    if check_duet and allowed.any():
+        # 常駐與單次模式共用工作目錄。只保留這首歌的計畫，不跨任務保存模型狀態。
+        np.savez(job / "duet-plan.npz", allowed=allowed, frames=frames, f0=f0)
+        return None
+    return path, frames, f0
+
+
+def _resume(job, pipeline, model):
+    with np.load(job / "duet-plan.npz", allow_pickle=False) as plan:
+        allowed, frames, f0 = plan["allowed"], int(plan["frames"]), plan["f0"]
+    pad = pipeline.t_pad // pipeline.window
+    n = len(allowed)
+    if (pipeline.window != 160 or allowed.shape != (n,) or allowed.dtype != bool
+            or len(f0) != n + 2 * pad or not 0 <= len(f0) - frames <= 1):
+        raise ValueError("invalid second lead plan")
+    current = f0[pad:pad + n]
+    source = job / "duet-lead.wav"
+    audio = _audio(source).astype("f")
+    audio = np.pad(audio[:n * 160], (0, max(0, n * 160 - len(audio))))
+    other = _estimate_lead(model, audio)
+    pitch, choice = duet.select_voice(current, other, allowed)
+    path = job / "guided.wav"
+    if not path.exists():
+        path = job / "vocals.wav"
+    if choice.any():
+        first, rate = sf.read(path, dtype="float32", always_2d=True)
+        second, alt_rate = sf.read(source, dtype="float32", always_2d=True)
+        if first.shape != second.shape or rate != 44100 or alt_rate != rate:
+            raise ValueError("unaligned second lead")
+        weight = duet.content_weight(first, second, current, other, choice)
+        for start, stop in duet.runs(weight > 0):
+            left, right = start * 441, min(len(first), stop * 441)
+            w = np.interp(np.arange(left, right) / 441, np.arange(n), weight)
+            first[left:right] += w[:, None] * (second[left:right] - first[left:right])
+        path = job / "duet-input.wav"
+        sf.write(path, first, rate, subtype="FLOAT")
+    current[:] = pitch
+    if not np.isfinite(f0).all():
+        raise ValueError("invalid second lead pitch")
     return path, frames, f0
 
 
@@ -104,14 +146,23 @@ class GuidedVoice:
             self.vc.pipeline.get_f0 = original
 
 
-def convert(cfg, job, vc, model):
+def convert(cfg, job, vc, model, check_duet=False):
     with torch.no_grad():
-        guide = _guide(job, vc.pipeline, model)
+        if check_duet and (job / "duet-plan.npz").is_file():
+            guide = _resume(job, vc.pipeline, model)
+        else:
+            guide = _guide(job, vc.pipeline, model, check_duet)
+    if guide is None:
+        return
     base.convert(cfg, job, GuidedVoice(vc, *guide, cfg.get("raiseLowPhrases", True)), model)
 
 
 def main():
-    _, stage, config_path, folder = sys.argv
+    check_duet = len(sys.argv) == 6 and sys.argv[3] == "--second-lead"
+    if check_duet:
+        _, stage, config_path, _, _, folder = sys.argv
+    else:
+        _, stage, config_path, folder = sys.argv
     if stage != "rvc":
         raise ValueError("expected RVC stage")
     torch.set_num_threads(4)
@@ -120,7 +171,7 @@ def main():
     vc, model = base.load_rvc(cfg)
 
     def infer(path):
-        convert(cfg, path, vc, model)
+        convert(cfg, path, vc, model, check_duet)
 
     if job is None:
         base.serve(infer)

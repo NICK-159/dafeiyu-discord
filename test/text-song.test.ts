@@ -148,11 +148,29 @@ test("文字確認按鈕只接受原點歌者，且只收一次", async () => {
 test("只將分軌實際完成段數轉成比例，不轉送子程序的其他輸出", () => {
   assert.match(workerProgress("DFY:split:4:10")!, /40%（4\/10 段）/);
   assert.equal(workerProgress("DFY:split:9:0"), undefined);
+  assert.match(workerProgress("DFY:refine")!, /二次分離/);
+  assert.match(workerProgress("DFY:refine:2:8")!, /二次分離 25%（2\/8 段）/);
+  for (const line of ["DFY:refine:0:5", "DFY:refine:3:2", "DFY:refine:1:4:extra"]) {
+    assert.equal(workerProgress(line), undefined);
+  }
   assert.equal(workerProgress("DFY:unexpected"), undefined);
   assert.match(workerProgress("DFY:activity")!, /人聲活動/);
   assert.match(workerProgress("DFY:lead")!, /比對主唱與合軌音高/);
   assert.match(workerProgress("DFY:convert")!, /換聲/);
   assert.match(workerProgress("DFY:mix")!, /伴奏/);
+});
+
+test("二次分離進度可更新預估，不改變下一首一般歌曲的速度", () => {
+  const history = new SongTimings();
+  const job = new SongEstimate(history, 100, 0);
+  job.block(1, 10, 8000);
+  job.beginRvc(36000);
+  job.beginRefine();
+  assert.equal(job.refineBlock(1, 10, 46000), 70000);
+  assert.equal(job.refineBlock(5, 10, 48000), 66000);
+  assert.equal(job.refineBlock(10, 10, 50000), job.resumeRvc(50000));
+  job.finish(100000);
+  assert.equal(new SongEstimate(history, 100, 0).initial(), 41000);
 });
 
 test("剩餘時間包含換聲，依分軌速度修正，成功後校正下一首", () => {
