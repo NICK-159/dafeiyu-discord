@@ -68,9 +68,10 @@ def _guide(job, pipeline, model, check_duet=False):
         sf.write(path, lead, 44100, subtype="FLOAT")
     if check_duet and allowed.any():
         # 常駐與單次模式共用工作目錄。只保留這首歌的計畫，不跨任務保存模型狀態。
-        np.savez(job / "duet-plan.npz", allowed=allowed, frames=frames, f0=f0, primary=primary)
+        np.savez(job / "duet-plan.npz", allowed=allowed, frames=frames, f0=f0,
+                 primary=primary, choir=choir)
         return None
-    core[:] = recover_short_dips(core, primary)
+    core[:] = recover_short_dips(core, primary, choir)
     return path, frames, f0
 
 
@@ -78,6 +79,7 @@ def _resume(job, pipeline, model):
     with np.load(job / "duet-plan.npz", allow_pickle=False) as plan:
         allowed, frames, f0 = plan["allowed"], int(plan["frames"]), plan["f0"]
         primary = plan["primary"] if "primary" in plan else None
+        choir = plan["choir"] if "choir" in plan else None
     pad = pipeline.t_pad // pipeline.window
     n = len(allowed)
     if (pipeline.window != 160 or allowed.shape != (n,) or allowed.dtype != bool
@@ -104,7 +106,7 @@ def _resume(job, pipeline, model):
             first[left:right] += w[:, None] * (second[left:right] - first[left:right])
         path = job / "duet-input.wav"
         sf.write(path, first, rate, subtype="FLOAT")
-    current[:] = recover_short_dips(pitch, primary) if primary is not None else pitch
+    current[:] = recover_short_dips(pitch, primary, choir) if primary is not None else pitch
     if not np.isfinite(f0).all():
         raise ValueError("invalid second lead pitch")
     return path, frames, f0

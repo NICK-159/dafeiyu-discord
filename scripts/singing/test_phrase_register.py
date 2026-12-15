@@ -10,6 +10,49 @@ else:
     from phrase_register import extend_low_phrases, recover_short_dips, repair_octave_blips
 
 
+class ChoirOctavesTests(unittest.TestCase):
+    def setUp(self):
+        self.high = np.linspace(390., 480., 42)
+        self.mixed = self.high.copy()
+        self.mixed[:14] *= .5
+        self.mixed[26:35] *= .5
+
+    def check(self, expected, left=220, right=230, choir=True):
+        raw = np.r_[np.full(12, left), 0., self.mixed, 0., np.full(12, right)]
+        lead = np.r_[np.full(12, left), 0., self.high, 0., np.full(12, right)]
+        mask = np.full(len(raw), choir)
+        target = raw.copy()
+        target[13:-13] = expected
+        np.testing.assert_array_equal(recover_short_dips(raw.copy(), lead, mask), target)
+
+    def test_keep_local_register_and_vibrato(self):
+        self.check(self.high * .5)
+        self.check(self.high, left=400, right=475)
+
+    def test_skip_solo_and_conflicting_anchors(self):
+        self.check(self.mixed, choir=False)
+        self.check(self.mixed, right=460)
+        self.check(self.mixed, left=0)
+
+    def test_skip_when_reference_breaks_or_changes_octave(self):
+        self.high[20] = 0
+        self.check(self.mixed)
+        self.high[20:] = self.mixed[20:] * .5
+        self.check(self.mixed)
+
+    def test_keep_single_switch_and_unvoiced_gap(self):
+        self.mixed[26:] = self.high[26:]
+        self.check(self.mixed)
+        self.mixed[14] = 0.
+        self.check(self.mixed)
+
+    def test_skip_disagreement_and_split_run(self):
+        self.mixed[26] = 0.
+        self.check(self.mixed)
+        self.mixed[26] = self.high[26] * .8
+        self.check(self.mixed)
+
+
 def pair(following, *, gap=30, anchor=250, start=160):
     raw = np.concatenate((np.full(anchor, start), np.zeros(gap), following)).astype("f")
     raised = raw.copy()

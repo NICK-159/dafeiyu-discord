@@ -58,7 +58,47 @@ def extend_low_phrases(raw, raised):
     return result
 
 
-def recover_short_dips(f0, primary):
+def stabilize_choir(f0, primary, choir):
+    """同一有聲段內反覆換聲部時，以主唱辨識八度，沿用周圍的音域。"""
+    if f0.shape != primary.shape or f0.shape != choir.shape:
+        raise ValueError("unaligned choir pitch")
+    result = f0.copy()
+    edges = np.flatnonzero(np.diff(np.r_[False, f0 > 0, False]))
+    for start, stop in edges.reshape(-1, 2):
+        if stop - start < 12 or not choir[start:stop].all():
+            continue
+        mixed = f0[start:stop]
+        lead = primary[start:stop]
+        # 不跨越無聲段，也不修正主唱本身有斷點或大跳的唱法。
+        if not np.all((lead >= 110) & (lead <= 820)):
+            continue
+        if np.max(np.abs(12 * np.diff(np.log2(lead)))) > 3:
+            continue
+        delta = 12 * np.log2(lead / mixed)
+        lower = np.abs(delta - 12) < 1.5
+        upper = np.abs(delta) < 1.5
+        if not (lower | upper).all() or np.count_nonzero(np.diff(lower)) < 2:
+            continue
+        # 沿用合軌的轉音。比較上下兩個解與前後各 400 ms 的距離。
+        high = mixed * np.where(lower, 2., 1.)
+        if np.max(np.abs(12 * np.diff(np.log2(high)))) > 3:
+            continue
+        before = f0[max(0, start - 40):start]
+        after = f0[stop:stop + 40]
+        left, right = before[before > 0], after[after > 0]
+        if min(len(left), len(right)) < 6:
+            continue
+        # 兩側都明顯偏向同一個八度才採用，避免壓低真正的換調。
+        anchors = np.array([np.median(left), np.median(right)])
+        offset = 12 * np.log2(np.median(high) / anchors)
+        if np.all(offset > 7.5) and np.all(offset < 16.5):
+            result[start:stop] = high * .5
+        elif np.all(np.abs(offset) < 4.5):
+            result[start:stop] = high
+    return result
+
+
+def recover_short_dips(f0, primary, choir=None):
     """只採用有主唱佐證的短暫下墜。極低音可能連主唱也跟錯八度。"""
     if f0.shape != primary.shape:
         raise ValueError("unaligned primary pitch")
@@ -71,6 +111,9 @@ def recover_short_dips(f0, primary):
     for start, stop in edges.reshape(-1, 2):
         if not supported[start:stop].all():
             candidate[start:stop] = f0[start:stop]
+    # 先處理可確認的短暫下墜，免得把單一低音誤當成反覆換聲部。
+    if choir is not None and np.any(choir):
+        return stabilize_choir(candidate, primary, choir)
     return candidate
 
 
