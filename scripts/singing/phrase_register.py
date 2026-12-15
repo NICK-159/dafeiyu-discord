@@ -98,6 +98,83 @@ def stabilize_choir(f0, primary, choir):
     return result
 
 
+def _connect_choir_notes(f0, primary, choir):
+    """以短停頓兩側的音域為參考，只改已有音高的幀。"""
+    result = f0.copy()
+    voiced = np.flatnonzero(choir & (f0 > 0))
+    if not len(voiced):
+        return result
+    ratio = 12 * np.log2(np.maximum(primary[voiced], .01) / f0[voiced])
+    reliable = (primary[voiced] >= 110) & (primary[voiced] <= 820)
+    upper = reliable & (np.abs(ratio) < 1.5)
+    lower = reliable & (np.abs(ratio - 12) < 1.5)
+    # 合軌跳上主唱又跳回低聲部。兩次切換都需要相鄰幀和主唱佐證。
+    edges = np.flatnonzero(np.diff(np.r_[False, upper, False]))
+    for start, stop in edges.reshape(-1, 2):
+        if start < 2 or stop + 2 > len(voiced):
+            continue
+        if not (lower[start - 2:start].all() and lower[stop:stop + 2].all()):
+            continue
+        idx = voiced[start - 2:stop + 2]
+        if idx[-1] - idx[0] > 35:
+            continue
+        gaps = np.diff(idx)
+        # 無停頓的長音仍交由同一有聲段的規則處理。
+        if stop - start > 5 and not np.any(gaps > 1):
+            continue
+        if (np.any(gaps[:2] != 1) or np.any(gaps[-2:] != 1)
+                or gaps.max() > 9 or not choir[idx[0]:idx[-1] + 1].all()):
+            continue
+        if np.any(np.abs(12 * np.diff(np.log2(primary[idx]))) > 3):
+            continue
+        if abs(12 * np.log2(f0[idx[1]] / f0[idx[-2]])) > 5:
+            continue
+        fixed = f0[idx].copy()
+        fixed[2:-2] *= .5
+        if np.max(np.abs(12 * np.diff(np.log2(fixed)))) <= 3:
+            result[idx[2:-2]] = fixed[2:-2]
+
+    # 只有一次跳動的短尾音，前面至少需 100 ms 連續的低聲部佐證。
+    for start, stop in edges.reshape(-1, 2):
+        if start < 10 or stop - start > 8 or not lower[start - 10:start].all():
+            continue
+        idx = voiced[start - 10:stop]
+        if idx[-1] - idx[0] != len(idx) - 1:
+            continue
+        if idx[-1] + 1 < len(f0) and f0[idx[-1] + 1] > 0:
+            continue
+        if np.max(np.abs(12 * np.diff(np.log2(primary[idx])))) > 2:
+            continue
+        tail = idx[10:]
+        folded = f0[tail] * .5
+        if np.ptp(12 * np.log2(np.r_[f0[idx[:10]], folded])) <= 2:
+            result[tail] = folded
+
+    # 短停頓後開頭的低八度：須和前一音、後續穩定音及當下主唱相符。
+    for pos in np.flatnonzero(np.diff(voiced) > 1) + 1:
+        if pos < 3 or voiced[pos] - voiced[pos - 1] > 9:
+            continue
+        idx = voiced[pos - 3:pos + 11]
+        if len(idx) < 10 or not choir[idx[0]:idx[-1] + 1].all():
+            continue
+        if np.any(np.diff(idx[:3]) != 1) or np.ptp(12 * np.log2(result[idx[:3]])) > 2:
+            continue
+        for n in range(1, 6):
+            onset, tail = idx[3:3 + n], idx[3 + n:9 + n]
+            if len(tail) < 6 or tail[-1] - onset[0] != n + 5:
+                break
+            if not lower[pos:pos + n + 6].all():
+                break
+            raised = result[onset] * 2
+            if np.ptp(12 * np.log2(np.r_[raised, result[tail]])) > 2:
+                continue
+            before = np.median(result[idx[:3]])
+            if abs(12 * np.log2(raised[0] / before)) <= 3.5:
+                result[onset] = raised
+            break
+    return result
+
+
 def recover_short_dips(f0, primary, choir=None):
     """只採用有主唱佐證的短暫下墜。極低音可能連主唱也跟錯八度。"""
     if f0.shape != primary.shape:
@@ -113,7 +190,8 @@ def recover_short_dips(f0, primary, choir=None):
             candidate[start:stop] = f0[start:stop]
     # 先處理可確認的短暫下墜，免得把單一低音誤當成反覆換聲部。
     if choir is not None and np.any(choir):
-        return stabilize_choir(candidate, primary, choir)
+        stable = stabilize_choir(candidate, primary, choir)
+        return _connect_choir_notes(stable, primary, choir)
     return candidate
 
 

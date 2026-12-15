@@ -53,6 +53,54 @@ class ChoirOctavesTests(unittest.TestCase):
         self.check(self.mixed)
 
 
+class ChoirBoundaryTests(unittest.TestCase):
+    def bridge(self, gap=7):
+        mixed = np.r_[np.full(12, 260.), np.full(6, 520.), np.zeros(gap),
+                      np.full(14, 584.), np.full(8, 292.)]
+        return mixed, np.r_[np.full(18, 520.), np.zeros(gap), np.full(22, 584.)]
+
+    def apply(self, mixed, lead, mask=None):
+        if mask is None:
+            mask = np.ones(len(mixed), dtype=bool)
+        result = recover_short_dips(mixed, lead, mask)
+        np.testing.assert_array_equal(result == 0, mixed == 0)
+        return result
+
+    def test_rejoin_across_short_consonant(self):
+        mixed, lead = self.bridge()
+        expected = lead * .5
+        np.testing.assert_array_equal(self.apply(mixed, lead), expected)
+        np.testing.assert_array_equal(self.apply(expected, lead), expected)
+
+    def test_no_link_over_breath_or_solo(self):
+        for gap in (7, 12):
+            mixed, lead = self.bridge(gap)
+            mask = np.ones(len(mixed), dtype=bool)
+            if gap == 7:
+                mask[20] = False
+            result = self.apply(mixed, lead, mask)
+            np.testing.assert_array_equal(result[18:], mixed[18:])
+
+    def test_keep_real_leap(self):
+        mixed, _ = self.bridge()
+        np.testing.assert_array_equal(self.apply(mixed, mixed), mixed)
+
+    def test_low_attack_requires_both_sides(self):
+        for prev, corrected in [(285., 320.), (160., 160.)]:
+            mixed = np.r_[np.full(8, prev), 0., np.full(4, 160.), np.full(12, 320.)]
+            expected = mixed.copy()
+            expected[9:13] = corrected
+            np.testing.assert_array_equal(self.apply(mixed, mixed * 2), expected)
+            np.testing.assert_array_equal(self.apply(mixed, mixed), mixed)
+
+    def test_short_tail_only(self):
+        for length in [5, 12]:
+            mixed = np.r_[np.full(12, 300.), np.full(length, 600.), 0.]
+            lead = np.r_[np.full(len(mixed) - 1, 600.), 0.]
+            expected = lead * .5 if length == 5 else mixed
+            np.testing.assert_array_equal(self.apply(mixed, lead), expected)
+
+
 def pair(following, *, gap=30, anchor=250, start=160):
     raw = np.concatenate((np.full(anchor, start), np.zeros(gap), following)).astype("f")
     raised = raw.copy()
