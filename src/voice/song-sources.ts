@@ -12,7 +12,7 @@ async function digest(file: string, signal: AbortSignal) {
   return hash.digest("hex");
 }
 
-// 使用 FFmpeg 產出的 float32 雙聲道 data 區塊，避免把 WAV 標頭算進 360 秒上限。
+// 以 FFmpeg 產出的 float32 雙聲道資料計算實際時長，不含 WAV 標頭。
 export async function inputSeconds(file: string) {
   const handle = await open(file, "r");
   try {
@@ -21,10 +21,8 @@ export async function inputSeconds(file: string) {
     for (let i = 12; i + 8 <= bytesRead;) {
       const n = buf.readUInt32LE(i + 4);
       if (buf.toString("ascii", i, i + 4) === "data") {
-        if (i + 8 + n > (await handle.stat()).size || n % 8) throw new SongError("decode");
-        const seconds = n / (48000 * 8);
-        if (seconds < 1 || seconds > 360) throw new SongError("length");
-        return seconds;
+        if (!n || n % 8 || i + 8 + n > (await handle.stat()).size) throw new SongError("decode");
+        return n / (48000 * 8);
       }
       i += 8 + n + n % 2;
     }

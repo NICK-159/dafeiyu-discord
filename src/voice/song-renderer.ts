@@ -143,17 +143,13 @@ export function parseSearchResult(line: string, explain = false): Song | undefin
     if (explain) throw new SongError("live");
     return;
   }
-  if (typeof hit.duration === "number" && (hit.duration < 1 || hit.duration > 360)) {
-    if (explain) throw new SongError("length");
-    return;
-  }
   const title = hit.title.replace(/[\p{C}<>[\]]/gu, "").trim().slice(0, 100);
   if (title) return { title, videoId: hit.id };
 }
 
 function validMix(wav: Buffer, size: number) {
   // soundfile 產生的標準 PCM16 WAV，送進 Discord 前移除 44 bytes 標頭。
-  return wav.length >= 44 && size >= 44 + 192000 && size <= 44 + 360 * 192000 && size % 4 === 0 &&
+  return wav.length >= 44 && size > 44 && size % 4 === 0 &&
     wav.toString("ascii", 0, 4) === "RIFF" && wav.toString("ascii", 8, 16) === "WAVEfmt " &&
     wav.readUInt16LE(20) === 1 && wav.readUInt16LE(22) === 2 && wav.readUInt32LE(24) === 48000 &&
     wav.readUInt16LE(34) === 16 && wav.toString("ascii", 36, 40) === "data" && wav.readUInt32LE(40) === size - 44;
@@ -293,7 +289,7 @@ export class GiantRvcRenderer implements SongRenderer {
       // 排隊期間另一個查詢可能已補上這支影片的資料。
       const recent = this.youtube.recall(id, title);
       if (recent?.fresh) return recent.song;
-      const args = id ? ["--skip-download", "--print", "%(.{id,title,duration,live_status})j", "--", videoUrl(id)]
+      const args = id ? ["--skip-download", "--print", "%(.{id,title,live_status})j", "--", videoUrl(id)]
         : ["--flat-playlist", "--dump-json", "--playlist-end", "1", "--", "ytsearch1:" + title];
       const line = await this.ytDlp(args, signal, 30000);
       const hit = parseSearchResult(line, true);
@@ -398,7 +394,7 @@ export class GiantRvcRenderer implements SongRenderer {
           if (!this.settings.youtube) throw new SongError("unavailable");
           await this.youtube.request("download", signal, async () => {
             const output = await this.ytDlp(["--max-filesize", "80M", "--match-filter",
-              "duration <= 360 & !is_live", "-f", "bestaudio/best", "-o", source,
+              "!is_live", "-f", "bestaudio/best", "-o", source,
               "--", videoUrl(song.videoId)], signal, 120000);
             signal.throwIfAborted();
             const file = await stat(source).catch(error => {
@@ -411,7 +407,7 @@ export class GiantRvcRenderer implements SongRenderer {
       }
       progress("① 轉換原曲音訊格式");
       await run("ffmpeg", ["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
-        "-i", source, "-t", "361", "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le",
+        "-i", source, "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le",
         path.join(job, "input.wav")], signal, 60000);
       const seconds = await inputSeconds(path.join(job, "input.wav"));
       if (downloaded && "videoId" in song) await this.sources?.save(song, source, seconds, signal);

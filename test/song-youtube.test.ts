@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, truncate, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
@@ -198,6 +198,17 @@ test("離線轉唱快取區分換聲版本與主唱校音模式，校音預設�
   assert.match(selected.title, new RegExp(song.videoId));
   const pcm = await renderer.render(selected, signal);
   assert.equal(pcm.length, 192000);
+  // 長歌只驗證標頭即可確認快取命中，不需要把整首 PCM 載入記憶體。
+  for (const bytes of [192000 / 2, 192000 * 362]) {
+    wav.writeUInt32LE(bytes + 36, 4);
+    wav.writeUInt32LE(bytes, 40);
+    await writeFile(output, wav.subarray(0, 44));
+    await truncate(output, 44 + bytes);
+    assert.deepEqual(await renderer.find(url, signal), selected);
+  }
+  wav.writeUInt32LE(0, 40);
+  await writeFile(output, wav.subarray(0, 44));
+  await assert.rejects(renderer.find(url, signal), { kind: "cooldown" });
   await writeFile(output, wav.subarray(0, 50));
   await assert.rejects(renderer.find(url, signal), { kind: "cooldown" });
   renderer.close();
@@ -419,11 +430,12 @@ test("傳輸中斷重試成功即停止，403、格式錯誤和被拒絕的下�
 test("下載器正常退出但跳過或留下空檔時，辨識容量、篩選和未產生音訊", async t => {
   for (const [output, kind] of [
     ["[download] File is larger than max-filesize (90000000 > 83886080). Aborting.", "tooLarge"],
-    ["[download] Song does not pass filter (duration <= 360 & !is_live), skipping ..", "filtered"],
+    ["[download] Song does not pass filter (!is_live), skipping ..", "filtered"],
     ["", "noOutput"],
   ]) {
     const { config } = await fixture(t);
     const renderer = new GiantRvcRenderer(config, async args => {
+      assert.equal(args[args.indexOf("--match-filter") + 1], "!is_live");
       if (!output) await writeFile(args[args.indexOf("-o") + 1]!, "");
       return output + " PRIVATE_DATA";
     });

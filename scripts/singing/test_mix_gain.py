@@ -70,8 +70,18 @@ class MixGainTests(unittest.TestCase):
         expected[-1200:] *= fade[::-1]
         np.testing.assert_array_equal(actual, expected)
 
+    def test_short_clip_preserves_original_frames_and_limits_fade(self):
+        wave = np.full((rvc.RATE, 2), .1, dtype="f")
+        samples = np.zeros(rvc.RATE, dtype="int16")
+        for frames in (1, 480, rvc.RATE // 2):
+            with self.subTest(frames=frames):
+                mix = self.run_mix(lambda path, dtype: (wave, 44100), np.ones(100),
+                                   lambda *args: (None, (rvc.RATE, samples)), frames)
+                self.assertEqual(mix.shape, (frames, 2))
+                self.assertGreater(np.max(mix), 0.)
+
     def test_releases_idle_cuda_memory_before_conversion_only_when_initialized(self):
-        n = 4800
+        n = rvc.RATE
         wave = np.full((n, 2), .1, dtype="f")
         samples = np.full(n, 100, dtype="int16")
         for initialized in (False, True):
@@ -82,11 +92,11 @@ class MixGainTests(unittest.TestCase):
                     self.assertEqual(empty_cache.call_count, int(initialized))
                     return None, (rvc.RATE, samples)
 
-                self.run_mix(lambda path, dtype: (wave, 44100), np.ones(10), convert, n)
+                self.run_mix(lambda path, dtype: (wave, 44100), np.ones(100), convert, n)
                 self.assertEqual(empty_cache.call_count, int(initialized))
 
     def test_background_failure_propagates_before_mix(self):
-        wave = np.zeros((4800, 2), dtype="f")
+        wave = np.zeros((rvc.RATE, 2), dtype="f")
 
         def read(path, dtype):
             if path.stem == "lead":
@@ -97,12 +107,12 @@ class MixGainTests(unittest.TestCase):
             return None, (rvc.RATE, np.zeros(len(wave), dtype="int16"))
 
         with self.assertRaisesRegex(OSError, "lead unavailable"):
-            self.run_mix(read, np.ones(10), convert, len(wave))
+            self.run_mix(read, np.ones(100), convert, len(wave))
 
     def test_conversion_failure_does_not_write_mix(self):
-        wave = np.zeros((4800, 2), dtype="f")
+        wave = np.zeros((rvc.RATE, 2), dtype="f")
         with self.assertRaisesRegex(ValueError, "RVC conversion failed"):
-            self.run_mix(lambda path, dtype: (wave, 44100), np.ones(10),
+            self.run_mix(lambda path, dtype: (wave, 44100), np.ones(100),
                          lambda *args: (None, (rvc.RATE, None)), len(wave))
 
 

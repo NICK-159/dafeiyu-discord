@@ -15,7 +15,7 @@ export function playbackCommand(raw: string): StageCommand | undefined {
       if (value === undefined) return { action, songId };
       return;
     case "seek": case "volume":
-      if (!Number.isFinite(value) || value < 0 || value > (action === "volume" ? 100 : 360)) return;
+      if (!Number.isFinite(value) || value < 0 || (action === "volume" && value > 100)) return;
       return { action, songId, value };
   }
 }

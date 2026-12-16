@@ -116,10 +116,12 @@ test("確認前只搜尋，確認後才使用原候選影片，失敗時不播�
   assert.doesNotMatch(String(s.played[2]), /PRIVATE/);
 });
 
-test("只接受有效的單一影片，排除直播、超長歌曲及路徑", () => {
+test("接受不同曲長的單一影片，排除直播、待首播影片及無效路徑", () => {
   const hit = { title: "My Song", id: "UsjsYMo3O1Q", duration: 125 };
-  assert.deepEqual(parseSearchResult(JSON.stringify(hit)), { title: hit.title, videoId: hit.id });
-  for (const patch of [{ live_status: "is_live" }, { duration: 361 }, { id: "../foo.mp3" }]) {
+  for (const duration of [0.5, 125, 361, 7200, undefined]) {
+    assert.deepEqual(parseSearchResult(JSON.stringify({ ...hit, duration })), { title: hit.title, videoId: hit.id });
+  }
+  for (const patch of [{ live_status: "is_live" }, { live_status: "is_upcoming" }, { id: "../foo.mp3" }]) {
     assert.equal(parseSearchResult(JSON.stringify({ ...hit, ...patch })), undefined);
   }
   assert.equal(parseSearchResult(""), undefined);

@@ -201,6 +201,9 @@ test("播放器按鈕、時間輸入、過期操作與重新整理", async () =>
   assert.deepEqual(payload.allowedMentions.parse, []);
   assert.ok(payload.components.every(row => row.toJSON().components.length <= 5));
   assert.equal(playerValue("seek", "02:30"), 150);
+  assert.equal(playerValue("seek", "100:05"), 6005);
+  assert.equal(playerValue("seek", "1200"), 1200);
+  assert.equal(playerValue("seek", "9999999999999999"), undefined);
   assert.equal(playerValue("seek", "02:60"), undefined);
   assert.equal(playerValue("volume", "95"), 95);
   assert.equal(playerValue("volume", "2:30"), undefined);

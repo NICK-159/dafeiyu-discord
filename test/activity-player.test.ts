@@ -24,15 +24,19 @@ const WsClient = createRequire(import.meta.url)("ws") as new (
 ) => EventEmitter & { send(data: string): void; close(): void };
 
 test("播放器僅接受指定操作及有效數值，不能由客戶端選擇控制對象", () => {
-  for (const raw of ["", "null", "[]", "1", '{"action":"volume","value":1e999}']) {
+  for (const raw of ["", "null", "[]", "1", '{"action":"volume","songId":"request-A","value":1e999}',
+    '{"action":"seek","songId":"request-A","value":1e999}']) {
     assert.equal(playbackCommand(raw), undefined);
   }
   for (const input of [
-    { action: "seek", value: "20" }, { action: "seek", value: 361 },
+    { action: "seek", value: "20" }, { action: "seek", value: -1 },
     { action: "volume", value: 101 }, { action: "volume", value: -1 },
     { action: "pause", userId: "another" }, { action: "skip" }, { action: "queue" },
   ]) assert.equal(playbackCommand(JSON.stringify({ ...input, songId: room.songId })), undefined);
-  for (const input of [{ action: "seek", value: 0 }, { action: "volume", value: 100 }, { action: "pause" }]) {
+  for (const input of [
+    { action: "seek", value: 0 }, { action: "seek", value: 361.5 },
+    { action: "volume", value: 100 }, { action: "pause" },
+  ]) {
     assert.equal(playbackCommand(JSON.stringify(input)), undefined);
     const command = { ...input, songId: room.songId };
     assert.deepEqual(playbackCommand(JSON.stringify(command)), command);

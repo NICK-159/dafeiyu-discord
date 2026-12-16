@@ -643,7 +643,7 @@ export class VoiceChatPipeline {
       if (full) return full;
       const song = await singing.find(title, signal);
       signal.throwIfAborted();
-      if (!song) return "找不到可用歌曲。請檢查歌名或連結，並選擇 6 分鐘內的非直播影片。";
+      if (!song) return "找不到可用歌曲。請檢查歌名或連結，並選擇已公開的非直播影片。";
       const answer = await ui.confirm(song.title, signal);
       signal.throwIfAborted();
       if (answer === "expired") return "確認已逾時，請重新使用 /sing。";

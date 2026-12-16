@@ -67,9 +67,12 @@ def separate(job, net, chunk, step, batch_size):
     from scipy.signal import resample_poly
 
     audio, sr = sf.read(job / "input.wav", dtype="float32", always_2d=True)
-    if sr != RATE or audio.shape[1] != 2 or not RATE <= len(audio) <= 360 * RATE:
+    if sr != RATE or audio.shape[1] != 2 or not len(audio):
         raise ValueError("unsupported audio")
     (job / "frames").write_text(str(len(audio)))
+    # 短音檔補足分析窗的上下文，混音時依原始幀數裁回。
+    if len(audio) < RATE:
+        audio = np.pad(audio, ((0, RATE - len(audio)), (0, 0)))
     mix = resample_poly(audio, 147, 160)
     del audio
     pad = chunk - step
@@ -205,7 +208,8 @@ def convert(cfg, job, vc, model):
     import soxr
     from scipy.ndimage import gaussian_filter1d
 
-    n = int((job / "frames").read_text())
+    frames = int((job / "frames").read_text())
+    n = max(frames, RATE)
 
     def fit(x, rate=44100):
         y = soxr.resample(x, rate, RATE)
@@ -254,10 +258,12 @@ def convert(cfg, job, vc, model):
         stop = min(start + RATE * 10, n)
         y[start:stop] *= np.interp(np.arange(start, stop) / 480, positions, gain).astype("f")
     y *= min(10., ref / max(1e-7, np.std(y)))
-    mix = fit(music) * .75 + .85 * y[:, None]
-    fade = np.linspace(0, 1, 1200, dtype="f")[:, None]
-    mix[:1200] *= fade
-    mix[-1200:] *= fade[::-1]
+    mix = (fit(music) * .75 + .85 * y[:, None])[:frames]
+    fade_frames = min(1200, frames // 2)
+    if fade_frames > 1:
+        fade = np.linspace(0, 1, fade_frames, dtype="f")[:, None]
+        mix[:fade_frames] *= fade
+        mix[-fade_frames:] *= fade[::-1]
     peak = np.abs(mix).max()
     if not np.isfinite(peak) or peak < .001:
         raise ValueError("invalid mix")

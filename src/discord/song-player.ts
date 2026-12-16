@@ -73,9 +73,10 @@ export function privatePanel(key: string, created: number,
 
 export function playerValue(action: "seek" | "volume", text: string) {
   const value = text.trim();
-  if (/^\d{1,3}$/.test(value)) return Number(value);
-  const time = action === "seek" && /^(\d{1,2}):([0-5]\d)$/.exec(value);
-  return time ? Number(time[1]) * 60 + Number(time[2]) : undefined;
+  if (action === "volume") return /^\d{1,3}$/.test(value) ? Number(value) : undefined;
+  const time = /^(\d+):([0-5]\d)$/.exec(value);
+  const seconds = time ? Number(time[1]) * 60 + Number(time[2]) : /^\d+$/.test(value) ? Number(value) : NaN;
+  return Number.isSafeInteger(seconds) ? seconds : undefined;
 }
 
 type Control = (guild: string, user: string, command: PlayerCommand) => Promise<string | undefined>;
@@ -99,7 +100,7 @@ export async function handlePlayerComponent(interaction: ButtonInteraction | Mod
       const seek = action === "seek";
       const input = new TextInputBuilder().setCustomId("value").setStyle(TextInputStyle.Short).setRequired(true)
         .setLabel(seek ? "輸入分:秒，或總秒數" : "本首歌曲的頻道播放音量（0 到 100）")
-        .setPlaceholder(seek ? "02:30" : "80").setMaxLength(5);
+        .setPlaceholder(seek ? "02:30" : "80").setMaxLength(seek ? 16 : 3);
       await interaction.showModal(new ModalBuilder().setCustomId(interaction.customId).setTitle(seek ? "跳轉時間" : "調整播放音量")
         .addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(input)));
       return;

@@ -100,6 +100,14 @@ class TiledFeedForwardTests(unittest.TestCase):
             for name, data in zip(names, expected):
                 np.testing.assert_array_equal(data, sf.read(job / name, dtype="float32")[0])
 
+    def test_short_clip_pads_only_model_input_and_keeps_original_frame_count(self):
+        with TemporaryDirectory() as tmp, patch.object(torch.Tensor, "cuda", lambda x: x):
+            job = Path(tmp)
+            sf.write(job / "input.wav", np.zeros((480, 2), dtype="f"), RATE, subtype="FLOAT")
+            separate(job, lambda x: torch.stack((x, x, x), dim=1), 16384, 8192, 2)
+            self.assertEqual((job / "frames").read_text(), "480")
+            self.assertEqual(sf.info(job / "vocals.wav").frames, 44100)
+
     def test_unrecognized_structure_stays_untouched(self):
         layer = FeedForward().eval()
         layer.net[0] = nn.Softmax(dim=1)
