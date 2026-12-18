@@ -60,6 +60,10 @@ export function songWorkerScripts(guideLeadPitch = true) {
   return { giant, rvc: guideLeadPitch ? path.join(path.dirname(giant), "guided_rvc.py") : giant };
 }
 
+export function unifiedWorkerScript() {
+  return fileURLToPath(new URL("../../scripts/singing/unified_worker.py", import.meta.url));
+}
+
 // 由 SongYouTube 統一管理重試，避免下載器在遇到驗證時自行重送。
 const youtubeArgs = ["--ignore-config", "--no-playlist", "--no-progress", "--socket-timeout", "15",
   "--retries", "0", "--extractor-retries", "0", "--fragment-retries", "0", "--file-access-retries", "0"];
@@ -114,6 +118,7 @@ function workerEnv(): NodeJS.ProcessEnv {
     APPDATA: process.env.APPDATA, LOCALAPPDATA: process.env.LOCALAPPDATA, HOME: process.env.HOME,
     TEMP: process.env.TEMP, TMP: process.env.TMP, CUDA_VISIBLE_DEVICES: process.env.CUDA_VISIBLE_DEVICES,
     PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1", HF_HUB_OFFLINE: "1",
+    PYTORCH_CUDA_ALLOC_CONF: process.env.PYTORCH_CUDA_ALLOC_CONF ?? "backend:cudaMallocAsync",
   };
 }
 
@@ -181,7 +186,7 @@ export class GiantRvcRenderer implements SongRenderer {
   private readonly lookups = new SongJobs<Song | undefined>();
   private readonly renders = new SongJobs<Buffer>();
   private readonly renderQueue = new SongQueue();
-  private pair?: { giant: SongWorker; rvc: SongWorker };
+  private unified?: SongWorker;
   private readonly shutdown = new AbortController();
   private readonly sources?: SongSources;
   private readonly cache: string;
@@ -217,10 +222,9 @@ export class GiantRvcRenderer implements SongRenderer {
   }
 
   private release(): void {
-    const pair = this.pair;
-    this.pair = undefined;
-    pair?.giant.close();
-    pair?.rvc.close();
+    const unified = this.unified;
+    this.unified = undefined;
+    unified?.close();
   }
 
   close(): void {
@@ -235,19 +239,21 @@ export class GiantRvcRenderer implements SongRenderer {
     return args;
   }
 
-  private async startPair(signal: AbortSignal) {
+  private unifiedArgs() {
+    const args = [unifiedWorkerScript(), "unified", path.resolve(this.config)];
+    if (this.settings.guideLeadPitch === false) args.push("--no-guide");
+    if (this.secondLeadDir) args.push("--second-lead", this.secondLeadDir);
+    return args;
+  }
+
+  private async startUnified(signal: AbortSignal) {
     signal.throwIfAborted();
-    const env = workerEnv();
-    const release = () => this.release();
-    const giant = new SongWorker(this.settings.giantPython, this.workerArgs("giant"), env, release);
+    const worker = new SongWorker(this.settings.rvcPython, this.unifiedArgs(), workerEnv(), () => this.release());
+    this.unified = worker;
     try {
-      const rvc = new SongWorker(this.settings.rvcPython, this.workerArgs("rvc"), env, release);
-      const pair = { giant, rvc };
-      this.pair = pair;
-      await Promise.all([giant.ready(signal), rvc.ready(signal)]);
-      return pair;
+      await worker.ready(signal);
+      return worker;
     } catch (error) {
-      giant.close();
       this.release();
       throw error;
     }
@@ -344,8 +350,8 @@ export class GiantRvcRenderer implements SongRenderer {
 
   private async infer(job: string, estimate: SongEstimate, signal: AbortSignal, progress: SongProgress) {
     const resident = this.settings.residentBatch !== false;
-    if (resident && !this.pair) progress("② 載入 Giant 和 RVC C 常駐模型", estimate.initial());
-    const pair = resident ? this.pair ?? await this.startPair(signal) : undefined;
+    if (resident && !this.unified) progress("② 載入 Giant 和 RVC C 常駐模型", estimate.initial());
+    const unified = resident ? this.unified ?? await this.startUnified(signal) : undefined;
     const step = async (stage: "giant" | "rvc", label: string, readyAt?: number) => {
       signal.throwIfAborted();
       progress(label, readyAt);
@@ -361,14 +367,14 @@ export class GiantRvcRenderer implements SongRenderer {
         if (line === "DFY:mix") readyAt = Date.now() + 3000;
         progress(title, readyAt);
       };
-      if (pair) await pair[stage].run(job, signal, report);
+      if (unified) await unified.run({ stage, job }, signal, report);
       else {
         const python = stage === "giant" ? this.settings.giantPython : this.settings.rvcPython;
         await run(python, [...this.workerArgs(stage), job], signal, 600000, report);
       }
     };
-    await step("giant", pair ? "② Giant 雙段批次分軌" : "② 載入 Giant 分軌模型", estimate.initial());
-    await step("rvc", pair ? "③ RVC C 準備偵測人聲" : "③ 載入 RVC C 和音高模型", estimate.beginRvc());
+    await step("giant", unified ? "② Giant 雙段批次分軌" : "② 載入 Giant 分軌模型", estimate.initial());
+    await step("rvc", unified ? "③ RVC C 準備偵測人聲" : "③ 載入 RVC C 和音高模型", estimate.beginRvc());
     // 只有第一輪找出持續聲部衝突，才將同一個工作目錄送回兩個程序各一次。
     if (this.secondLeadDir && existsSync(path.join(job, "duet-plan.npz"))) {
       estimate.beginRefine();

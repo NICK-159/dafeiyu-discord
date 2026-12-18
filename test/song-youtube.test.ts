@@ -272,11 +272,11 @@ test("常駐雙重分離只依本次工作的計畫多跑一輪，取消時不�
   await mkdir(job);
   let plan = false;
   let cancel: AbortController | undefined;
-  const worker = (name: string) => ({
+  const worker = {
     close() {},
-    async run(folder: string, _signal: AbortSignal, report: (line: string) => void) {
-      assert.equal(folder, job);
-      calls.push(name);
+    async run(req: { stage: string; job: string }, _signal: AbortSignal, report: (line: string) => void) {
+      assert.equal(req.job, job);
+      calls.push(req.stage);
       if (calls.length === 2 && plan) await writeFile(path.join(job, "duet-plan.npz"), "fixture");
       if (calls.length === 3) {
         report("DFY:refine");
@@ -284,8 +284,8 @@ test("常駐雙重分離只依本次工作的計畫多跑一輪，取消時不�
         cancel?.abort();
       }
     },
-  });
-  renderer["pair"] = { giant: worker("giant"), rvc: worker("rvc") } as unknown as GiantRvcRenderer["pair"];
+  };
+  renderer["unified"] = worker as unknown as GiantRvcRenderer["unified"];
   const progress: string[] = [];
   const run = () => renderer["infer"](job, new SongEstimate(new SongTimings(), 180),
     cancel?.signal ?? signal, label => progress.push(label));

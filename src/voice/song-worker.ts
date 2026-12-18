@@ -56,9 +56,9 @@ export class SongWorker {
     return this.wait("ready", signal);
   }
 
-  run(job: string, signal: AbortSignal, progress: (line: string) => void): Promise<void> {
+  run(payload: string | { stage: "giant" | "rvc"; job: string }, signal: AbortSignal, progress: (line: string) => void): Promise<void> {
     const done = this.wait("done", signal, progress);
-    this.child.stdin.write(JSON.stringify(job) + "\n");
+    this.child.stdin.write(JSON.stringify(payload) + "\n");
     return done;
   }
 
