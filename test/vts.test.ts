@@ -1,8 +1,9 @@
+import { buildActions, selectActions } from "../src/live2d/actions.js";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { MessageFlags } from "discord.js";
 import type { Replier } from "../src/core/chat.js";
 import { ConfigError, loadAppConfig } from "../src/config.js";
@@ -834,5 +835,168 @@ test("VtsAdapter 動態讀取 VTS InputParameterListRequest 上下限並以模�
     vts.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("VTS 換模後以同一個打招呼行為解析新快捷鍵，禁用切換模型操作及舊快取", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "avatar-vts-"));
+  let current = "alpha";
+  let socket: FakeVtsSocket;
+  const vts = new VtsAdapter({
+    config: { enabled: true, wsUrl: "ws://127.0.0.1:8001", tokenPath: path.join(dir, "token"),
+      idleMotion: true, lipSyncGain: 7.5, expressionAutoResetMs: 0, autoDiscover: true, excludeActions: [], expressions: {} },
+    socketFactory: () => socket = new FakeVtsSocket(msg => {
+      const type = msg.messageType;
+      const data = type === "AuthenticationTokenRequest" ? { authenticationToken: "fake" }
+        : type === "AuthenticationRequest" ? { authenticated: true }
+        : type === "CurrentModelRequest" ? { modelName: current }
+        : type === "HotkeysInCurrentModelRequest" ? { availableHotkeys: [
+          { hotkeyID: current, name: "wave-" + current, type: "TriggerAnimation", file: "wave.motion3.json" },
+          { hotkeyID: "switch", name: "換裝", type: "ChangeVTSModel", file: "" },
+        ] }
+        : type === "ExpressionStateRequest" ? { expressions: [
+          { name: "臉紅", file: "blush.exp3.json", active: false },
+        ] } : {};
+      return { messageType: type.replace("Request", "Response"), data };
+    }),
+    onLog() {},
+  });
+  t.after(async () => { vts.close(); await rm(dir, { recursive: true, force: true }); });
+  const lib = buildActions({ vts: { alpha: { greeting: "wave-alpha", 開心: "換裝" },
+    beta: { 打招呼: "wave-beta" } } });
+  assert.deepEqual(selectActions(lib, ["脸红", "nod", "亂填"]), ["點頭", "臉紅"]);
+  assert.deepEqual(selectActions(lib, ["打招呼", "重設"]), ["reset"]);
+  vts.start();
+  for (let i = 0; i < 50 && !vts.getStatus().authenticated; i++) await new Promise(r => setTimeout(r, 10));
+  await vts.refreshCapabilities();
+  assert.ok(await vts.perform("打招呼", lib, "臉紅"));
+  assert.ok(socket!.sent.some(m => m.messageType === "ExpressionActivationRequest" && m.data?.active));
+  await vts.perform("開心", lib);
+  current = "beta";
+  socket!.emit("message", { data: JSON.stringify({ messageType: "ModelLoadedEvent",
+    data: { modelName: current, modelLoaded: true } }) });
+  await vts.refreshCapabilities();
+  await vts.perform("打招呼", lib);
+  current = "unsupported";
+  socket!.emit("message", { data: JSON.stringify({ messageType: "ModelLoadedEvent",
+    data: { modelName: current, modelLoaded: true } }) });
+  await vts.refreshCapabilities();
+  assert.ok(await vts.perform("打招呼", lib));
+  assert.deepEqual(socket!.sent.filter(m => m.messageType === "HotkeyTriggerRequest")
+    .map(m => m.data?.hotkeyID), ["alpha", "beta"]);
+});
+
+/** 只延遲下一次指定請求，讓測試能在查詢與回應之間換模型。 */
+async function switchingVts(t: TestContext) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "vts-switch-"));
+  let model = "alpha";
+  let delay = "";
+  let pending: (() => void) | undefined;
+  let socket!: FakeVtsSocket;
+  const vts = new VtsAdapter({
+    config: {
+      enabled: true, wsUrl: "ws://127.0.0.1:8001", tokenPath: path.join(dir, "token"),
+      idleMotion: false, lipSyncGain: 7.5, expressionAutoResetMs: 0, autoDiscover: false,
+      excludeActions: [], expressions: { happy: "smile.exp3.json", betaFace: "grin.exp3.json" },
+    },
+    socketFactory: () => socket = new FakeVtsSocket(({ messageType, requestID }) => {
+      const data = messageType === "AuthenticationTokenRequest" ? { authenticationToken: "fake" }
+        : messageType === "AuthenticationRequest" ? { authenticated: true }
+        : messageType === "CurrentModelRequest" ? { modelName: model }
+        : messageType === "ExpressionStateRequest" ? { expressions: [] }
+        : messageType === "InputParameterListRequest" ? { defaultParameters: [
+          { name: model === "alpha" ? "MouthOpen" : "VoiceVolume", min: 0, max: 1 },
+        ] } : {};
+      const reply = { requestID, messageType: messageType.replace("Request", "Response"), data };
+      if (messageType !== delay) return reply;
+      delay = "";
+      pending = () => socket.emit("message", { data: JSON.stringify(reply) });
+      return null;
+    }),
+    onLog() {},
+  });
+  t.after(async () => { vts.close(); await rm(dir, { recursive: true, force: true }); });
+  vts.start();
+  for (let i = 0; i < 50 && !vts.getStatus().authenticated; i++) await new Promise(r => setTimeout(r, 10));
+  assert.ok(vts.getStatus().authenticated);
+  return {
+    vts, socket,
+    delayNext(type: string) { delay = type; },
+    release() {
+      assert.ok(pending, "應有待回應的請求");
+      pending();
+      pending = undefined;
+    },
+    switchModel(name: string) {
+      model = name;
+      socket.emit("message", { data: JSON.stringify({ messageType: "ModelLoadedEvent",
+        data: { modelName: name, modelLoaded: true } }) });
+    },
+  };
+}
+
+test("嚴格白名單能將通用行為還原為英文別名，換模優先使用新模型指定的別名", async t => {
+  const { vts, switchModel } = await switchingVts(t);
+  const lib = buildActions({ vts: { beta: { 開心: "betaFace" } } });
+  const name = selectActions(lib, ["happy"])[0]!;
+  assert.equal(name, "開心");
+  await vts.perform(name, lib);
+  assert.deepEqual(vts.getStatus().activeExpressions, ["smile.exp3.json"]);
+  switchModel("beta");
+  await vts.refreshCapabilities();
+  await vts.perform(name, lib);
+  assert.deepEqual(vts.getStatus().activeExpressions, ["grin.exp3.json"]);
+});
+
+test("舊表情的啟用、查詢與停用回應延遲到換模之後，不可修改或繼續操作新模型", async t => {
+  const { vts, socket, switchModel, delayNext, release } = await switchingVts(t);
+  delayNext("ExpressionActivationRequest");
+  const opening = vts.setExpression("smile.exp3.json");
+  switchModel("beta");
+  await vts.refreshCapabilities();
+  release();
+  await assert.rejects(opening, /模型已變更/);
+  assert.deepEqual(vts.getStatus().activeExpressions, []);
+
+  await vts.setExpression("grin.exp3.json");
+  delayNext("ExpressionStateRequest");
+  const resetting = vts.resetExpressions();
+  switchModel("alpha");
+  await vts.refreshCapabilities();
+  release();
+  assert.equal(await resetting, 0);
+  const deactivations = () => socket.sent.filter(m => m.messageType === "ExpressionActivationRequest"
+    && m.data?.active === false);
+  assert.equal(deactivations().length, 0);
+
+  await vts.setExpression("smile.exp3.json");
+  await vts.setExpression("grin.exp3.json");
+  delayNext("ExpressionActivationRequest");
+  const closing = vts.resetExpressions();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(deactivations().length, 1);
+  switchModel("beta");
+  await vts.refreshCapabilities();
+  await vts.setExpression("smile.exp3.json");
+  release();
+  await closing;
+  assert.equal(deactivations().length, 1);
+  assert.deepEqual(vts.getStatus().activeExpressions, ["smile.exp3.json"]);
+});
+
+test("VTS 換模等待輸入參數時暫停注入，同步完成後只發送新模型支援的參數", async t => {
+  const { vts, socket, switchModel, delayNext, release } = await switchingVts(t);
+  const sent = () => socket.sent.filter(m => m.messageType === "InjectParameterDataRequest");
+  const count = sent().length;
+  delayNext("InputParameterListRequest");
+  switchModel("beta");
+  vts.stopLipSync();
+  assert.equal(sent().length, count);
+  release();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  vts.stopLipSync();
+  assert.ok(sent().length > count);
+  for (const msg of sent().slice(count)) {
+    assert.deepEqual(msg.data?.parameterValues, [{ id: "VoiceVolume", value: 0 }]);
   }
 });

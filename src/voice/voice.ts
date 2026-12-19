@@ -1,3 +1,4 @@
+import { vocalAt } from "./vocal-envelope.js";
 import { Readable } from "node:stream";
 import {
   AudioPlayerStatus,
@@ -59,7 +60,7 @@ export interface VoiceHooks {
   beginSpeech?: (guildId: string, channelId: string) => import("./gemini-live.js").LiveSpeech;
   onSpeechSegment?: (segment: VoiceSegment) => void | Promise<void>;
   onPlaybackStateChange?: (guildId: string, playing: boolean) => void;
-  onPlaybackAudioStart?: (guildId: string, pcm48kStereo: Buffer) => void;
+  onPlaybackAudioStart?: (guildId: string, pcm48kStereo: Buffer, vocals?: Float32Array) => void;
   onPlaybackAudioEnd?: (guildId: string) => void;
   onStopRequested?: (guildId: string) => void;
   onSessionClosed?: (guildId: string) => void;
@@ -598,7 +599,7 @@ export class DiscordVoiceManager implements VoiceController {
         session.activeStream = stream;
         resource = createAudioResource(stream, { inputType: StreamType.Raw, inlineVolume: !!controls });
         resource.volume?.setVolume(volume / 100);
-        hooks.onPlaybackAudioStart?.(guildId, audio);
+        hooks.onPlaybackAudioStart?.(guildId, audio, vocalAt(pcm, seconds));
         session.player.play(resource);
       };
       start(0);
@@ -616,7 +617,8 @@ export class DiscordVoiceManager implements VoiceController {
           if (pendingSeek !== undefined) start(pendingSeek);
           else {
             if (!session.player.unpause()) return false;
-            hooks.onPlaybackAudioStart?.(guildId, part(this.position));
+            const position = this.position;
+            hooks.onPlaybackAudioStart?.(guildId, part(position), vocalAt(pcm, position));
           }
           return true;
         },

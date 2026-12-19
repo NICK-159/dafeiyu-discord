@@ -1,3 +1,4 @@
+import { attachVocalEnvelope } from "./vocal-envelope.js";
 import { createSongThumbnailLoader } from "./song-thumbnail.js";
 import { SongJobs, SongQueue } from "./song-jobs.js";
 import { SongYouTube, queryKey } from "./song-youtube.js";
@@ -341,7 +342,11 @@ export class GiantRvcRenderer implements SongRenderer {
     return this.renders.join(output, signal, async (shared, report) => {
       if (await cachedMix(output)) {
         report("讀取已轉唱的快取");
-        return decodeMix(await readFile(output, { signal: shared }));
+        const pcm = decodeMix(await readFile(output, { signal: shared }));
+        const levels = await readFile(output + ".rms", { signal: shared }).catch(() => undefined);
+        shared.throwIfAborted();
+        if (levels) attachVocalEnvelope(pcm, levels);
+        return pcm;
       }
       return this.renderQueue.run(shared, () => this.prepare(song, output, shared, report),
         () => report("等待前一首歌曲處理完成"));
@@ -423,6 +428,14 @@ export class GiantRvcRenderer implements SongRenderer {
       const mix = path.join(job, "mix.wav");
       const pcm = decodeMix(await readFile(mix, { signal }));
       signal.throwIfAborted();
+      const envelope = path.join(job, "vocal.rms");
+      const levels = await readFile(envelope, { signal }).catch(() => undefined);
+      signal.throwIfAborted();
+      if (levels && attachVocalEnvelope(pcm, levels)) {
+        await rename(envelope, output + ".rms").catch(() => undefined);
+      } else {
+        await rm(output + ".rms", { force: true }).catch(() => undefined);
+      }
       await rename(mix, output);
       estimate.finish();
       return pcm;

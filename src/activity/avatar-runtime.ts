@@ -1,0 +1,67 @@
+import { computeGesturePose, mixPose } from "../live2d/behavior.js";
+import { bindRig, applyPose } from "../live2d/profile.js";
+import type { ActivityGestureEvent, ActivityLipSyncPayload } from "./stage-hub.js";
+
+/** 只採樣 motion3 的參數曲線。支援直線、非等速貝茲、階梯及反階梯。 */
+export function sampleCurve(points: number[], at: number): number | undefined {
+  if (!Array.isArray(points) || points.length < 2 || !Number.isFinite(at)) return;
+  let x = points[0]!, y = points[1]!;
+  if (at <= x) return y;
+  for (let i = 2; i < points.length;) {
+    const kind = points[i++]!;
+    const end = kind === 1 ? i + 4 : i;
+    const nx = points[end]!, ny = points[end + 1]!;
+    if (!(nx >= x) || !Number.isFinite(ny)) return;
+    if (at < nx) {
+      if (kind === 0) return y + (ny - y) * (at - x) / (nx - x);
+      if (kind === 2) return y;
+      if (kind === 3) return ny;
+      if (kind !== 1) return;
+      let lo = 0, hi = 1;
+      for (let j = 0; j < 14; j++) {
+        const t = (lo + hi) / 2, u = 1 - t;
+        const time = x * u ** 3 + 3 * points[i]! * u * u * t + 3 * points[i + 2]! * u * t * t + nx * t ** 3;
+        if (time < at) lo = t; else hi = t;
+      }
+      const t = (lo + hi) / 2, u = 1 - t;
+      return y * u ** 3 + 3 * points[i + 1]! * u * u * t + 3 * points[i + 3]! * u * t * t + ny * t ** 3;
+    }
+    x = nx;
+    y = ny;
+    i = end + 2;
+  }
+  return y;
+}
+
+interface Timeline {
+  activeGesture: ActivityGestureEvent | null;
+  lipSync: ActivityLipSyncPayload | null;
+  lipSyncLocalStart: number;
+  smoothedMouth: number;
+  lastGestureId?: number;
+}
+
+/** 以伺服器事件年齡對準瀏覽器單調時鐘。同一事件的字幕更新不得重播。 */
+export function syncTimeline(state: Timeline, gesture: ActivityGestureEvent | null, audio: ActivityLipSyncPayload | null,
+  serverNow: number, localNow: number, snapshot: boolean) {
+  if (!gesture) {
+    state.activeGesture = null;
+    state.lastGestureId = undefined;
+  } else if (snapshot || state.lastGestureId !== gesture.id) {
+    state.lastGestureId = gesture.id;
+    state.activeGesture = { ...gesture, startedAt: localNow - Math.max(0, serverNow - gesture.startedAt) };
+  }
+  if (!audio) {
+    state.lipSync = null;
+    state.smoothedMouth = 0;
+  } else if (audio.values.length && (snapshot || state.lipSync?.id !== audio.id)) {
+    state.lipSync = audio;
+    state.lipSyncLocalStart = localNow - Math.max(0, serverNow - audio.startedAt);
+  }
+}
+
+// 只嵌入不依賴模組閉包的純函式，模型資料一律由驗證後的 JSON 回應提供。
+export function avatarScript() {
+  return [bindRig, applyPose, computeGesturePose, mixPose, sampleCurve, syncTimeline]
+    .map(fn => "const " + fn.name + " = " + fn.toString() + ";").join("\n");
+}

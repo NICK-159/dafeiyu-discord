@@ -517,8 +517,11 @@ export class ActivityServer {
     return {
       enabled: true,
       entryFile: catalog.modelEntryFile,
+      revision: catalog.revision,
       name: catalog.modelName,
       mouthParts: catalog.mouthParts,
+      greeting: this.options.hub.localAction("打招呼"),
+      rig: { bindings: catalog.profile.bindings, outputs: catalog.profile.outputs, camera: catalog.profile.camera },
       expressions: catalog.expressions.map((e) => e.name),
     };
   }
@@ -874,7 +877,14 @@ export class ActivityServer {
         wsToken,
         guildId,
         channelId: DEV_CHANNEL_ID,
-        model: this.buildModelInfo(),
+        model: {
+          ...this.buildModelInfo(), preview: this.options.hub.previewActions(),
+          settingsFile: this.options.modelCatalog?.settingsFile,
+          previewFiles: {
+            expressions: this.options.modelCatalog?.expressions.map(e => e.file) ?? [],
+            motions: this.options.modelCatalog?.motions ?? [],
+          },
+        },
       },
       { "Set-Cookie": `${SESSION_COOKIE_NAME}=${wsToken}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${maxAgeSec}` },
     );
@@ -891,7 +901,8 @@ export class ActivityServer {
       return;
     }
     const safePath = resolveSafeAssetPath(rootDir, subPath);
-    if (!safePath) {
+    const relative = safePath && path.relative(rootDir, safePath).split(path.sep).join("/");
+    if (!safePath || (!cacheable && (!relative || !this.options.modelCatalog?.assets.has(relative)))) {
       sendJson(res, 403, { error: "無效的資產路徑" });
       return;
     }
@@ -973,7 +984,7 @@ export class ActivityServer {
         if (ws.readyState !== 1) return;
         try { ws.send(JSON.stringify(message)); } catch { /* 連線已關閉 */ }
       };
-      const unsubscribeStage = this.options.hub.subscribe(session.guildId, send, session.channelId);
+      const unsubscribeStage = this.options.hub.subscribe(session.guildId, message => send({ ...message, serverNow: Date.now() }), session.channelId);
       const { player, isMemberInVoiceChannel } = this.options;
       // 沿用同一條已驗證的舞台連線，個人控制權不經共用舞台廣播。
       if (player && isMemberInVoiceChannel && !session.guildId.startsWith(DEV_GUILD_PREFIX)) {

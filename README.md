@@ -12,7 +12,7 @@
 - 支援工具呼叫（預設啟用目前台灣日期時間查詢），可依設定切換 Tavily 或自架 SearXNG 進行即時聯網搜尋。
 - 支援 Discord 圖片理解（共用同一組模型服務；可由設定開關，並限制圖片格式、張數、大小與下載逾時）。
 - 支援 Discord 語音頻道連線與中文雙向語音對話（支援 DAVE 端對端加密、本機 CPU 語音辨識與可切換語音合成，支援喚醒詞、按句播放、插話中止與聲線試聽；收音僅於記憶體處理，預設不保存原始錄音）。
-- 支援 Live2D（VTube Studio 本機 API 轉接層），可依實際播放語音驅動嘴型、於停止或斷線時歸零閉合，並支援待機眨眼微動與表情切換；另可啟用 OBS 透明即時字幕與狀態疊加頁。
+- 支援 Live2D（VTube Studio 本機 API 轉接層），可依實際播放語音驅動嘴型、於停止或斷線時歸零閉合，並支援待機眨眼微動與表情切換；另可啟用 OBS 透明即時字幕與狀態疊加頁。換模與本機試配請看 [Live2D 換模指南](docs/live2d.md)。
 - 長回覆會自動分成多則訊息傳送。
 - 呼叫模型逾時或發生錯誤時，回覆友善的繁體中文提示。
 - 所有回覆關閉標記通知（不會觸發 @everyone、@here、使用者或身分組通知）。
@@ -133,7 +133,7 @@ cp .env.example .env
 | `VTS_IDLE_MOTION` | 是否啟用待機自然呼吸微動與眨眼 | `true` |
 | `VTS_LIPSYNC_GAIN` | 語音驅動嘴型的靈敏度（0.5～15） | `7.5` |
 | `VTS_EXPRESSION_AUTO_RESET_MS` | 切換表情後自動淡出恢復預設的毫秒數（`0` 為停用自動恢復） | `18000` |
-| `VTS_AUTO_DISCOVER` | 是否自動掃描目前模型的全部表情、動畫與操控注入系統提示詞（換模型自動重掃） | `true` |
+| `VTS_AUTO_DISCOVER` | 是否探索 VTS 目前模型的表情與動畫快捷鍵，供通用行為比對。換模型時自動重掃 | `true` |
 | `VTS_EXCLUDE_ACTIONS` | 選填，排除不想讓模型觸發的表情或快捷鍵關鍵字（逗號分隔） | 留空 |
 | `VTS_EXPRESSIONS` | 選填，表情中文別名與 `.exp3.json` 對應表（`VTS_AUTO_DISCOVER=false` 時作為嚴格白名單） | 留空 |
 | `OVERLAY_ENABLED` | 是否啟用 OBS 透明即時字幕與狀態疊加頁（本機 HTTP＋SSE，網址可附 `?scale=1.5`、`?font=56`、`?width=1600` 調整尺寸） | `false` |
@@ -144,7 +144,7 @@ cp .env.example .env
 | `ACTIVITY_HOST` / `ACTIVITY_PORT` | Activity 舞台伺服器本機監聽位址與埠號（搭配 Cloudflare Tunnel 轉發，免對外開 Port） | `127.0.0.1` / `3031` |
 | `ACTIVITY_FADE_MS` | Activity 舞台字幕自動淡出毫秒數（1000～60000） | `6000` |
 | `DISCORD_CLIENT_ID` / `DISCORD_CLIENT_SECRET` | Discord App OAuth2 編號與密鑰（`ACTIVITY_ENABLED=true` 時必填） | 留空 |
-| `ACTIVITY_MODEL_DIR` | 本機 Live2D 模型資料夾路徑（含 `.model3.json`；留空自動改用動態語音舞台） | 留空 |
+| `ACTIVITY_MODEL_DIR` | 單一 Live2D 模型資料夾或指定 `.model3.json`，留空使用動態語音舞台 | 留空 |
 | `ACTIVITY_VENDOR_DIR` | 網頁 Live2D 前端元件目錄（可執行 `npm run download:activity` 自動下載） | `data/activity-vendor` |
 | `ACTIVITY_STRICT_VOICE_CHECK` | 是否限制觀看者必須正在對應語音頻道內才能加入該房推播；啟用時離開語音頻道會即時中斷舞台連線（舞台憑證到期一律中斷並自動重新驗證） | `true` |
 | `ACTIVITY_DEV_PREVIEW` | 僅供本機瀏覽器預覽用（`ACTIVITY_HOST` 必須為 loopback，只接受本機直連、不經 Tunnel 的請求，且只能看到 `dev:` 預覽房），正式對外應維持關閉 | `false` |

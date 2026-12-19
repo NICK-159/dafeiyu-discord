@@ -1,3 +1,5 @@
+import path from "node:path";
+import { selectActions, actionPrompt, loadActions, type ActionLibrary } from "./live2d/actions.js";
 import { startStudio } from "./studio-start.js";
 import { loadSongRenderer } from "./voice/song-renderer.js";
 import { openWorkingMemory, type WorkingMemory } from "./memory/working.js";
@@ -81,10 +83,13 @@ async function main(): Promise<void> {
   let vts: import("./live2d/vts.js").VtsAdapter | null = null;
   let parseLive2dTags: typeof import("./live2d/vts.js").parseAndStripLive2dTags | null = null;
   let activityModelCatalog: import("./activity/model-catalog.js").ActivityModelCatalog | null = null;
+  let actions: ActionLibrary | undefined;
   let activityHub: import("./activity/stage-hub.js").ActivityStageHub | null = null;
   const voiceChannelToGuild = new Map<string, string>();
 
   if (!cliMode && (config.vts.enabled || config.activity.enabled)) {
+    actions = loadActions(path.join(PROJECT_ROOT, "data/live2d-behaviors.json"),
+      Object.keys(config.vts.expressions), config.vts.excludeActions);
     const vtsMod = await import("./live2d/vts.js");
     parseLive2dTags = vtsMod.parseAndStripLive2dTags;
     if (config.vts.enabled) {
@@ -99,14 +104,16 @@ async function main(): Promise<void> {
         activityModelCatalog = loadActivityModelCatalog(
           config.activity.modelDir,
           config.vts.excludeActions,
+          path.join(PROJECT_ROOT, "data/live2d-cache"),
         );
         if (!activityModelCatalog) {
           console.warn(
-            "[activity] 在設定的 ACTIVITY_MODEL_DIR 找不到 .model3.json，將改以動態語音舞台模式呈現。",
+            "[activity] 模型入口不唯一、缺少資源或設定無效，請用 live2d:inspect 檢查，將改以動態語音舞台模式呈現。",
           );
         }
       }
       activityHub = new ActivityStageHub({
+        actions,
         modelCatalog: activityModelCatalog,
         lipSyncGain: config.vts.lipSyncGain,
         expressionAutoResetMs: config.vts.expressionAutoResetMs,
@@ -124,6 +131,13 @@ async function main(): Promise<void> {
     }
   }
   let trends: ReturnType<typeof import("./threads-trends.js").startTrends>;
+  const expressionState = (channelId: string) => {
+    if (channelId.startsWith("voice:") && activityHub && activityModelCatalog) {
+      const guild = voiceChannelToGuild.get(channelId.slice("voice:".length));
+      return guild ? activityHub.expressionState(guild) : undefined;
+    }
+    return vts?.getPromptStateSection(actions);
+  };
   const engine = new ChatEngine({
     getThreadsContext: (budget, channelId, allowHints) => {
       if (!trends) return;
@@ -162,10 +176,11 @@ async function main(): Promise<void> {
       const cacheLayout = config.promptCacheLayout;
       const parts: string[] = [];
       if (!opts?.skipLive2d) {
-        const live2dSection =
-          vts?.getPromptCapabilitySection({ includeState: !cacheLayout }) ||
-          (channelId.startsWith("voice:") ? activityModelCatalog?.getPromptCapabilitySection() : undefined);
-        if (live2dSection) parts.push(live2dSection);
+        if (actions && (vts?.getStatus().authenticated || (channelId.startsWith("voice:") && activityModelCatalog))) {
+          parts.push(actionPrompt(actions));
+          const state = !cacheLayout && expressionState(channelId);
+          if (state) parts.push(state);
+        }
       }
       // 終端機或語音模式也帶入簡潔時間感與心情狀態（Discord 文字由 discord.ts 帶入完整互動段）
       if (cliMode || channelId.startsWith("voice:")) {
@@ -184,7 +199,7 @@ async function main(): Promise<void> {
     getTurnContextAddon: (channelId: string, opts?: ReplyHookOptions) => {
       if (!config.promptCacheLayout) return undefined;
       const parts: TurnContextSection[] = [];
-      if (!opts?.skipLive2d) parts.push({ key: "Live2D 目前表情", text: vts?.getPromptStateSection() });
+      if (!opts?.skipLive2d) parts.push({ key: "Live2D 目前表情", text: expressionState(channelId) });
       if (cliMode || channelId.startsWith("voice:")) {
         parts.push({
           key: "目前狀態",
@@ -199,13 +214,12 @@ async function main(): Promise<void> {
       if ((vts || activityHub) && parseLive2dTags) {
         const parsedLive2d = parseLive2dTags(current);
         if (!opts?.skipLive2d && parsedLive2d.directives.length > 0) {
-          if (vts) {
-            void vts.applyDirectives(parsedLive2d.directives);
-          }
-          if (activityHub && channelId.startsWith("voice:")) {
-            const targetGuildId = voiceChannelToGuild.get(channelId.slice("voice:".length));
-            if (targetGuildId) {
-              activityHub.applyDirectives(targetGuildId, parsedLive2d.directives);
+          const selected = actions ? selectActions(actions, parsedLive2d.directives) : [];
+          if (selected.length && actions) {
+            if (vts) void vts.perform(selected[0]!, actions, selected[1]);
+            if (activityHub && channelId.startsWith("voice:")) {
+              const targetGuildId = voiceChannelToGuild.get(channelId.slice("voice:".length));
+              if (targetGuildId) activityHub.applyDirectives(targetGuildId, selected);
             }
           }
           if (config.liveness.moodEnabled) {
@@ -455,9 +469,9 @@ async function main(): Promise<void> {
 
   if (voice && (vts || activityHub)) {
     voice.setHooks({
-      onPlaybackAudioStart: (guildId, pcm) => {
-        vts?.startLipSyncForPcm(pcm);
-        activityHub?.startLipSync(guildId, pcm);
+      onPlaybackAudioStart: (guildId, pcm, vocals) => {
+        vts?.startLipSyncForPcm(pcm, vocals);
+        activityHub?.startLipSync(guildId, pcm, vocals);
       },
       onPlaybackAudioEnd: (guildId) => {
         vts?.stopLipSync();
@@ -520,18 +534,7 @@ async function main(): Promise<void> {
   }
   if (vts) {
     vts.start();
-    const exprNames = Object.keys(config.vts.expressions);
-    const resetLabel =
-      config.vts.expressionAutoResetMs > 0
-        ? `${Math.round(config.vts.expressionAutoResetMs / 1000)} 秒自動恢復`
-        : "不自動恢復";
-    const modeLabel =
-      !config.vts.autoDiscover && exprNames.length > 0
-        ? `僅白名單表情：${exprNames.join("、")}`
-        : `全自動同步模型表情與動作${config.vts.excludeActions.length > 0 ? `（排除：${config.vts.excludeActions.join("、")}）` : ""}`;
-    console.log(
-      `[vts] Live2D 已啟用（${config.vts.wsUrl}｜待機動作：${config.vts.idleMotion ? "開" : "關"}｜${modeLabel}｜${resetLabel}）`,
-    );
+    console.log("[vts] 已啟用 Live2D 行為與模型同步");
   }
 
   if (tools) {

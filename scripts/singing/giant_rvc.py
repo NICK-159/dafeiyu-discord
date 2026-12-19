@@ -258,6 +258,8 @@ def convert(cfg, job, vc, model):
         stop = min(start + RATE * 10, n)
         y[start:stop] *= np.interp(np.arange(start, stop) / 480, positions, gain).astype("f")
     y *= min(10., ref / max(1e-7, np.std(y)))
+    # 伴奏加入前只留下 20 Hz 人聲強度，讓舞台在間奏時閉嘴。
+    levels = rms(y[:frames, None], RATE // 20)
     mix = (fit(music) * .75 + .85 * y[:, None])[:frames]
     fade_frames = min(1200, frames // 2)
     if fade_frames > 1:
@@ -267,7 +269,12 @@ def convert(cfg, job, vc, model):
     peak = np.abs(mix).max()
     if not np.isfinite(peak) or peak < .001:
         raise ValueError("invalid mix")
-    mix *= min(1, .9 / peak)
+    scale = min(1, .9 / peak)
+    mix *= scale
+    try:
+        (levels * (.85 * scale)).astype("<f4").tofile(job / "vocal.rms")
+    except OSError:
+        pass  # 嘴型資料為選用，寫入失敗仍能播放混音。
     sf.write(job / "mix.wav", mix, RATE, subtype="PCM_16")
 
 

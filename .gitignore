@@ -12,3 +12,7 @@ data/
 *.sqlite-journal
 *.sqlite-wal
 *.sqlite-shm
+
+# 每個 Live2D 模型的本機校正
+dafeiyu.model.json
+*.dafeiyu.model.json

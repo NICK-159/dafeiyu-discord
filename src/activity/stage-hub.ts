@@ -1,19 +1,23 @@
+import { VOCAL_FRAME_MS } from "../voice/vocal-envelope.js";
+import { actionKey, buildActions, overlayBehavior, type ActionLibrary } from "../live2d/actions.js";
+import type { Behavior } from "../live2d/behavior.js";
 import type { OverlayState, OverlayUpdate } from "../live2d/overlay.js";
 import {
-  computeMouthOpenFromPcm,
+  computeMouthOpenFromPcm, mouthFromLevel,
   resolveBuiltinGesture,
-  type VtsGestureName,
 } from "../live2d/vts.js";
 import { PCM_BYTES_PER_SECOND } from "../voice/voice.js";
 import type { ActivityModelCatalog } from "./model-catalog.js";
 
-const DEFAULT_LIPSYNC_FRAME_MS = 50; // 20Hz 時間軸嘴型包
-const MAX_LIPSYNC_FRAMES = 1200; // 最長 60 秒單句安全上限
+const DEFAULT_LIPSYNC_FRAME_MS = VOCAL_FRAME_MS; // 20Hz 時間軸嘴型包
 const DEFAULT_EXPRESSION_AUTO_RESET_MS = 18000;
 const MAX_DISPLAY_CHARS = 180;
 
 export interface ActivityGestureEvent {
-  name: VtsGestureName;
+  name: string;
+  id: number;
+  action: Behavior;
+  motion?: string;
   startedAt: number;
   side: 1 | -1;
 }
@@ -49,6 +53,7 @@ export type ActivityStageMessage =
 export type ActivityRoomSubscriber = (message: ActivityStageMessage) => void;
 
 export interface ActivityStageHubOptions {
+  actions?: ActionLibrary;
   modelCatalog?: ActivityModelCatalog | null;
   lipSyncGain?: number;
   expressionAutoResetMs?: number;
@@ -84,7 +89,7 @@ export function computeMouthEnvelopeFromPcm(
   const safeFrameMs = Math.max(20, Math.min(200, Math.floor(frameMs)));
   const frameBytes = Math.max(4, Math.floor((safeFrameMs / 1000) * PCM_BYTES_PER_SECOND) & ~3);
   const values: number[] = [];
-  for (let offset = 0; offset < pcm48kStereo.length && values.length < MAX_LIPSYNC_FRAMES; offset += frameBytes) {
+  for (let offset = 0; offset < pcm48kStereo.length; offset += frameBytes) {
     const end = Math.min(pcm48kStereo.length, offset + frameBytes) & ~3;
     if (end <= offset) break;
     const raw = computeMouthOpenFromPcm(pcm48kStereo.subarray(offset, end), gain);
@@ -109,13 +114,13 @@ function createIdleSnapshot(guildId: string, channelId: string, updatedAt: numbe
   };
 }
 
-function cloneSnapshot(snap: RoomStageSnapshot): RoomStageSnapshot {
+function cloneSnapshot(snap: RoomStageSnapshot, includeAudio = true): RoomStageSnapshot {
   return {
     ...snap,
     activeExpressions: [...snap.activeExpressions],
     activeExpressionFiles: [...snap.activeExpressionFiles],
     activeGesture: snap.activeGesture ? { ...snap.activeGesture } : null,
-    lipSync: snap.lipSync ? { ...snap.lipSync, values: [...snap.lipSync.values] } : null,
+    lipSync: snap.lipSync ? { ...snap.lipSync, values: includeAudio ? [...snap.lipSync.values] : [] } : null,
   };
 }
 
@@ -127,6 +132,8 @@ function cloneSnapshot(snap: RoomStageSnapshot): RoomStageSnapshot {
  * - 新連線加入時立刻補發該房目前快照；離開或切換語音頻道時自動清空舊頻道觀眾的畫面。
  */
 export class ActivityStageHub {
+  private readonly actions: ActionLibrary;
+  private gestureSequence = 0;
   private readonly rooms = new Map<string, RoomRuntime>();
   private readonly modelCatalog: ActivityModelCatalog | null;
   private readonly lipSyncGain: number;
@@ -134,6 +141,7 @@ export class ActivityStageHub {
   private readonly now: () => number;
 
   constructor(options: ActivityStageHubOptions = {}) {
+    this.actions = options.actions ?? buildActions();
     this.modelCatalog = options.modelCatalog ?? null;
     this.lipSyncGain = options.lipSyncGain ?? 7.5;
     this.expressionAutoResetMs = Math.max(
@@ -141,6 +149,25 @@ export class ActivityStageHub {
       options.expressionAutoResetMs ?? DEFAULT_EXPRESSION_AUTO_RESET_MS,
     );
     this.now = options.now ?? Date.now;
+  }
+
+  /** 預覽與觀眾本機互動只取得已解析的行為，不能向其他觀眾送出控制訊息。 */
+  localAction(name: string) {
+    const key = actionKey(name);
+    const action = this.actions.actions.get(key);
+    if (!action) return;
+    const motion = this.modelCatalog?.profile.motions[key];
+    return { name: key, action, motion: typeof motion === "string" ? motion : undefined,
+      expression: this.modelCatalog?.resolveExpression(key)?.file };
+  }
+
+  expressionState(guildId: string) {
+    const names = this.rooms.get(guildId)?.snapshot.activeExpressions ?? [];
+    return "目前表情為" + (names.filter(name => this.actions.actions.has(name)).join("、") || "預設");
+  }
+
+  previewActions() {
+    return Array.from(this.actions.actions.keys(), name => this.localAction(name));
   }
 
   /** 取得或建立房間；只負責建立，不改寫既有房間的 channelId 或快照。 */
@@ -232,7 +259,7 @@ export class ActivityStageHub {
         activeGesture: null,
         updatedAt: this.now(),
       };
-      this.broadcast(room, { type: "live2d_update", room: cloneSnapshot(room.snapshot) });
+      this.broadcast(room, { type: "live2d_update", room: cloneSnapshot(room.snapshot, false) });
     }, this.expressionAutoResetMs);
     room.expressionResetTimer.unref?.();
   }
@@ -296,12 +323,13 @@ export class ActivityStageHub {
       next.lipSync = null;
     }
     room.snapshot = next;
-    this.broadcast(room, { type: "stage_update", room: cloneSnapshot(next) });
+    this.broadcast(room, { type: "stage_update", room: cloneSnapshot(next, false) });
   }
 
   /** 依該句 48kHz PCM 產生嘴型時間軸包並推播給指定語音房。 */
-  startLipSync(guildId: string, pcm48kStereo: Buffer): void {
-    const values = computeMouthEnvelopeFromPcm(pcm48kStereo, this.lipSyncGain, DEFAULT_LIPSYNC_FRAME_MS);
+  startLipSync(guildId: string, pcm48kStereo: Buffer, vocals?: Float32Array): void {
+    const values = vocals ? Array.from(vocals, rms => mouthFromLevel(rms, this.lipSyncGain))
+      : computeMouthEnvelopeFromPcm(pcm48kStereo, this.lipSyncGain, DEFAULT_LIPSYNC_FRAME_MS);
     if (values.length === 0) return;
     const room = this.getOrCreateRoom(guildId);
     room.lipSyncId += 1;
@@ -354,16 +382,21 @@ export class ActivityStageHub {
         shouldReset = true;
         continue;
       }
+      const key = actionKey(trimmed);
       const builtin = resolveBuiltinGesture(trimmed);
-      if (builtin) {
+      const action = this.actions.actions.get(key);
+      if (action && gesture) gesture.action = overlayBehavior(gesture.action, action);
+      if (action && !gesture) {
         room.gestureSide = room.gestureSide === 1 ? -1 : 1;
-        gesture = { name: builtin, startedAt: this.now(), side: room.gestureSide };
-        continue;
+        const motion = this.modelCatalog?.profile.motions[key];
+        gesture = { id: ++this.gestureSequence, name: builtin ?? key, action, startedAt: this.now(),
+          side: room.gestureSide, motion: typeof motion === "string" ? motion : undefined };
       }
-      const matchedExp = this.modelCatalog?.resolveExpression(trimmed);
+      if (builtin && !this.modelCatalog) continue;
+      const matchedExp = this.modelCatalog?.resolveExpression(action ? key : trimmed);
       if (matchedExp && !seenFiles.has(matchedExp.file)) {
         seenFiles.add(matchedExp.file);
-        exprNames.push(matchedExp.name);
+        exprNames.push(action ? key : matchedExp.name);
         exprFiles.push(matchedExp.file);
       } else if (!this.modelCatalog && !exprNames.includes(trimmed)) {
         // 未載入 Live2D 模型檔時，仍在階段 1 顯示情緒名稱供字幕／立繪反應使用
@@ -380,7 +413,7 @@ export class ActivityStageHub {
         activeGesture: null,
         updatedAt: this.now(),
       };
-      this.broadcast(room, { type: "live2d_update", room: cloneSnapshot(room.snapshot) });
+      this.broadcast(room, { type: "live2d_update", room: cloneSnapshot(room.snapshot, false) });
       return;
     }
 
@@ -394,7 +427,7 @@ export class ActivityStageHub {
       updatedAt: this.now(),
     };
     this.scheduleExpressionReset(room);
-    this.broadcast(room, { type: "live2d_update", room: cloneSnapshot(room.snapshot) });
+    this.broadcast(room, { type: "live2d_update", room: cloneSnapshot(room.snapshot, false) });
   }
 
   /** Bot 離開某伺服器語音房時重置該房狀態，並通知原頻道觀眾清空畫面（不影響其他伺服器）。 */

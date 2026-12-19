@@ -24,6 +24,7 @@
     "threads:login": "node scripts/threads-browser.mjs login",
     "download:asr": "node --disable-warning=ExperimentalWarning --import tsx src/voice/download-asr.ts",
     "download:asr:qwen3": "node --disable-warning=ExperimentalWarning --import tsx src/voice/download-asr.ts qwen3",
+    "live2d:inspect": "node --import tsx src/live2d/inspect.ts",
     "download:activity": "node --disable-warning=ExperimentalWarning --import tsx src/activity/download-vendor.ts",
     "test": "node --disable-warning=ExperimentalWarning --import tsx --test test/*.test.ts"
   },

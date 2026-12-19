@@ -984,7 +984,7 @@ function loadStageScript(options: { fetch?: (url: string, init: any) => Promise<
   const sockets: any[] = [];
   const timers: Array<{ fn: () => unknown; ms: number; cleared: boolean }> = [];
   const errors: string[] = [];
-  let fetchCount = 0, live2dCalls = 0;
+  let fetchCount = 0, live2dCalls = 0, reloads = 0;
   const stageState: any = { ws: null, lipSync: null, live2dReady: options.live2dReady ?? true };
   class MockSocket {
     handlers: Record<string, (event: any) => void> = {};
@@ -997,7 +997,8 @@ function loadStageScript(options: { fetch?: (url: string, init: any) => Promise<
   const bootstrap = runInNewContext(html.slice(start, end) + '; bootstrap', {
     URLSearchParams, Promise, Error, Math, AbortSignal, encodeURIComponent,
     BOOT: { clientId: "app" },
-    window: { location: { search: "?frame_id=f&instance_id=i", protocol: "https:", host: "example.test" } },
+    window: { location: { search: "?frame_id=f&instance_id=i", protocol: "https:", host: "example.test",
+      reload: () => { reloads++; } } },
     stageState, WebSocket: MockSocket, createDiscordSdk: async () => sdk,
     setTimeout: (fn: () => unknown, ms: number) => { timers.push({ fn, ms, cleared: false }); return timers.length; },
     clearTimeout: (id: number) => { if (id && timers[id - 1]) timers[id - 1].cleared = true; },
@@ -1019,6 +1020,7 @@ function loadStageScript(options: { fetch?: (url: string, init: any) => Promise<
     await list[0].fn();
   };
   return { bootstrap, stageState, sockets, timers, errors, pendingReconnects, runReconnect,
+    get reloads() { return reloads; },
     get fetchCount() { return fetchCount; }, get live2dCalls() { return live2dCalls; } };
 }
 
@@ -1095,6 +1097,50 @@ test("Activity Live2D 初始化期間 WebSocket 斷線仍會重新授權，且�
   assert.equal(stage.fetchCount, 2, "重連計時器觸發時不可被 authenticating 吞掉");
   assert.equal(stage.sockets.length, 2);
   assert.equal(stage.live2dCalls, 1, "Live2D 初始化進行中不可重複啟動");
+});
+
+test("Activity 同版本續期沿用模型，改版、換入口及啟停時先重載再接收新事件", async () => {
+  const a = { enabled: true, entryFile: "a.model3.json", revision: "v1" };
+  const disabled = { enabled: false };
+  for (const [first, next] of [
+    [a, { ...a, revision: "v2" }],
+    [{ enabled: true, entryFile: "a.model3.json" }, { enabled: true, entryFile: "b.model3.json" }],
+    [a, disabled], [disabled, a],
+  ] as const) {
+    let model: object = first;
+    const stage = loadStageScript({ fetch: async () => ({ ok: true,
+      json: async () => ({ access_token: "oauth-test", wsToken: "stage", model }) }) });
+    await stage.bootstrap();
+    stage.sockets.at(-1).handlers.close({ code: 4001 });
+    await stage.runReconnect();
+    assert.equal(stage.reloads, 0);
+    assert.equal(stage.sockets.length, 2);
+    model = next;
+    stage.sockets.at(-1).handlers.close({ code: 1006 });
+    await stage.runReconnect();
+    assert.equal(stage.reloads, 1);
+    assert.equal(stage.sockets.length, 2, "舊畫面不應連到新模型的 WebSocket");
+    assert.equal(stage.pendingReconnects().length, 0);
+  }
+});
+
+test("Activity 在舊模型初始化尚未完成時換模，也會重載頁面", async () => {
+  let revision = "v1";
+  const stage = loadStageScript({
+    live2dReady: false,
+    tryInitLive2d: () => new Promise<void>(() => {}),
+    fetch: async () => ({ ok: true, json: async () => ({
+      access_token: "oauth-test", wsToken: "stage", model: { enabled: true, entryFile: "actor.model3.json", revision },
+    }) }),
+  });
+  await stage.bootstrap();
+  assert.equal(stage.stageState.live2dInitializing, true);
+  revision = "v2";
+  stage.sockets[0].handlers.close({ code: 1006 });
+  await stage.runReconnect();
+  assert.equal(stage.reloads, 1);
+  assert.equal(stage.live2dCalls, 1);
+  assert.equal(stage.sockets.length, 1);
 });
 
 test("Activity 重新授權回 403 立即停止；5xx 指數退避且 8 次後停止", async () => {

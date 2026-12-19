@@ -1,3 +1,5 @@
+import { previewScript, previewStyle } from "./model-preview.js";
+import { avatarScript } from "./avatar-runtime.js";
 import { microphoneMarkup, microphoneScript, microphoneStyle } from "./stage-microphone.js";
 import { playerMarkup, playerScript, playerStyle } from "./player-page.js";
 
@@ -264,6 +266,7 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
   .error-detail { font-size: 14px; color: #e2e8f0; }
 ${microphoneStyle}
 ${playerStyle}
+  ${options.allowDevPreview ? previewStyle : ""}
 </style>
 </head>
 <body>
@@ -351,11 +354,14 @@ ${playerStyle}
       smoothedMouth: 0,
       activeExpressionFiles: [],
       activeExpressionData: new Map(),
+      motions: new Map(),
+      singing: false,
       activeGesture: null,
       blinkState: { nextAt: performance.now() + 2800, startedAt: 0 },
       live2dModel: null,
       live2dApp: null,
       live2dReady: false,
+      modelKey: undefined,
       viewMode: "half",
       fadeTimer: null,
       ws: null,
@@ -557,7 +563,7 @@ ${playerStyle}
       }
       if (room.activeGesture && room.activeGesture.name) {
         const gTag = document.createElement("span");
-        gTag.className = "pill";
+        gTag.className = "pill gesture";
         gTag.textContent = "動作：" + room.activeGesture.name;
         els.exprPills.appendChild(gTag);
       }
@@ -584,60 +590,20 @@ ${playerStyle}
       }
     }
 
-    function computeGestureOffset(gesture, nowMs) {
-      if (!gesture || !gesture.name) return null;
-      const elapsedSec = (nowMs - gesture.startedAt) / 1000;
-      if (elapsedSec < 0) return null;
-      const side = gesture.side === -1 ? -1 : 1;
-      const out = { angleX: 0, angleY: 0, angleZ: 0, eyeX: 0, eyeY: 0, brows: 0, scaleBoost: 0 };
-      if (gesture.name === "點頭") {
-        if (elapsedSec > 1.1) return null;
-        const p = elapsedSec / 1.1;
-        out.angleY = -18 * Math.sin(p * Math.PI) * Math.sin(p * Math.PI * 2);
-        return out;
-      }
-      if (gesture.name === "搖頭") {
-        if (elapsedSec > 1.25) return null;
-        const p = elapsedSec / 1.25;
-        out.angleX = 20 * side * Math.sin(p * Math.PI) * Math.sin(p * Math.PI * 3);
-        return out;
-      }
-      if (gesture.name === "歪頭") {
-        if (elapsedSec > 2.2) return null;
-        const p = elapsedSec / 2.2;
-        const env = p < 0.2 ? p / 0.2 : p > 0.78 ? (1 - p) / 0.22 : 1;
-        out.angleZ = 22 * side * env;
-        out.angleY = 4 * env;
-        return out;
-      }
-      if (gesture.name === "湊近") {
-        if (elapsedSec > 2.0) return null;
-        const p = elapsedSec / 2.0;
-        const env = p < 0.22 ? p / 0.22 : p > 0.75 ? (1 - p) / 0.25 : 1;
-        out.scaleBoost = 0.08 * env;
-        out.angleY = 5 * env;
-        return out;
-      }
-      if (gesture.name === "嚇一跳") {
-        if (elapsedSec > 1.05) return null;
-        const p = elapsedSec / 1.05;
-        const env = Math.exp(-p * 3.4) * Math.sin(Math.min(1, p * 4.5) * Math.PI * 0.5);
-        out.angleY = 12 * env;
-        out.brows = 0.45 * env;
-        out.scaleBoost = 0.05 * env;
-        return out;
-      }
-      if (gesture.name === "害羞") {
-        if (elapsedSec > 2.2) return null;
-        const p = elapsedSec / 2.2;
-        const env = p < 0.2 ? p / 0.2 : p > 0.78 ? (1 - p) / 0.22 : 1;
-        out.angleX = -16 * side * env;
-        out.angleY = -8 * env;
-        out.angleZ = 10 * side * env;
-        out.eyeX = 0.65 * side * env;
-        return out;
-      }
-      return null;
+    ${avatarScript()}
+
+    async function loadMotion(file) {
+      if (!file || stageState.motions.has(file)) return;
+      stageState.motions.set(file, null);
+      try {
+        const url = "/assets/model/" + file.split("/").map(encodeURIComponent).join("/");
+        const res = await fetch(apiUrl(url + "?token=" + encodeURIComponent(stageState.wsToken)), { credentials: "include" });
+        if (!res.ok) throw new Error();
+        const data = await res.json();
+        if (Array.isArray(data.Curves) && Number.isFinite(data.Meta?.Duration) && data.Meta.Duration > 0) {
+          stageState.motions.set(file, data);
+        }
+      } catch { stageState.motions.delete(file); }
     }
 
     function sampleMouthOpen(nowMs) {
@@ -697,6 +663,8 @@ ${playerStyle}
         baseModelX = w * 0.5;
         baseModelY = h * 0.53;
       }
+      baseModelScale *= stageState.camera?.scale ?? 1;
+      baseModelY += (stageState.camera?.offsetY ?? 0) * h;
       model.anchor.set(0.5, 0.5);
       model.scale.set(baseModelScale);
       model.position.set(baseModelX, baseModelY);
@@ -709,6 +677,23 @@ ${playerStyle}
         els.viewToggle.textContent = stageState.viewMode === "half" ? "切換全身" : "切換半身";
         layoutLive2dModel(stageState.live2dApp, stageState.live2dModel);
       });
+    }
+
+    ${options.allowDevPreview ? previewScript : ""}
+
+    function setupInteraction(info, bindings) {
+      // 觀眾互動只影響自己的視窗，播放或對話進行中仍優先呈現房間行為。
+      let cooldown = 0;
+      els.canvas.addEventListener("pointerdown", (event) => {
+        const now = performance.now();
+        if (stageState.activeGesture || stageState.singing || stageState.lipSync ||
+            now < cooldown || !info.greeting || (stageState.room?.state ?? "idle") !== "idle") return;
+        cooldown = now + 3500;
+        stageState.activeGesture = { ...info.greeting, local: true, startedAt: now, side: event.clientX < innerWidth / 2 ? -1 : 1 };
+        void loadMotion(info.greeting.motion);
+        if (info.greeting.expression) void loadExpressionFiles([info.greeting.expression]);
+      });
+      if (BOOT.allowDevPreview && info.preview) setupPreview(info, bindings);
     }
 
     async function tryInitLive2d(modelInfo) {
@@ -740,6 +725,7 @@ ${playerStyle}
         });
         app.stage.addChild(model);
         stageState.live2dApp = app;
+        stageState.camera = modelInfo.rig?.camera;
         layoutLive2dModel(app, model);
         window.addEventListener("resize", () => layoutLive2dModel(app, model));
 
@@ -747,83 +733,75 @@ ${playerStyle}
         // 讓頭髮、尾巴、耳朵物理與每幀嘴型／表情／6 種肢體動作立即生效且不被 loadParameters 覆蓋）
         const coreModel = model.internalModel && model.internalModel.coreModel;
         if (coreModel && typeof coreModel.setParameterValueById === "function") {
-          const rawParamIds =
-            coreModel._model && coreModel._model.parameters && coreModel._model.parameters.ids
-              ? new Set(coreModel._model.parameters.ids)
-              : null;
-          const hasParam = (id) => (rawParamIds ? rawParamIds.has(id) : true);
-          const useVbridgerHead = rawParamIds ? rawParamIds.has("AngleX") : false;
-          const useVbridgerBody = rawParamIds ? rawParamIds.has("PositionX") : false;
-          const hasJawOpen = rawParamIds ? rawParamIds.has("JawOpen") : false;
-
+          const table = coreModel._model?.parameters;
+          if (!table || !modelInfo.rig) throw new Error("無法取得模型控制資訊");
+          const ids = new Set(table.ids);
+          const bindings = bindRig(modelInfo.rig, table);
+          setupInteraction(modelInfo, bindings);
+          const locked = new Set(modelInfo.rig.outputs);
+          for (const b of bindings) if (b.axis === "mouthOpen") locked.add(b.id);
+          const write = (id, v) => {
+            if (ids.has(id) && Number.isFinite(v)) coreModel.setParameterValueById(id, v);
+          };
+          const weights = new Map();
+          let lastFrame = performance.now();
+          let lastPose;
           model.internalModel.updateNaturalMovements = function patchedNaturalMovements() {
-            const tNow = performance.now();
-            const tSec = tNow / 1000;
-            const breath = 0.5 + 0.5 * Math.sin(tSec * 1.9);
-            const idleX = Math.sin(tSec * 0.72) * 5.0;
-            const idleY = Math.sin(tSec * 0.96) * 2.8;
-            const idleZ = Math.sin(tSec * 0.55) * 3.8;
-            const blink = computeBlinkValue(tNow);
-            const gOff = computeGestureOffset(stageState.activeGesture, tNow);
-            const headX = idleX + (gOff ? gOff.angleX : 0);
-            const headY = idleY + (gOff ? gOff.angleY : 0);
-            const headZ = idleZ + (gOff ? gOff.angleZ : 0);
-
-            coreModel.setParameterValueById("ParamBreath", breath);
-            if (useVbridgerHead) {
-              coreModel.setParameterValueById("AngleX", headX);
-              coreModel.setParameterValueById("AngleY", headY);
-              coreModel.setParameterValueById("AngleZ", headZ);
-            } else {
-              coreModel.setParameterValueById("ParamAngleX", headX);
-              coreModel.setParameterValueById("ParamAngleY", headY);
-              coreModel.setParameterValueById("ParamAngleZ", headZ);
-            }
-            if (useVbridgerBody) {
-              coreModel.setParameterValueById("PositionX", headX * 0.45);
-              if (hasParam("PositionY")) coreModel.setParameterValueById("PositionY", headY * 0.35);
-              if (hasParam("PositionZ")) coreModel.setParameterValueById("PositionZ", headZ * 0.4);
-            } else {
-              coreModel.setParameterValueById("ParamBodyAngleX", headX * 0.35);
-            }
-            coreModel.setParameterValueById("ParamEyeLOpen", blink);
-            coreModel.setParameterValueById("ParamEyeROpen", blink);
-            if (gOff && (gOff.eyeX || gOff.eyeY)) {
-              coreModel.setParameterValueById("ParamEyeBallX", gOff.eyeX);
-              coreModel.setParameterValueById("ParamEyeBallY", gOff.eyeY);
-            }
-            if (gOff && gOff.brows) {
-              if (hasParam("ParamBrowLY")) coreModel.setParameterValueById("ParamBrowLY", gOff.brows);
-              if (hasParam("ParamBrowRY")) coreModel.setParameterValueById("ParamBrowRY", gOff.brows);
-            }
-            coreModel.setParameterValueById("ParamMouthOpenY", stageState.smoothedMouth);
-            if (hasJawOpen) {
-              coreModel.setParameterValueById("JawOpen", stageState.smoothedMouth * 0.65);
-            }
-
-            // 套用目前啟用中的 .exp3.json 表情參數
-            for (const relFile of stageState.activeExpressionFiles) {
-              const params = stageState.activeExpressionData.get(relFile);
-              if (!params) continue;
-              for (const p of params) {
-                if (!p || !p.Id || typeof p.Value !== "number") continue;
-                if (p.Blend === "Multiply" && typeof coreModel.getParameterValueById === "function") {
-                  const cur = coreModel.getParameterValueById(p.Id);
-                  coreModel.setParameterValueById(p.Id, cur * p.Value);
-                } else if (p.Blend === "Add" && typeof coreModel.getParameterValueById === "function") {
-                  const cur = coreModel.getParameterValueById(p.Id);
-                  coreModel.setParameterValueById(p.Id, cur + p.Value);
-                } else {
-                  coreModel.setParameterValueById(p.Id, p.Value);
+            const now = performance.now();
+            const dt = Math.min(0.15, Math.max(0, (now - lastFrame) / 1000));
+            lastFrame = now;
+            const event = stageState.activeGesture;
+            const elapsed = event ? (now - event.startedAt) / 1000 : 0;
+            const action = event?.action;
+            const offset = action?.gesture ? computeGesturePose(action.gesture, elapsed, event.side) : null;
+            const motion = stageState.motions.get(event?.motion);
+            const pose = mixPose({
+              time: now / 1000, state: stageState.room?.state ?? "idle", blink: computeBlinkValue(now),
+              mouth: stageState.smoothedMouth, action, offset, elapsed, singing: stageState.singing,
+              side: event?.side ?? 1,
+            });
+            if (lastPose) {
+              const alpha = 1 - Math.exp(-dt * (event ? 14 : 6));
+              for (const key of Object.keys(pose)) {
+                if (!key.startsWith("eyeOpen") && key !== "mouthOpen") {
+                  pose[key] = lastPose[key] + alpha * (pose[key] - lastPose[key]);
                 }
               }
             }
-
-            if (gOff && gOff.scaleBoost) {
-              model.scale.set(baseModelScale * (1 + gOff.scaleBoost));
-            } else {
-              model.scale.set(baseModelScale);
+            lastPose = pose;
+            if (stageState.calibrate) pose[stageState.calibrate.axis] = stageState.calibrate.value;
+            applyPose(bindings, pose, write);
+            // 原生動作只播一次。淡出後回到當前姿態，音訊和物理輸出保持獨立。
+            if (motion && elapsed >= 0 && elapsed < motion.Meta.Duration) {
+              const weight = Math.min(1, elapsed / 0.12, (motion.Meta.Duration - elapsed) / 0.18);
+              for (const curve of motion.Curves) {
+                if (curve?.Target !== "Parameter" || !ids.has(curve.Id) || locked.has(curve.Id)) continue;
+                const value = sampleCurve(curve.Segments, elapsed);
+                if (!Number.isFinite(value)) continue;
+                const current = coreModel.getParameterValueById(curve.Id);
+                write(curve.Id, current + weight * (value - current));
+              }
             }
+            if (event && !offset && elapsed > Math.max(action?.duration ?? 0, motion?.Meta.Duration ?? 0)) {
+              if (stageState.activeGesture === event) {
+                stageState.activeGesture = null;
+                if (event.local && event.expression) void loadExpressionFiles(stageState.room?.activeExpressionFiles || []);
+                els.exprPills.querySelector(".gesture")?.remove();
+              }
+            }
+            for (const file of stageState.activeExpressionFiles) if (!weights.has(file)) weights.set(file, 0);
+            for (const [file, prev] of weights) {
+              const w = Math.max(0, Math.min(1, prev + (stageState.activeExpressionFiles.includes(file) ? 1 : -1) * dt * 5));
+              if (w === 0) { weights.delete(file); continue; }
+              weights.set(file, w);
+              for (const p of stageState.activeExpressionData.get(file) || []) {
+                if (!p || !ids.has(p.Id) || locked.has(p.Id) || !Number.isFinite(p.Value)) continue;
+                const cur = coreModel.getParameterValueById(p.Id);
+                const value = p.Blend === "Multiply" ? cur * p.Value : p.Blend === "Overwrite" ? p.Value : cur + p.Value;
+                write(p.Id, cur + w * (value - cur));
+              }
+            }
+            model.scale.set(baseModelScale * (1 + Math.max(0, -(offset?.posZ ?? 0)) * 0.019));
           };
         }
 
@@ -839,7 +817,7 @@ ${playerStyle}
         els.fallbackStage.classList.add("hidden");
         els.modePill.textContent = "Live2D：" + (modelInfo.name || "大肥魚");
       } catch (err) {
-        console.warn("[activity] Live2D 初始化降級為 2D 語音舞台：", err);
+        console.warn("[activity] Live2D 初始化失敗，已降級為語音舞台");
         els.modePill.textContent = "語音舞台（Live2D 降級）";
         els.fallbackHint.textContent = "Live2D 未就緒，已自動切換為動態語音舞台";
       }
@@ -871,6 +849,8 @@ ${playerStyle}
     stageState.player = createStagePlayer();
 
     function handleServerMessage(msg) {
+      if (msg?.type === "player") stageState.singing = !msg.paused;
+      if (msg?.type === "player_end") stageState.singing = false;
       if (msg?.type === "player" || msg?.type === "player_end" || msg?.type === "player_error") {
         stageState.player.receive(msg);
         return;
@@ -880,26 +860,24 @@ ${playerStyle}
         const room = msg.room;
         if (!room) return;
         stageState.room = room;
-        stageState.activeGesture = room.activeGesture
-          ? { name: room.activeGesture.name, side: room.activeGesture.side, startedAt: performance.now() }
-          : null;
-        if (room.lipSync && Array.isArray(room.lipSync.values)) {
-          stageState.lipSync = room.lipSync;
-          stageState.lipSyncLocalStart = performance.now();
-        } else if (msg.type === "snapshot") {
-          stageState.lipSync = null;
-        }
-        renderRoomSubtitle(room);
+        syncTimeline(stageState, room.activeGesture, room.lipSync, msg.serverNow ?? room.updatedAt,
+          performance.now(), msg.type === "snapshot");
+        void loadMotion(stageState.activeGesture?.motion);
+        renderRoomSubtitle({ ...room, activeGesture: stageState.activeGesture });
         stageState.player.syncSubtitle();
         void loadExpressionFiles(room.activeExpressionFiles || []);
         return;
       }
       if (msg.type === "lipsync_start" && msg.lipSync) {
-        stageState.lipSync = msg.lipSync;
-        stageState.lipSyncLocalStart = performance.now();
+        if (stageState.lipSync?.id !== msg.lipSync.id) {
+          stageState.lipSync = msg.lipSync;
+          const elapsed = Math.max(0, (msg.serverNow ?? msg.lipSync.startedAt) - msg.lipSync.startedAt);
+          stageState.lipSyncLocalStart = performance.now() - elapsed;
+        }
         return;
       }
       if (msg.type === "lipsync_stop") {
+        stageState.smoothedMouth = 0;
         stageState.lipSync = null;
       }
     }
@@ -926,7 +904,7 @@ ${playerStyle}
           stageState.authFailures = 0;
         }, WS_STABLE_MS);
         hideError();
-        setConnStatus("已連線語音房", "live");
+        setConnStatus(stageState.localPreview ? "本機預覽" : "已連線語音房", "live");
       });
       ws.addEventListener("message", (ev) => {
         if (stageState.ws !== ws) return;
@@ -938,6 +916,9 @@ ${playerStyle}
         if (stageState.ws !== ws) return;
         stageState.ws = null;
         stageState.player?.clear();
+        stageState.singing = false;
+        stageState.activeGesture = null;
+        stageState.activeExpressionFiles = [];
         stageState.lipSync = null;
         clearTimeout(stageState.reconnectTimer);
         clearTimeout(stageState.stableTimer);
@@ -1009,6 +990,7 @@ ${playerStyle}
       try {
         let authResJson;
         if (!isDiscordFrame && BOOT.allowDevPreview) {
+          stageState.localPreview = true;
           setConnStatus("本機預覽驗證中…", "warn");
           const previewGuild = urlParams.get("guild") || "dev-preview";
           const res = await fetch(apiUrl("/api/activity/dev-auth"), {
@@ -1077,6 +1059,17 @@ ${playerStyle}
           }
         }
 
+        // 首次授權就記住模型版本，涵蓋尚在載入中的換模。相同版本續期時保留原有畫面。
+        const model = authResJson.model;
+        const modelKey = model?.enabled ? JSON.stringify([model.entryFile, model.revision]) : "";
+        if (stageState.modelKey !== undefined && stageState.modelKey !== modelKey) {
+          // 後端重啟可能同時更換校正及同名的素材，避免舊渲染器接收新舞台事件。
+          stageState.reconnectStopped = true;
+          setConnStatus("模型已更新，重新載入舞台…", "warn");
+          window.location.reload();
+          return;
+        }
+        stageState.modelKey = modelKey;
         stageState.wsToken = authResJson.wsToken;
         // 不在此歸零失敗計數：授權成功不代表 WebSocket 可連上，僅在連線穩定後歸零。
         connectWebSocket(authResJson.wsToken);

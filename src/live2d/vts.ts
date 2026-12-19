@@ -1,3 +1,5 @@
+import { VOCAL_FRAME_MS } from "../voice/vocal-envelope.js";
+import { actionKey, overlayBehavior, type ActionLibrary } from "./actions.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -5,6 +7,11 @@ import type { VtsConfig } from "../config.js";
 import type { AgentTool } from "../tools/tools.js";
 import { toTraditionalTaiwan } from "../core/traditional.js";
 import { PCM_BYTES_PER_SECOND } from "../voice/voice.js";
+
+import { BUILTIN_VTS_GESTURES, computeGesturePose, mixPose, resolveBuiltinGesture,
+  type VtsActivityState, type VtsGestureName, type Behavior } from "./behavior.js";
+export { BUILTIN_VTS_GESTURES, computeGesturePose, resolveBuiltinGesture,
+  type VtsActivityState, type VtsGestureName, type GesturePoseOffset } from "./behavior.js";
 
 const API_NAME = "VTubeStudioPublicAPI";
 const API_VERSION = "1.0";
@@ -16,171 +23,6 @@ const MOTION_TICK_MS = 33; // ~30 FPS（擬真鏡頭追蹤主迴圈）
 const INITIAL_RECONNECT_MS = 3000;
 const MAX_RECONNECT_MS = 30000;
 const LIPSYNC_NOISE_FLOOR = 0.012;
-
-export type VtsActivityState = "idle" | "listening" | "thinking" | "speaking";
-
-export const BUILTIN_VTS_GESTURES = [
-  "點頭",
-  "搖頭",
-  "歪頭",
-  "湊近",
-  "嚇一跳",
-  "害羞",
-] as const;
-
-export type VtsGestureName = (typeof BUILTIN_VTS_GESTURES)[number];
-
-const GESTURE_ALIASES: Record<string, VtsGestureName> = {
-  點頭: "點頭",
-  nod: "點頭",
-  搖頭: "搖頭",
-  shake: "搖頭",
-  歪頭: "歪頭",
-  tilt: "歪頭",
-  湊近: "湊近",
-  lean_in: "湊近",
-  leanin: "湊近",
-  嚇一跳: "嚇一跳",
-  驚訝: "嚇一跳",
-  surprised: "嚇一跳",
-  jump: "嚇一跳",
-  害羞: "害羞",
-  shy: "害羞",
-};
-
-export interface GesturePoseOffset {
-  angleX: number;
-  angleY: number;
-  angleZ: number;
-  posX: number;
-  posY: number;
-  posZ: number;
-  eyeX: number;
-  eyeY: number;
-  brows: number;
-  eyeOpenBoost: number;
-}
-
-/** 將使用者或模型輸出名稱解析為內建的通用真人肢體動作（支援繁簡與英文別名）。 */
-export function resolveBuiltinGesture(raw: string): VtsGestureName | null {
-  const norm = toTraditionalTaiwan(raw).trim().toLowerCase();
-  return GESTURE_ALIASES[norm] ?? null;
-}
-
-/** 計算內建肢體動作在指定秒數下的平滑姿勢偏移；超過動作時長後回傳 null。 */
-export function computeGesturePose(
-  gesture: VtsGestureName,
-  elapsedSec: number,
-  side: 1 | -1 = 1,
-): GesturePoseOffset | null {
-  const zero: GesturePoseOffset = {
-    angleX: 0,
-    angleY: 0,
-    angleZ: 0,
-    posX: 0,
-    posY: 0,
-    posZ: 0,
-    eyeX: 0,
-    eyeY: 0,
-    brows: 0,
-    eyeOpenBoost: 0,
-  };
-  if (elapsedSec < 0) return zero;
-
-  switch (gesture) {
-    case "點頭": {
-      const dur = 1.1;
-      if (elapsedSec >= dur) return null;
-      const p = elapsedSec / dur;
-      const env = Math.sin(p * Math.PI);
-      const wave = -Math.sin(p * Math.PI * 4); // 兩次自然點頭
-      return {
-        ...zero,
-        angleY: wave * 13 * env,
-        posY: wave * 0.9 * env,
-        brows: 0.12 * env,
-      };
-    }
-    case "搖頭": {
-      const dur = 1.2;
-      if (elapsedSec >= dur) return null;
-      const p = elapsedSec / dur;
-      const env = Math.sin(p * Math.PI);
-      const wave = Math.sin(p * Math.PI * 4) * side;
-      return {
-        ...zero,
-        angleX: wave * 20 * env,
-        angleZ: -wave * 6 * env,
-        posX: wave * 0.8 * env,
-      };
-    }
-    case "歪頭": {
-      const dur = 2.1;
-      if (elapsedSec >= dur) return null;
-      const p = elapsedSec / dur;
-      const env = p < 0.2 ? p / 0.2 : p > 0.78 ? (1 - p) / 0.22 : 1;
-      const ease = env * env * (3 - 2 * env);
-      return {
-        ...zero,
-        angleZ: 18 * side * ease,
-        angleY: 5 * ease,
-        angleX: -5 * side * ease,
-        posX: 1.2 * side * ease,
-        eyeX: -0.22 * side * ease,
-        brows: 0.2 * ease,
-      };
-    }
-    case "湊近": {
-      const dur = 2.0;
-      if (elapsedSec >= dur) return null;
-      const p = elapsedSec / dur;
-      const env = p < 0.22 ? p / 0.22 : p > 0.78 ? (1 - p) / 0.22 : 1;
-      const ease = env * env * (3 - 2 * env);
-      return {
-        ...zero,
-        posZ: -4.2 * ease,
-        posY: 0.9 * ease,
-        angleY: 4 * ease,
-        angleZ: -6 * side * ease,
-        brows: 0.18 * ease,
-      };
-    }
-    case "嚇一跳": {
-      const dur = 1.05;
-      if (elapsedSec >= dur) return null;
-      const p = elapsedSec / dur;
-      const env = Math.exp(-p * 3.4) * Math.sin(Math.min(1, p * 4.5) * Math.PI * 0.5);
-      const bounce = Math.sin(p * Math.PI * 2.5);
-      return {
-        ...zero,
-        posY: 2.3 * env * Math.max(-0.2, bounce),
-        posZ: 2.8 * env,
-        angleY: 11 * env,
-        angleZ: 7 * side * env,
-        brows: 0.42 * env,
-        eyeOpenBoost: 0.3 * env,
-      };
-    }
-    case "害羞": {
-      const dur = 2.2;
-      if (elapsedSec >= dur) return null;
-      const p = elapsedSec / dur;
-      const env = p < 0.2 ? p / 0.2 : p > 0.78 ? (1 - p) / 0.22 : 1;
-      const ease = env * env * (3 - 2 * env);
-      const sway = Math.sin(elapsedSec * 4.5) * 2.5;
-      return {
-        ...zero,
-        angleX: -17 * side * ease + sway * ease,
-        angleY: -9 * ease,
-        angleZ: 11 * side * ease,
-        posX: -1.1 * side * ease,
-        eyeX: 0.72 * side * ease,
-        eyeY: -0.22 * ease,
-        brows: -0.1 * ease,
-      };
-    }
-  }
-}
 
 export interface VtsStatus {
   enabled: boolean;
@@ -326,7 +168,10 @@ export function computeMouthOpenFromPcm(
     const normalized = pcm48kStereo.readInt16LE(i * 2) / 32768;
     sumSq += normalized * normalized;
   }
-  const rms = Math.sqrt(sumSq / sampleCount);
+  return mouthFromLevel(Math.sqrt(sumSq / sampleCount), gain, noiseFloor);
+}
+
+export function mouthFromLevel(rms: number, gain: number, noiseFloor = LIPSYNC_NOISE_FLOOR) {
   if (rms <= noiseFloor) return 0;
   const scaled = Math.min(1, (rms - noiseFloor) * gain);
   return Math.round(Math.pow(scaled, 0.7) * 1000) / 1000;
@@ -380,6 +225,8 @@ export class VtsAdapter {
 
   private currentMouthOpen = 0;
   private currentModelName = "";
+  private modelRevision = 0;
+  private modelReady = false;
   private readonly activeExpressions = new Set<string>();
   private readonly initialActiveExpressions = new Set<string>();
   private cachedExpressions: VtsExpressionInfo[] = [];
@@ -393,8 +240,8 @@ export class VtsAdapter {
   // 擬真鏡頭追蹤狀態（30 FPS 平滑緩動）
   private activityState: VtsActivityState = "idle";
   private thinkingSide: 1 | -1 = 1;
-  private activeGesture: { name: VtsGestureName; startedAt: number; side: 1 | -1 } | null = null;
-  private activeLipSync: { pcm: Buffer; startedAt: number; smoothed: number } | null = null;
+  private activeGesture: { name?: VtsGestureName; action?: Behavior; startedAt: number; side: 1 | -1 } | null = null;
+  private activeLipSync: { vocals?: Float32Array; pcm: Buffer; startedAt: number; smoothed: number } | null = null;
   private lastMotionTickAt = Date.now();
   private motionElapsedSec = 0;
   private nextBlinkAt = Date.now() + 2600;
@@ -479,14 +326,8 @@ export class VtsAdapter {
       this.socket = null;
       this.connected = false;
       this.authenticated = false;
-      this.currentModelName = "";
-      this.cachedExpressions = [];
-      this.cachedHotkeys = [];
-      this.cachedParameterBounds.clear();
-      this.initialActiveExpressions.clear();
-      this.activeGesture = null;
+      this.invalidateModel();
       this.activityState = "idle";
-      this.clearExpressionResetTimer();
       this.stopLipSyncLocalOnly();
       this.stopIdleLoop();
       this.rejectAllPending("VTube Studio 連線已中斷");
@@ -514,6 +355,26 @@ export class VtsAdapter {
     }, delay);
   }
 
+  /** 舊模型的非同步回應不可再修改新模型，重新探索完成前也不送出舊的追蹤值。 */
+  private invalidateModel(): void {
+    this.modelRevision++;
+    this.modelReady = false;
+    this.currentModelName = "";
+    this.clearExpressionResetTimer();
+    this.activeExpressions.clear();
+    this.initialActiveExpressions.clear();
+    this.cachedExpressions = [];
+    this.cachedHotkeys = [];
+    this.cachedParameterBounds.clear();
+    this.activeGesture = null;
+  }
+
+  private requireModel(revision: number): void {
+    if (!this.modelReady || revision !== this.modelRevision) {
+      throw new Error("Live2D 模型已變更或尚未就緒");
+    }
+  }
+
   private handleMessage(raw: unknown): void {
     const text = typeof raw === "string" ? raw : String(raw ?? "");
     if (!text.trim()) return;
@@ -528,13 +389,10 @@ export class VtsAdapter {
       return;
     }
     if (payload.messageType === "ModelLoadedEvent") {
+      this.invalidateModel();
       if (payload.data?.modelLoaded === true) {
-        const modelName =
-          typeof payload.data.modelName === "string" && payload.data.modelName.trim()
-            ? payload.data.modelName.trim()
-            : "新模型";
-        this.log(`偵測到切換 Live2D 模型「${modelName}」，重新同步表情與動作…`);
-        this.activeExpressions.clear();
+        this.currentModelName = typeof payload.data.modelName === "string" ? payload.data.modelName.trim() : "";
+        this.log("偵測到切換 Live2D 模型，重新同步表情與動作…");
         void this.refreshCapabilities();
       }
       return;
@@ -652,8 +510,8 @@ export class VtsAdapter {
 
   private onAuthenticated(): void {
     this.authenticated = true;
-    this.log(`已連線並完成 VTube Studio 認證（${this.options.config.wsUrl}）`);
-    this.injectMouthOpen(0);
+    this.log("已連線並完成 VTube Studio 認證");
+    const revision = this.modelRevision;
     if (this.options.config.idleMotion) {
       this.startIdleLoop();
     }
@@ -663,7 +521,7 @@ export class VtsAdapter {
     }).catch(() => undefined);
     void this.refreshCapabilities().then(() => {
       // 若前一次異常中斷遺留白名單表情，連線完成時先歸位預設（不動非白名單配件與初始開啟服裝）
-      if (Object.keys(this.options.config.expressions).length > 0) {
+      if (revision === this.modelRevision && Object.keys(this.options.config.expressions).length > 0) {
         void this.resetExpressions();
       }
     });
@@ -695,6 +553,45 @@ export class VtsAdapter {
       this.thinkingSide = Math.random() < 0.5 ? 1 : -1;
     }
     this.activityState = state;
+  }
+
+  /** 行為與模型分開解析。只允許已知行為及對應模型的表情／動畫。 */
+  async perform(name: string, library: ActionLibrary, extra?: string): Promise<boolean> {
+    if (!this.authenticated || !this.modelReady) return false;
+    const key = actionKey(name);
+    if (key === "reset" || key === "重設") return this.applyDirective("reset");
+    const action = library.actions.get(key);
+    if (!action || this.isExcludedAction(key)) return false;
+    const secondary = extra && !this.isExcludedAction(extra) ? library.actions.get(extra) : undefined;
+    if (this.options.config.idleMotion) {
+      this.activeGesture = { action: overlayBehavior(action, secondary), name: action.gesture,
+        startedAt: Date.now(), side: Math.random() < 0.5 ? 1 : -1 };
+    }
+    const map = library.vts.get(this.currentModelName);
+    const revision = this.modelRevision;
+    const keys = extra && secondary ? [extra, key] : [key];
+    const labels = keys.filter(k => !this.isExcludedAction(map?.get(k) ?? k))
+      .map(k => ({ key: k, normalized: normalizeLabel(map?.get(k) ?? k) }));
+    const auto = this.options.config.autoDiscover !== false;
+    const whitelist = this.options.config.expressions;
+    const allowed = Object.keys(whitelist).filter(k => !this.isExcludedAction(k) && !this.isExcludedAction(whitelist[k]!));
+    const matches = labels.map(({ key, normalized }) => {
+      // 舊設定可能使用 happy、shy 等別名。明確指定的模型映射優先於通用別名。
+      const configured = allowed.find(k => normalizeLabel(k) === normalized)
+        ?? (!map?.has(key) ? allowed.find(k => actionKey(k) === key) : undefined);
+      if (configured) return configured;
+      if (auto) return this.cachedExpressions.find(e =>
+        !this.initialActiveExpressions.has(e.file) && !this.isExcludedAction(e.file) && !this.isExcludedAction(e.name)
+        && [e.name, e.file].some(label => normalizeLabel(label) === normalized))?.file;
+    });
+    const expression = matches.find(Boolean);
+    const hotkey = auto && this.cachedHotkeys.find(h => h.type === "TriggerAnimation" &&
+      !this.isExcludedAction(h.file) && labels.some(({ normalized }) => normalized === normalizeLabel(h.name)));
+    try {
+      if (expression) await this.replaceExpression(expression);
+      if (hotkey && revision === this.modelRevision) await this.triggerHotkey(hotkey.id);
+    } catch { /* 原生資源不可用時仍保留通用姿態 */ }
+    return revision === this.modelRevision;
   }
 
   /** 觸發內建真人肢體動作（點頭、搖頭、歪頭、湊近、嚇一跳、害羞）。 */
@@ -735,7 +632,9 @@ export class VtsAdapter {
             startByte,
             Math.min(this.activeLipSync.pcm.length, startByte + bytesPerWindow),
           );
-          const targetMouth = computeMouthOpenFromPcm(slice, this.options.config.lipSyncGain);
+          const targetMouth = this.activeLipSync.vocals
+            ? mouthFromLevel(this.activeLipSync.vocals[Math.floor(elapsedMs / VOCAL_FRAME_MS)] ?? 0, this.options.config.lipSyncGain)
+            : computeMouthOpenFromPcm(slice, this.options.config.lipSyncGain);
           this.activeLipSync.smoothed = this.activeLipSync.smoothed * 0.35 + targetMouth * 0.65;
           mouthVal =
             this.activeLipSync.smoothed < 0.02
@@ -786,82 +685,22 @@ export class VtsAdapter {
         };
       }
 
-      // 4) 依目前對話狀態決定目標姿態（idle / thinking / speaking）
-      const breathY = Math.sin(t * 1.65) * 0.65;
-      const microX = Math.sin(t * 0.73) * 2.4 + Math.cos(t * 0.41) * 1.5;
-      const microZ = Math.cos(t * 0.59) * 2.2;
-
+      const event = this.activeGesture;
+      const elapsed = event ? (now - event.startedAt) / 1000 : 0;
+      const offset = event?.name ? computeGesturePose(event.name, elapsed, event.side) : null;
+      if (!offset && elapsed >= (event?.action?.duration ?? 0)) this.activeGesture = null;
       const isSpeaking = this.activityState === "speaking" || this.activeLipSync !== null;
-      let targetAngleX = this.driftTarget.angleX + microX;
-      let targetAngleY = this.driftTarget.angleY + Math.sin(t * 0.52) * 2.0;
-      let targetAngleZ = this.driftTarget.angleZ + microZ;
-      let targetPosX = this.driftTarget.posX + Math.sin(t * 0.47) * 0.4;
-      let targetPosY = this.driftTarget.posY + breathY;
-      let targetPosZ = Math.sin(t * 0.38) * 0.45;
-      const neutralBrows = this.getParamMidpoint("Brows", 0.5);
-      let targetEyeX = this.gazeTarget.x;
-      let targetEyeY = this.gazeTarget.y;
-      let targetBrows = neutralBrows + Math.sin(t * 0.5) * 0.04;
-
-      if (isSpeaking) {
-        // 說話時眼神回到看著對方，並跟著語音音量與節奏自然點頭擺動
-        const cadence = Math.sin(t * 3.1);
-        const sway = Math.sin(t * 1.7);
-        targetAngleX = sway * 10.5 + Math.cos(t * 0.85) * 3.5;
-        targetAngleY = -mouthVal * 7.5 + cadence * 3.5 + 1.5;
-        targetAngleZ = Math.cos(t * 1.9) * 8.5;
-        targetPosX = sway * 1.0;
-        targetPosY = breathY * 0.6 + mouthVal * 0.65;
-        targetPosZ = -1.3; // 講話時微微湊近顯得投入
-        targetEyeX = Math.sin(t * 0.9) * 0.12;
-        targetEyeY = Math.cos(t * 0.7) * 0.08;
-        targetBrows = 0.54 + mouthVal * 0.24;
-      } else if (this.activityState === "listening") {
-        // 正在聽對方講話：專注看著鏡頭、微微湊近並輕輕跟著晃動傾聽
-        targetAngleX = Math.sin(t * 0.85) * 4.5;
-        targetAngleY = 2.0 + Math.sin(t * 1.6) * 2.5;
-        targetAngleZ = 4.5 * Math.sin(t * 0.65);
-        targetPosX = Math.sin(t * 0.5) * 0.5;
-        targetPosY = 0.25 + breathY * 0.55;
-        targetPosZ = -0.9;
-        targetEyeX = Math.sin(t * 0.6) * 0.08;
-        targetEyeY = 0.04;
-        targetBrows = 0.58;
-      } else if (this.activityState === "thinking") {
-        // 思考時微微歪頭、眼神往斜上方瞄
-        targetAngleX = 8 * this.thinkingSide + Math.sin(t * 0.7) * 2.5;
-        targetAngleY = 6.5 + Math.sin(t * 0.9) * 1.5;
-        targetAngleZ = 13.5 * this.thinkingSide + Math.cos(t * 0.8) * 2.0;
-        targetPosX = 0.8 * this.thinkingSide;
-        targetPosY = 0.4 + breathY * 0.5;
-        targetPosZ = 0.5;
-        targetEyeX = 0.62 * this.thinkingSide;
-        targetEyeY = 0.52;
-        targetBrows = 0.65;
-      }
-
-      // 5) 疊加主動肢體動作（點頭／搖頭／歪頭／湊近／嚇一跳／害羞）
-      if (this.activeGesture) {
-        const gElapsed = (now - this.activeGesture.startedAt) / 1000;
-        const offset = computeGesturePose(this.activeGesture.name, gElapsed, this.activeGesture.side);
-        if (!offset) {
-          this.activeGesture = null;
-        } else {
-          targetAngleX += offset.angleX;
-          targetAngleY += offset.angleY;
-          targetAngleZ += offset.angleZ;
-          targetPosX += offset.posX;
-          targetPosY += offset.posY;
-          targetPosZ += offset.posZ;
-          targetEyeX += offset.eyeX;
-          targetEyeY += offset.eyeY;
-          targetBrows += offset.brows;
-          if (offset.eyeOpenBoost > 0 && eyeOpenLeft > 0) {
-            eyeOpenLeft = this.clampToParam("EyeOpenLeft", eyeOpenLeft + offset.eyeOpenBoost, 0, 1);
-            eyeOpenRight = this.clampToParam("EyeOpenRight", eyeOpenRight + offset.eyeOpenBoost, 0, 1);
-          }
-        }
-      }
+      const pose = mixPose({
+        time: t, state: isSpeaking ? "speaking" : this.activityState, mouth: mouthVal, blink: eyeOpenLeft,
+        side: event?.side ?? this.thinkingSide, drift: this.driftTarget, gaze: this.gazeTarget,
+        offset, action: event?.action, elapsed, singing: !!this.activeLipSync?.vocals,
+      });
+      const targetAngleX = pose.headYaw * 30, targetAngleY = pose.headPitch * 30, targetAngleZ = pose.headRoll * 30;
+      const targetPosX = pose.bodyYaw * 6, targetPosY = pose.bodyPitch * 6, targetPosZ = pose.bodyRoll * 6;
+      const targetEyeX = pose.gazeX, targetEyeY = pose.gazeY;
+      const targetBrows = this.getParamMidpoint("Brows", 0.5) + (pose.browLeft + pose.browRight) / 4;
+      eyeOpenLeft = this.clampToParam("EyeOpenLeft", pose.eyeOpenLeft, 0, 1);
+      eyeOpenRight = this.clampToParam("EyeOpenRight", pose.eyeOpenRight, 0, 1);
 
       // 6) 指數平滑阻尼，所有狀態與動作切換像真人一樣自然柔順（上下限優先對齊 VTS 動態回報的實際範圍）
       const bodyAlpha = 1 - Math.exp(-(this.activeGesture ? 11 : isSpeaking ? 7.5 : 3.2) * dt);
@@ -880,7 +719,7 @@ export class VtsAdapter {
       const r2 = (v: number): number => Math.round(v * 100) / 100;
       const mouthClamped = this.clampToParam("MouthOpen", mouthVal, 0, 1);
       const voiceClamped = this.clampToParam("VoiceVolume", mouthVal, 0, 1);
-      const smile = Math.round(this.clampToParam("MouthSmile", 0.65 + mouthClamped * 0.2, 0, 1) * 1000) / 1000;
+      const smile = Math.round(this.clampToParam("MouthSmile", 0.5 + pose.smile * 0.5, 0, 1) * 1000) / 1000;
 
       void this.injectParameters([
         { id: "FaceAngleX", value: r2(p.angleX) },
@@ -933,7 +772,7 @@ export class VtsAdapter {
   }
 
   private injectParameters(values: Array<{ id: string; value: number }>): Promise<void> {
-    if (!this.authenticated) return Promise.resolve();
+    if (!this.authenticated || !this.modelReady) return Promise.resolve();
     const filtered =
       this.cachedParameterBounds.size > 0
         ? values.filter((v) => this.cachedParameterBounds.has(v.id))
@@ -972,13 +811,13 @@ export class VtsAdapter {
   }
 
   /** 依正在播放的 48kHz stereo PCM 即時驅動 Live2D 嘴型。 */
-  startLipSyncForPcm(pcm48kStereo: Buffer): void {
+  startLipSyncForPcm(pcm48kStereo: Buffer, vocals?: Float32Array): void {
     this.stopLipSyncLocalOnly();
     if (!this.authenticated || pcm48kStereo.length === 0) return;
 
     // 若 30 FPS 動態主迴圈正在執行，直接交由主迴圈於同一幀整合送出（零封包衝突）
     if (this.idleTimer) {
-      this.activeLipSync = { pcm: pcm48kStereo, startedAt: Date.now(), smoothed: 0 };
+      this.activeLipSync = { vocals, pcm: pcm48kStereo, startedAt: Date.now(), smoothed: 0 };
       return;
     }
 
@@ -1001,7 +840,9 @@ export class VtsAdapter {
         startByte,
         Math.min(pcm48kStereo.length, startByte + bytesPerWindow),
       );
-      const target = computeMouthOpenFromPcm(slice, this.options.config.lipSyncGain);
+      const target = vocals
+        ? mouthFromLevel(vocals[Math.floor(elapsedMs / VOCAL_FRAME_MS)] ?? 0, this.options.config.lipSyncGain)
+        : computeMouthOpenFromPcm(slice, this.options.config.lipSyncGain);
       // 平滑開合避免畫面抖動
       smoothed = smoothed * 0.35 + target * 0.65;
       this.injectMouthOpen(smoothed < 0.02 ? 0 : Math.round(smoothed * 1000) / 1000);
@@ -1126,6 +967,7 @@ export class VtsAdapter {
     parameters: VtsParameterInfo[];
   }> {
     if (!this.authenticated) return { expressions: [], hotkeys: [], parameters: [] };
+    const revision = this.modelRevision;
     const [modelData, expressions, hotkeys, parameters] = await Promise.all([
       this.sendRequest("CurrentModelRequest", {}).catch(() => ({})),
       this.listExpressions().catch(() => []),
@@ -1136,6 +978,11 @@ export class VtsAdapter {
       typeof (modelData as Record<string, unknown>).modelName === "string"
         ? String((modelData as Record<string, unknown>).modelName).trim()
         : "";
+    if (revision !== this.modelRevision || !this.authenticated) return { expressions: [], hotkeys: [], parameters: [] };
+    if ((modelData as Record<string, unknown>).modelLoaded === false) {
+      this.invalidateModel();
+      return { expressions: [], hotkeys: [], parameters: [] };
+    }
     if (modelName) this.currentModelName = modelName;
 
     this.cachedExpressions = expressions;
@@ -1168,15 +1015,11 @@ export class VtsAdapter {
       }
     }
 
-    const summary = this.collectPromptCapabilities();
-    const modelLabel = this.currentModelName ? `模型「${this.currentModelName}」` : "目前模型";
-    const exprLabel = summary.exprNames.length > 0 ? summary.exprNames.join("、") : "無";
-    const modelActionLabel =
-      summary.hotkeyNames.length > 0 ? summary.hotkeyNames.join("、") : "無";
-    const paramPart = parameters.length > 0 ? `｜追蹤參數(${parameters.length})` : "";
-    this.log(
-      `${modelLabel}已同步｜表情(${summary.exprNames.length})：${exprLabel}｜模型動畫(${summary.hotkeyNames.length})：${modelActionLabel}${paramPart}`,
-    );
+    if (!this.modelReady) {
+      this.modelReady = true;
+      this.injectMouthOpen(this.currentMouthOpen);
+    }
+    this.log(`模型同步完成，表情 ${expressions.length} 個，快捷鍵 ${hotkeys.length} 個，追蹤參數 ${parameters.length} 個`);
     return { expressions, hotkeys, parameters };
   }
 
@@ -1251,8 +1094,11 @@ export class VtsAdapter {
       throw new Error("尚未連線到 VTube Studio");
     }
     const trimmed = nameOrId.trim();
+    const revision = this.modelRevision;
+    this.requireModel(revision);
     const hotkeys =
       this.cachedHotkeys.length > 0 ? this.cachedHotkeys : await this.listHotkeys().catch(() => []);
+    this.requireModel(revision);
     const lower = trimmed.toLowerCase();
     const norm = normalizeLabel(trimmed);
     const matched = hotkeys.find(
@@ -1262,6 +1108,7 @@ export class VtsAdapter {
       throw new Error(`找不到 Live2D 動作快捷鍵：${trimmed}`);
     }
     await this.sendRequest("HotkeyTriggerRequest", { hotkeyID: matched.id });
+    this.requireModel(revision);
     return { id: matched.id, name: matched.name };
   }
 
@@ -1312,13 +1159,13 @@ export class VtsAdapter {
    * 目前表情狀態段落（每次切換表情都會變）：供放進「本輪脈絡」而非 system prompt，避免破壞端點的前綴快取。
    * 未連線或沒有可用表情時回傳 undefined。
    */
-  getPromptStateSection(): string | undefined {
+  getPromptStateSection(library?: ActionLibrary): string | undefined {
     if (!this.authenticated) return undefined;
     if (this.collectPromptCapabilities().exprNames.length === 0) return undefined;
-    return ["## Live2D 目前狀態", this.buildActiveExpressionLine()].join("\n");
+    return ["## Live2D 目前狀態", this.buildActiveExpressionLine(library)].join("\n");
   }
 
-  private buildActiveExpressionLine(): string {
+  private buildActiveExpressionLine(library?: ActionLibrary): string {
     const activeLabels: string[] = [];
     const seenActive = new Set<string>();
     for (const activeFile of this.activeExpressions) {
@@ -1329,9 +1176,16 @@ export class VtsAdapter {
       const cachedMatch = this.cachedExpressions.find(
         (e) => e.file.toLowerCase() === activeFile.toLowerCase() || normalizeLabel(e.file) === normFile,
       );
-      const label =
+      let label =
         aliasEntry?.[0] ??
         toTraditionalTaiwan(stripExpExtension(cachedMatch?.name || activeFile)).trim();
+      if (library) {
+        const mapping = library.vts.get(this.currentModelName);
+        const match = mapping && [...mapping].find(([, target]) =>
+          [normalizeLabel(label), normFile].includes(normalizeLabel(target)));
+        label = match?.[0] ?? actionKey(label);
+        if (!library.actions.has(label)) continue;
+      }
       const key = label.toLowerCase();
       if (label && !seenActive.has(key)) {
         seenActive.add(key);
@@ -1343,7 +1197,8 @@ export class VtsAdapter {
 
   /** 執行由回覆內聯標籤解析出的多個指令（最多同時套用 1 個表情／重設＋1 個肢體動作＋1 個模型動畫）。 */
   async applyDirectives(directives: readonly string[]): Promise<boolean> {
-    if (!this.authenticated || directives.length === 0) return false;
+    if (!this.authenticated || !this.modelReady || directives.length === 0) return false;
+    const revision = this.modelRevision;
     let appliedAny = false;
     let expressionApplied = false;
     let gestureApplied = false;
@@ -1364,6 +1219,7 @@ export class VtsAdapter {
       }
       if (!expressionApplied || !hotkeyApplied) {
         const kind = await this.applyDirectiveInternal(target);
+        if (revision !== this.modelRevision) return false;
         if (kind === "expression" && !expressionApplied) {
           expressionApplied = true;
           appliedAny = true;
@@ -1385,7 +1241,8 @@ export class VtsAdapter {
     rawDirective: string,
   ): Promise<"expression" | "gesture" | "hotkey" | null> {
     const target = rawDirective.trim();
-    if (!target || !this.authenticated) return null;
+    if (!target || !this.authenticated || !this.modelReady) return null;
+    const revision = this.modelRevision;
     const lower = target.toLowerCase();
     if (
       lower === "reset" ||
@@ -1395,6 +1252,7 @@ export class VtsAdapter {
       target === "正常"
     ) {
       await this.resetExpressions().catch(() => undefined);
+      if (revision !== this.modelRevision) return null;
       this.activeGesture = null;
       this.log("Live2D 表情已恢復預設");
       return "expression";
@@ -1423,8 +1281,7 @@ export class VtsAdapter {
       );
       if (matchedKey) {
         try {
-          await this.resetExpressions();
-          await this.setExpression(matchedKey, true);
+          await this.replaceExpression(matchedKey);
           this.log(`切換 Live2D 表情：${matchedKey}`);
           return "expression";
         } catch {
@@ -1439,6 +1296,7 @@ export class VtsAdapter {
       this.cachedExpressions.length > 0
         ? this.cachedExpressions
         : await this.listExpressions().catch(() => []);
+    if (revision !== this.modelRevision) return null;
     const matchedExpr = exprs.find(
       (e) =>
         !this.initialActiveExpressions.has(e.file) &&
@@ -1452,8 +1310,7 @@ export class VtsAdapter {
     );
     if (matchedExpr) {
       try {
-        await this.resetExpressions();
-        await this.setExpression(matchedExpr.file, true);
+        await this.replaceExpression(matchedExpr.file);
         this.log(`切換 Live2D 表情：${target}（${matchedExpr.file}）`);
         return "expression";
       } catch {
@@ -1464,6 +1321,7 @@ export class VtsAdapter {
     // 3) 自動比對目前模型掃描到的動畫與操控快捷鍵
     const hotkeys =
       this.cachedHotkeys.length > 0 ? this.cachedHotkeys : await this.listHotkeys().catch(() => []);
+    if (revision !== this.modelRevision) return null;
     const matchedHotkey = hotkeys.find(
       (h) =>
         h.type !== "RemoveAllExpressions" &&
@@ -1483,6 +1341,14 @@ export class VtsAdapter {
     return null;
   }
 
+  /** 清除舊表情與套用目標必須屬於同一個模型。 */
+  async replaceExpression(nameOrFile: string): Promise<void> {
+    const revision = this.modelRevision;
+    await this.resetExpressions();
+    this.requireModel(revision);
+    await this.setExpression(nameOrFile);
+  }
+
   /** 切換表情（可傳入設定好的別名、模型表情名稱或 .exp3.json 檔名）。 */
   async setExpression(
     nameOrFile: string,
@@ -1493,6 +1359,8 @@ export class VtsAdapter {
       throw new Error("尚未連線到 VTube Studio");
     }
     const trimmed = nameOrFile.trim();
+    const revision = this.modelRevision;
+    this.requireModel(revision);
     let mapped = this.options.config.expressions[trimmed] ?? trimmed;
     if (!mapped.toLowerCase().endsWith(".exp3.json")) {
       const expressions =
@@ -1510,11 +1378,13 @@ export class VtsAdapter {
       );
       mapped = matched ? matched.file : `${mapped}.exp3.json`;
     }
+    this.requireModel(revision);
     await this.sendRequest("ExpressionActivationRequest", {
       expressionFile: mapped,
       fadeTime,
       active,
     });
+    this.requireModel(revision);
     if (active) {
       this.activeExpressions.add(mapped);
       this.scheduleExpressionAutoReset();
@@ -1528,10 +1398,12 @@ export class VtsAdapter {
   /** 關閉全部已啟用的表情，回到預設臉部狀態（同時查詢 VTS 目前開啟中的表情，避免重啟殘留；有白名單時不誤關非白名單配件）。 */
   async resetExpressions(): Promise<number> {
     this.clearExpressionResetTimer();
-    if (!this.authenticated) return 0;
+    if (!this.authenticated || !this.modelReady) return 0;
 
+    const revision = this.modelRevision;
     const toDisable = new Set<string>(this.activeExpressions);
     const current = await this.listExpressions().catch(() => []);
+    if (revision !== this.modelRevision) return 0;
     const whitelistValues = Object.values(this.options.config.expressions);
     const whitelistNorms = new Set<string>(whitelistValues.map((v) => normalizeLabel(v)));
     const hasWhitelist = whitelistValues.length > 0;
@@ -1558,6 +1430,7 @@ export class VtsAdapter {
         fadeTime: 0.2,
         active: false,
       }).catch(() => undefined);
+      if (revision !== this.modelRevision) break;
       this.activeExpressions.delete(file);
       disabledCount += 1;
     }
@@ -1594,16 +1467,10 @@ export class VtsAdapter {
   close(): void {
     this.closed = true;
     this.clearReconnectTimer();
-    this.clearExpressionResetTimer();
-    this.cachedExpressions = [];
-    this.cachedHotkeys = [];
-    this.cachedParameterBounds.clear();
-    this.initialActiveExpressions.clear();
-    this.currentModelName = "";
-    this.activeGesture = null;
     this.activityState = "idle";
     this.stopIdleLoop();
     this.stopLipSync();
+    this.invalidateModel();
     this.rejectAllPending("VTS 轉接層已關閉");
     try {
       this.socket?.close();
@@ -1657,8 +1524,7 @@ export function createLive2dExpressionTool(
         if (!(target in expressions)) {
           return `沒有名為「${target}」的表情；可用表情：${names.join("、")}。`;
         }
-        await vts.resetExpressions();
-        await vts.setExpression(target, true);
+        await vts.replaceExpression(target);
         return `已將 Live2D 表情切換為「${target}」。`;
       } catch {
         return "切換 Live2D 表情失敗（不影響正常對話）。";
