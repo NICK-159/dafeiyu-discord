@@ -7,7 +7,9 @@ import { SongError } from "./song-error.js";
 import type { SongProgress } from "./song-eta.js";
 import { SongQueue } from "./song-jobs.js";
 
-const hour = 3600000;
+const minute = 60000;
+const hour = 60 * minute;
+const cooldownMinutes = [1, 3, 5, 10, 30] as const;
 const day = 24 * hour;
 const gap = 10000;
 const downloadRetrySeconds = [10, 30, 60] as const;
@@ -35,9 +37,27 @@ export class SongYouTube {
     try {
       db.exec("CREATE TABLE IF NOT EXISTS videos(id TEXT PRIMARY KEY, title TEXT NOT NULL, checked INTEGER NOT NULL);" +
         "CREATE TABLE IF NOT EXISTS searches(hash TEXT PRIMARY KEY, id TEXT NOT NULL, checked INTEGER NOT NULL);" +
-        "CREATE TABLE IF NOT EXISTS limits(singleton INTEGER PRIMARY KEY, resume INTEGER, hours INTEGER, nextDownload INTEGER);" +
+        "CREATE TABLE IF NOT EXISTS limits(singleton INTEGER PRIMARY KEY, resume INTEGER, minutes INTEGER, nextDownload INTEGER);" +
         "CREATE TABLE IF NOT EXISTS failures(at INTEGER, phase TEXT, kind TEXT, attempt INTEGER);" +
         "INSERT OR IGNORE INTO limits VALUES(1,0,0,0)");
+      // 舊版以小時計算。保留觸發時間，將舊的四個級距依序換成分鐘。
+      if (db.prepare("PRAGMA table_info(limits)").all().some(column => column.name === "hours")) {
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const row = db.prepare("SELECT resume,hours FROM limits WHERE singleton=1").get()!;
+          const hours = Number(row.hours);
+          const oldLevel = [1, 2, 4, 8].indexOf(hours);
+          // 線上舊程序可能仍以小時的小數表示已縮短的等待時間。
+          const minutes = cooldownMinutes[oldLevel] ?? Math.min(30, Math.round(hours * 60));
+          db.exec("ALTER TABLE limits RENAME COLUMN hours TO minutes");
+          db.prepare("UPDATE limits SET resume=?, minutes=? WHERE singleton=1")
+            .run(Number(row.resume) - Math.round(hours * hour) + minutes * minute, minutes);
+          db.exec("COMMIT");
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
+      }
       this.db = db;
       return db;
     } catch (error) {
@@ -103,9 +123,11 @@ export class SongYouTube {
             db.exec("DELETE FROM failures WHERE rowid NOT IN (SELECT rowid FROM failures ORDER BY rowid DESC LIMIT 20)");
           } catch { /* 診斷記錄失敗不影響原本的錯誤與冷卻處理 */ }
           if (error.kind === "verification" || error.kind === "limited") {
-            const hours = resume && this.now() - resume < day ? Math.min(8, Number(limits.hours) * 2) : 1;
-            const until = this.now() + hours * hour;
-            db.prepare("UPDATE limits SET resume=?, hours=? WHERE singleton=1").run(until, hours);
+            const now = this.now();
+            const previous = resume && now - resume < day ? Number(limits.minutes) : 0;
+            const minutes = cooldownMinutes.find(value => value > previous) ?? cooldownMinutes.at(-1)!;
+            const until = now + minutes * minute;
+            db.prepare("UPDATE limits SET resume=?, minutes=? WHERE singleton=1").run(until, minutes);
             throw new SongError(error.kind, until);
           }
           const transient = error.kind === "network" || error.kind === "timeout" || (download && error.kind === "interrupted");

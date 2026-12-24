@@ -13,7 +13,8 @@ import { SongJobs } from "../src/voice/song-jobs.js";
 import { GiantRvcRenderer, songWorkerScripts } from "../src/voice/song-renderer.js";
 
 const signal = new AbortController().signal;
-const hour = 3600000;
+const minute = 60000;
+const hour = 60 * minute;
 const song = { title: "測試歌曲", videoId: "UsjsYMo3O1Q" };
 const url = "https://www.youtube.com/watch?v=" + song.videoId + "&list=RD";
 const link = "https://youtu.be/" + song.videoId;
@@ -47,8 +48,8 @@ test("查歌及下載共用冷卻，排隊中的請求不會送出，重啟仍�
     calls++;
     throw processFailure("yt-dlp", {}, "Sign in to confirm you’re not a bot");
   };
-  for (const hours of [1, 2, 4, 8, 8]) {
-    const resumeAt = now + hours * hour;
+  for (const minutes of [1, 3, 5, 10, 30, 30]) {
+    const resumeAt = now + minutes * minute;
     await Promise.all([
       assert.rejects(requests.request("lookup", signal, blocked), { kind: "verification", resumeAt }),
       assert.rejects(requests.request("download", signal, blocked), { kind: "cooldown", resumeAt }),
@@ -59,12 +60,34 @@ test("查歌及下載共用冷卻，排隊中的請求不會送出，重啟仍�
     await assert.rejects(requests.request("lookup", signal, blocked), { kind: "cooldown" });
     now++;
   }
-  assert.equal(calls, 5);
+  assert.equal(calls, 6);
   now += 24 * hour;
   await assert.rejects(requests.request("download", signal, async () => { throw new SongError("limited"); }),
-    { kind: "limited", resumeAt: now + hour });
+    { kind: "limited", resumeAt: now + minute });
   requests.close();
-  assert.match(songMessage(new SongError("cooldown", Date.now() + hour))!, /60 分鐘/);
+  assert.match(songMessage(new SongError("cooldown", Date.now() + minute))!, /1 分鐘/);
+});
+
+test("舊版冷卻從原觸發時間換算，重開不重算，保留下載間隔", async t => {
+  for (const [hours, minutes, next] of [[1, 1, 3], [2, 3, 5], [4, 5, 10], [8, 10, 30], [1 / 60, 1, 3]] as const) {
+    const { db } = await fixture(t);
+    const start = Date.now();
+    const old = new DatabaseSync(db);
+    old.exec("CREATE TABLE limits(singleton INTEGER PRIMARY KEY, resume INTEGER, hours INTEGER, nextDownload INTEGER)");
+    old.prepare("INSERT INTO limits VALUES(1,?,?,?)").run(start + hours * hour, hours, start + 10000);
+    old.close();
+    const resumeAt = start + minutes * minute;
+    const requests = new SongYouTube(db, () => resumeAt - 1);
+    await assert.rejects(requests.request("lookup", signal, async () => {}), { kind: "cooldown", resumeAt });
+    requests.close();
+    const check = new DatabaseSync(db, { readOnly: true });
+    assert.equal(check.prepare("SELECT nextDownload FROM limits").get()?.nextDownload, start + 10000);
+    check.close();
+    const reopened = new SongYouTube(db, () => resumeAt);
+    await assert.rejects(reopened.request("download", signal, async () => { throw new SongError("limited"); }),
+      { kind: "limited", resumeAt: resumeAt + next * minute });
+    reopened.close();
+  }
 });
 
 test("下載工作不重疊，網路異常最多重試三次，搜尋維持一次", async t => {
