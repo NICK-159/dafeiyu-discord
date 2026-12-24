@@ -70,7 +70,7 @@ function fixture(render?: SongRenderer["render"]) {
   return { prepared, plays, channels, last, controls, slash, pipeline, panel, replies, messages };
 }
 
-test("三則 /sing 各自更新，依確認順序播放，只預先轉唱下一首", async t => {
+test("三則 /sing 各自更新，依確認順序播放，預先轉唱後兩首並累計等待時間", async t => {
   const s = fixture();
   t.after(() => s.pipeline.cancelGuild("g"));
   const a = s.slash("u", "A");
@@ -78,12 +78,20 @@ test("三則 /sing 各自更新，依確認順序播放，只預先轉唱下一�
   const b = s.slash("v", "B");
   const c = s.slash("u", "C");
   await setImmediate();
-  assert.deepEqual(s.prepared, ["A", "B"]);
+  assert.deepEqual(s.prepared, ["A", "B", "C"]);
   assert.equal(s.plays.length, 1);
   assert.equal(s.last("A").phase, "playing");
   assert.equal(s.last("B").phase, "ready");
   assert.equal(s.last("B").waitSeconds, 18);
   assert.equal(s.last("C").ahead, 2);
+  assert.equal(s.last("C").phase, "ready");
+  assert.equal(s.last("C").waitSeconds, 48);
+  await s.controls("u", { action: "pause" });
+  assert.equal(s.last("C").waitSeconds, undefined);
+  await s.controls("u", { action: "resume" });
+  await s.controls("u", { action: "seek", value: 25 });
+  assert.equal(s.last("B").waitSeconds, 5);
+  assert.equal(s.last("C").waitSeconds, 35);
   await s.slash("u", "2", "player", "g", "reopen");
   assert.equal(s.last("reopen").id, s.last("C").id);
   await s.slash("v", "list", "queue");
@@ -96,6 +104,7 @@ test("三則 /sing 各自更新，依確認順序播放，只預先轉唱下一�
   await setImmediate();
   assert.equal(s.last("A").completed, true);
   assert.equal(s.last("B").phase, "playing");
+  assert.equal(s.last("C").waitSeconds, 18);
   assert.equal(s.last("C").phase, "ready");
   assert.deepEqual(s.prepared, ["A", "B", "C"]);
   await s.slash("v", "skip", "skip");
@@ -107,6 +116,40 @@ test("三則 /sing 各自更新，依確認順序播放，只預先轉唱下一�
   await c;
   assert.equal(s.last("reopen").completed, true);
   assert.equal(s.replies.length, 3);
+});
+
+test("前三首先後準備，播放推進、取消和預備失敗都會補位", async t => {
+  const started: string[] = [];
+  const gate = Promise.withResolvers<void>();
+  const s = fixture(async song => {
+    started.push(song.title);
+    if (song.title === "B") await gate.promise;
+    if (song.title === "E") throw new Error("fail");
+    return Buffer.alloc(192000 * 30);
+  });
+  t.after(() => s.pipeline.cancelGuild("g"));
+  const requests = Array.from("ABCDEFG", title => s.slash("u", title));
+  await setImmediate();
+  assert.deepEqual(started, ["A", "B"]);
+  assert.equal(s.last("C").phase, "waiting");
+  gate.resolve();
+  await setImmediate();
+  assert.deepEqual(started, ["A", "B", "C"]);
+  assert.equal(s.last("D").phase, "waiting");
+  await s.controls("u", { action: "skip" });
+  await setImmediate();
+  assert.equal(s.last("B").phase, "playing");
+  assert.deepEqual(started, ["A", "B", "C", "D"]);
+  await s.controls("u", { action: "cancel", id: s.last("C").id });
+  await setImmediate();
+  assert.deepEqual(started, ["A", "B", "C", "D", "E", "F"]);
+  assert.equal(s.last("B").phase, "playing");
+  assert.equal(s.last("D").phase, "ready");
+  assert.match(s.last("E").status, /失敗/);
+  assert.equal(s.last("F").phase, "ready");
+  assert.equal(s.last("G").phase, "waiting");
+  s.pipeline.cancelGuild("g");
+  await Promise.all(requests);
 });
 
 test("控制限原點歌者、原伺服器和目前語音頻道，舊按鈕無法控制下一首", async t => {
@@ -174,14 +217,18 @@ test("待播可以單獨取消，預先轉唱失敗不打斷當前歌曲，停�
   assert.match((await s.controls("w", { action: "queue" }))!, /沒有/);
 });
 
-test("不同伺服器獨立，限制每人三首、每個伺服器二十首", async t => {
+test("不同伺服器獨立，限制每人十首、每個伺服器二十首", async t => {
   const s = fixture();
   t.after(() => { s.pipeline.cancelGuild("g"); s.pipeline.cancelGuild("h"); });
-  const pending = Array.from({length: 20}, (_, i) => s.slash(String(Math.floor(i / 3)), String(i)));
+  const pending = Array.from({ length: 10 }, (_, i) => s.slash("0", String(i)));
   await setImmediate();
-  await s.slash("0", "four");
+  await s.slash("0", "11th");
+  await s.slash("0", "10", "player", "g", "tenth");
+  assert.equal(s.last("tenth").id, s.last("9").id);
+  pending.push(...Array.from({ length: 10 }, (_, i) => s.slash("1", String(i + 10))));
+  await setImmediate();
   await s.slash("x", "full");
-  assert.match(s.replies[0]!, /3 首/);
+  assert.match(s.replies[0]!, /10 首/);
   assert.match(s.replies[1]!, /20 首/);
   const other = s.slash("u", "other", "sing", "h");
   await setImmediate();

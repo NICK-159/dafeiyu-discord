@@ -46,7 +46,7 @@ import {
 } from "../core/vision.js";
 import type { VoiceChatPipeline } from "../voice/voice-chat.js";
 import { handlePlayerComponent, privatePanel } from "./song-player.js";
-import type { SongPanel } from "../voice/song-queue.js";
+import { maxSongsPerUser, type SongPanel } from "../voice/song-queue.js";
 import { confirmSong, mentionedSong, songInputError } from "./song-request.js";
 import type { VoiceController } from "../voice/voice.js";
 import type { VtsAdapter } from "../live2d/vts.js";
@@ -118,7 +118,7 @@ const PROFILE_COMMANDS = [
 const VOICE_COMMANDS = [
   new SlashCommandBuilder().setName("player").setDescription("重新開啟自己的私人點歌播放器")
     .addStringOption(opt => opt.setName("順序").setDescription("自己的第幾首歌，預設第一首")
-      .addChoices(...["1", "2", "3"].map(value => ({ name: value, value })))).toJSON(),
+      .addChoices(...Array.from({ length: maxSongsPerUser }, (_, i) => ({ name: String(i + 1), value: String(i + 1) })))).toJSON(),
   new SlashCommandBuilder().setName("queue").setDescription("私下查看目前語音頻道的點歌清單").toJSON(),
   new SlashCommandBuilder().setName("skip").setDescription("跳過自己正在播放的歌曲").toJSON(),
   new SlashCommandBuilder()

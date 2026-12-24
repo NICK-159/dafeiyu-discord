@@ -71,6 +71,8 @@ interface Entry {
   lastPublicStatus?: string;
 }
 
+export const maxSongsPerUser = 10;
+const preparedSongCount = 3; // 含播放中的歌曲
 const pcmBytesPerSecond = 48000 * 2 * 2;
 const moved = "請和我在同一個語音頻道，再用 /sing 點歌。";
 const expired = "這首歌的控制已結束，請用 /player 查看自己的點歌。";
@@ -118,7 +120,7 @@ function adjust(player: SongPlayback, duration: number, cmd: PlaybackCommand) {
   }
 }
 
-/** 每個伺服器一份。只有隊首與播放中的下一首可以持有整首 PCM。 */
+/** 每個伺服器一份。只有前三首可以持有整首 PCM。 */
 export class GuildSongQueue {
   private readonly items: Entry[] = [];
   private readonly recent = new Map<string, {
@@ -129,6 +131,17 @@ export class GuildSongQueue {
   constructor(private readonly guild: string, private readonly voice: VoiceController, private readonly renderer: SongRenderer,
     private readonly occupy: (user: string) => (() => void) | undefined,
     private readonly show: (channel: string, state: "thinking" | "speaking", text: string) => void) {}
+
+  private waitSeconds(ahead: number) {
+    const head = this.items[0];
+    if (ahead <= 0 || !head?.playback || head.playback.paused || !head.pcm) return;
+    let seconds = Math.max(0, head.pcm.length / pcmBytesPerSecond - head.playback.position);
+    for (const prior of this.items.slice(1, ahead)) {
+      if (!prior.pcm) return;
+      seconds += prior.pcm.length / pcmBytesPerSecond;
+    }
+    return seconds;
+  }
 
   private view(item: Entry): SongView {
     const ahead = this.items.indexOf(item);
@@ -142,8 +155,7 @@ export class GuildSongQueue {
     return {
       id: item.id, title: item.song.title, phase: item.phase, status, ahead,
       current: ahead > 0 && head?.phase === "playing" ? head.song.title : undefined,
-      waitSeconds: ahead === 1 && head?.playback && head.pcm && !head.playback.paused && item.phase === "ready"
-        ? Math.max(0, head.pcm.length / pcmBytesPerSecond - head.playback.position) : undefined,
+      waitSeconds: item.phase === "ready" ? this.waitSeconds(ahead) : undefined,
       duration: item.pcm && item.pcm.length / pcmBytesPerSecond,
       position: player?.position, paused: player?.paused, volume: player?.volume,
     };
@@ -173,7 +185,7 @@ export class GuildSongQueue {
   }
 
   capacity(owner: string) {
-    if (this.items.filter(item => item.owner === owner).length >= 3) return "每人最多同時點 3 首歌。";
+    if (this.items.filter(item => item.owner === owner).length >= maxSongsPerUser) return "每人最多同時點 " + maxSongsPerUser + " 首歌。";
     if (this.items.length >= 20) return "播放清單已滿 20 首，請稍後再試。";
   }
 
@@ -199,7 +211,7 @@ export class GuildSongQueue {
   }
 
   private pump() {
-    const [first, next] = this.items;
+    const first = this.items[0];
     if (!first) {
       const release = this.release;
       this.release = undefined;
@@ -208,7 +220,11 @@ export class GuildSongQueue {
     }
     if (first.phase === "waiting") void this.prepare(first);
     else if (first.phase === "ready") void this.play(first);
-    else if (first.phase === "playing" && next?.phase === "waiting") void this.prepare(next);
+    else if (first.phase === "playing") {
+      // 前一首準備完成後才處理下一首，避免多個轉唱工作同時搶用 GPU。
+      const next = this.items.slice(1, preparedSongCount).find(item => item.phase !== "ready");
+      if (next?.phase === "waiting") void this.prepare(next);
+    }
   }
 
   private async prepare(item: Entry) {
@@ -259,8 +275,7 @@ export class GuildSongQueue {
       const playing = this.voice.playPcmAndWait(this.guild, item.pcm!, signal, controls => { item.playback = controls; });
       this.publish(item);
       this.tick(item, 5000);
-      this.pump();
-      for (const pending of this.items) if (pending.phase === "waiting") this.publish(pending);
+      this.advance();
       const ok = await playing;
       this.finish(item, ok ? "唱完了！" : "播放失敗，請檢查語音連線。", ok);
     } catch {
@@ -372,7 +387,8 @@ export class GuildSongQueue {
       if (error) return error;
     }
     this.publish(item);
-    const next = this.items[1];
-    if (item === this.items[0] && next?.phase === "ready" && action !== "refresh") this.publish(next);
+    if (item === this.items[0] && action !== "refresh") {
+      for (const pending of this.items) if (pending.phase === "ready") this.publish(pending);
+    }
   }
 }
