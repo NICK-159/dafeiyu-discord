@@ -1,7 +1,10 @@
 """單一統一常駐工作程序（Pinned-RAM 熱切換＋串流分塊半精度）離線單元測試。"""
 
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -17,6 +20,19 @@ from giant_rvc import RATE
 
 
 class UnifiedWorkerTests(unittest.TestCase):
+    def test_startup_imports_every_singing_module(self):
+        # 快取鍵用常駐程序啟動當下的腳本指紋。延後到第一首歌才匯入的模組，載到的可能是之後才改的版本。
+        folder = Path(uw.__file__).resolve().parent
+        # performance.py 是轉唱後另外執行的分析，不在常駐程序內，也不列入指紋。
+        expected = sorted(path.stem for path in folder.glob("*.py")
+                          if not path.name.startswith("test_") and path.stem != "performance")
+        self.assertIn("mastering", expected)
+        code = "import json, sys, unified_worker; print(json.dumps(sorted(set(sys.modules) & set(%r))))" % expected
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        out = subprocess.run([sys.executable, "-B", "-c", code], cwd=folder, env=env, capture_output=True,
+                             text=True, timeout=120, check=True).stdout
+        self.assertEqual(json.loads(out.strip().splitlines()[-1]), expected)
+
     def test_model_parking_enforces_mutual_exclusion_and_parks_cleanly(self):
         m_giant = nn.Linear(4, 4)
         m_rvc = nn.Linear(4, 4)

@@ -1,12 +1,14 @@
-"""單一統一 Python CUDA 常駐工作程序（零損省顯存架構）。
+"""單一統一 Python CUDA 常駐工作程序（省顯存架構）。
 
-核心優化（不降低音質）：
+核心優化（除 Giant 改用半精度外，運算結果與分開兩個程序時相同）：
 1. 單一 CUDA Context：把原本分開的 Giant 與 RVC 兩個 Python CUDA 進程合併成 1 個，
    直接省下重複的 1.2–1.8 GB CUDA Context / cuBLAS 緩衝開銷。
 2. Pinned RAM 熱切換：閒置時把 Giant 與 RVC 權重停泊在鎖頁系統記憶體（Pinned CPU RAM），
    閒置顯存趨近 0；輪到哪個階段才非同步搬進 GPU（約 0.15–0.3 秒），峰值顯存不疊加。
-3. torch.inference_mode() + FP16（聲碼器輸出鎖 FP32）+ 串流分塊 CPU Overlap-Add + cudaMallocAsync：
-   Giant 分離以半精度執行大幅壓低中間張量顯存；RVC 聲碼器輸出與混音鎖定 FP32 杜絕底噪；
+3. torch.inference_mode() + FP16 + 串流分塊 CPU Overlap-Add + cudaMallocAsync：
+   Giant 分離在 autocast 下以半精度（float16）執行，大幅壓低中間張量顯存（實測對 FP32 的 SNR 58–72 dB）；
+   RVC 的 HuBERT、聲碼器與 RMVPE 是否用半精度由 RVC 自己的 Config 決定，本程式沒有另外鎖定精度，
+   支援半精度的顯示卡上就是 FP16。聲碼器輸出回到 CPU 後才轉成 float32，混音與母帶在 CPU 以 float32 計算；
    整首分軌與重疊拼接緩衝留在 CPU RAM，GPU 每次僅持有當前分塊。
 """
 
@@ -149,6 +151,7 @@ def separate_streaming_bf16(job: Path, net, chunk: int, step: int, batch_size: i
                     raise
                 batch_size = 1
                 print("DFY:single", flush=True)
+                base.note_single(job)
                 result = None
             if result is None:
                 torch.cuda.empty_cache()

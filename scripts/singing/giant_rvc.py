@@ -11,7 +11,14 @@ import numpy as np
 import soundfile as sf
 import torch
 
+import voice_range
+# 常駐程序啟動時就要載入全部轉唱模組：快取鍵用啟動當下的腳本指紋，延後匯入會載到之後才改的版本。
+from mastering import master
+from voice_range import pitch_bins, plan_register
+
 RATE = 48000
+# 最近一次換聲各分段補回的樣本數，供轉唱診斷檔讀取。
+segment_short = []
 
 
 class _TiledFeedForward(torch.nn.Sequential):
@@ -63,6 +70,14 @@ def load_giant(cfg):
     return net, chunk, step
 
 
+def note_single(job):
+    # 只供轉唱診斷檔讀取，寫不進去不影響分軌。
+    try:
+        (job / "single").touch()
+    except OSError:
+        pass
+
+
 def separate(job, net, chunk, step, batch_size):
     from scipy.signal import resample_poly
 
@@ -97,6 +112,7 @@ def separate(job, net, chunk, step, batch_size):
                     raise
                 batch_size = 1
                 print("DFY:single", flush=True)
+                note_single(job)
                 result = None
             if result is None:
                 torch.cuda.empty_cache()
@@ -145,31 +161,38 @@ def activity(model, vocals, music):
     return gaussian_filter1d(maximum_filter1d(core.astype(float), 81, origin=6), 5)
 
 
-def raise_low_phrases(f0, pad_frames):
-    """以 10 ms 為單位，只在連續無音高區間劃分樂句，保留原有轉音與無聲幀。"""
+def raise_low_phrases(f0, pad_frames, enabled=True):
+    """依聲線音域以整八度調整樂句，保留原有轉音與無聲幀。停用時只留下音域摘要。"""
     end = len(f0) - pad_frames if pad_frames else len(f0)
     core = f0[pad_frames:end]
-    voiced = np.flatnonzero(core > 0)
-    if not len(voiced):
+    planned, _ = plan_register(core, enabled)
+    if np.array_equal(planned, core):
         return
-    # 至少 200 ms 無音高才容許換八度。短暫斷音沿用同一個八度。
-    breaks = np.flatnonzero(np.diff(voiced) > 20) + 1
-    raised = False
-    for phrase in np.split(voiced, breaks):
-        if len(phrase) < 35:
-            continue
-        notes = core[phrase]
-        median, high = np.percentile(notes, [50, 95])
-        if median <= 165 and high <= 265 and np.mean(notes < 150) >= .3:
-            core[phrase] *= 2
-            raised = True
-    if raised:
-        # RVC 在頭尾加上鏡射音訊，保持邊界的音高與實際樂句一致。
-        if pad_frames:
-            mirrored = np.pad(core, pad_frames, mode="reflect")
-            f0[:pad_frames] = mirrored[:pad_frames]
-            f0[end:] = mirrored[end:]
-        print("DFY:octave", flush=True)
+    core[:] = planned
+    # RVC 在頭尾加上鏡射音訊，保持邊界的音高與實際樂句一致。
+    if pad_frames:
+        mirrored = np.pad(core, pad_frames, mode="reflect")
+        f0[:pad_frames] = mirrored[:pad_frames]
+        f0[end:] = mirrored[end:]
+    print("DFY:octave", flush=True)
+
+
+def align_segments(pipeline):
+    """讓每個分段的輸出長度等於音高幀數，分段切點才不會提前。"""
+    inner = pipeline.vc
+    hop = pipeline.t_pad_tgt // pipeline.x_pad // 100
+
+    def aligned(model, net_g, sid, audio0, pitch, pitchf, *rest):
+        out = inner(model, net_g, sid, audio0, pitch, pitchf, *rest)
+        if not np.isfinite(out).all():
+            raise ValueError("invalid RVC output")
+        # HuBERT 每段少回 1～2 幀，原流程從尾端裁掉上下文時會連真實音訊一起裁掉。
+        # 補的零落在隨後被裁掉的尾端上下文內。
+        short = max(0, pitch.shape[1] * hop - len(out))
+        segment_short.append(short)
+        return np.pad(out, (0, short))
+
+    pipeline.vc = aligned
 
 
 def load_rvc(cfg):
@@ -191,14 +214,14 @@ def load_rvc(cfg):
     def unvoiced_f0(x, p_len, f0_up_key, f0_method):
         # C 訓練時無聲區的連續 F0 為零，不跨空白補音高。粗音高仍依 RVC 的 50–1100 Hz 編碼。
         f0 = model.infer_from_audio(x, thred=.03)
-        if cfg.get("raiseLowPhrases", True):
-            raise_low_phrases(f0, vc.pipeline.t_pad // vc.pipeline.window)
-        lo, hi = 1127 * np.log(1 + np.array([50, 1100]) / 700)
-        mel = 1127 * np.log(1 + f0 / 700)
-        bins = np.clip(1 + (mel - lo) * 254 / (hi - lo), 1, 255)
-        return np.rint(bins).astype(np.int32), f0
+        # 與主唱校音路徑一致：補邊在內，音高有 NaN 或無限大就讓這首失敗。
+        if not np.isfinite(f0).all():
+            raise ValueError("invalid pitch")
+        raise_low_phrases(f0, vc.pipeline.t_pad // vc.pipeline.window, cfg.get("raiseLowPhrases", True))
+        return pitch_bins(f0), f0
 
     vc.pipeline.get_f0 = unvoiced_f0
+    align_segments(vc.pipeline)
     return vc, model
 
 
@@ -245,22 +268,30 @@ def convert(cfg, job, vc, model):
         print("DFY:convert", flush=True)
         levels = cpu.submit(mix_gain, vocals, gate)
         del vocals
+        segment_short.clear()
+        voice_range.last_info = None  # 診斷檔不可沿用上一首的音域摘要
         _, (sr, samples) = vc.vc_single(0, str(job / "vocals.wav"), 0, "rmvpe", cfg["rvcIndex"], .12, 0, .25, .33)
-        if samples is None or abs(len(samples) / sr - n / RATE) > .15:
+        # 分段補齊後，輸出只會比來源短不足一幀的尾端。
+        if samples is None or abs(len(samples) / sr - n / RATE) > .02:
             raise ValueError("RVC conversion failed")
         print("DFY:mix", flush=True)
         ref, gain = levels.result()
-    y = fit(samples.astype("f") / 32768, sr)
+    y = samples.astype("f") / 32768
+    rvc_peak = float(np.abs(y).max())
+    y = fit(y, sr)
     # 保護側聲道和聲。合成後只混入 Giant 伴奏，避免原唱疊回。
     # 以全曲樣本位置分段插值，避免同時建立多份整首長度的 double 陣列。
     positions = np.arange(len(gain))
     for start in range(0, n, RATE * 10):
         stop = min(start + RATE * 10, n)
         y[start:stop] *= np.interp(np.arange(start, stop) / 480, positions, gain).astype("f")
-    y *= min(10., ref / max(1e-7, np.std(y)))
+    vocal_scale = min(10., ref / max(1e-7, np.std(y)))
+    y *= vocal_scale
     # 伴奏加入前只留下 20 Hz 人聲強度，讓舞台在間奏時閉嘴。
     levels = rms(y[:frames, None], RATE // 20)
     mix = (fit(music) * .75 + .85 * y[:, None])[:frames]
+    # 母帶還要配置整首長度的增益曲線，先放掉用不到的分軌與人聲。
+    del music, samples, y
     fade_frames = min(1200, frames // 2)
     if fade_frames > 1:
         fade = np.linspace(0, 1, fade_frames, dtype="f")[:, None]
@@ -269,12 +300,23 @@ def convert(cfg, job, vc, model):
     peak = np.abs(mix).max()
     if not np.isfinite(peak) or peak < .001:
         raise ValueError("invalid mix")
-    scale = min(1, .9 / peak)
-    mix *= scale
+    # 母帶只乘增益：整首共用的靜態增益調到目標響度，limiter 再壓住短暫的峰值。
+    target = cfg.get("targetLufs", -15)
+    mix, mastered = master(mix, RATE, target, inplace=True)
     try:
-        (levels * (.85 * scale)).astype("<f4").tofile(job / "vocal.rms")
+        # limiter 的衰減只在峰值附近幾十毫秒，嘴型強度只跟靜態增益。
+        (levels * (.85 * 10 ** (mastered["gain_db"] / 20))).astype("<f4").tofile(job / "vocal.rms")
     except OSError:
         pass  # 嘴型資料為選用，寫入失敗仍能播放混音。
+    try:
+        # 供日後掃全庫找超低音、高音越界或響度異常的歌。
+        report = dict(seconds=round(frames / RATE, 3), register=voice_range.last_info,
+                      segment_padding=list(segment_short), rvc_peak=round(rvc_peak, 4),
+                      vocal_scale=round(float(vocal_scale), 4), single_batch=(job / "single").exists(),
+                      mastering=dict(target_lufs=target, **mastered))
+        (job / "render.json").write_text(json.dumps(report, allow_nan=False), encoding="utf8")
+    except (OSError, TypeError, ValueError):
+        pass  # 診斷檔為選用。
     sf.write(job / "mix.wav", mix, RATE, subtype="PCM_16")
 
 
