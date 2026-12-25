@@ -1,5 +1,5 @@
-import { computeGesturePose, mixPose } from "../live2d/behavior.js";
-import { buildPhrases, sampleCue } from "../live2d/performance.js";
+import { computeGesturePose, mixPose, cheerPose, bowWeight, bowPose } from "../live2d/behavior.js";
+import { buildPhrases, sampleCue, stageTarget, easeStage, particleBudget, coverTone, allowCheer, curtainDue } from "../live2d/performance.js";
 import { bindRig, applyPose } from "../live2d/profile.js";
 import type { ActivityGestureEvent, ActivityLipSyncPayload } from "./stage-hub.js";
 
@@ -64,6 +64,7 @@ export function syncTimeline(state: Timeline, gesture: ActivityGestureEvent | nu
 // 只嵌入不依賴模組閉包的純函式，模型資料一律由驗證後的 JSON 回應提供。
 // 以 tsx 執行時，函式內具名的箭頭函式會被包上 __name 輔助函式，頁面沒有它，故補一個原樣回傳的版本。
 export function avatarScript() {
-  return "const __name = fn => fn;\n" + [bindRig, applyPose, computeGesturePose, mixPose, sampleCurve, syncTimeline, buildPhrases, sampleCue]
+  return "const __name = fn => fn;\n" + [bindRig, applyPose, computeGesturePose, mixPose, sampleCurve, syncTimeline, buildPhrases, sampleCue,
+    cheerPose, bowWeight, bowPose, stageTarget, easeStage, particleBudget, coverTone, allowCheer, curtainDue]
     .map(fn => "const " + fn.name + " = " + fn.toString() + ";").join("\n");
 }

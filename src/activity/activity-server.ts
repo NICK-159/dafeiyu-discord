@@ -15,12 +15,13 @@ const SESSION_COOKIE_NAME = "dafeiyu_activity_session";
 const DEFAULT_TOKEN_TTL_MS = 30 * 60 * 1000;
 const MAX_JSON_BODY_BYTES = 16 * 1024;
 const WS_PING_INTERVAL_MS = 25_000;
-/** 前端不會主動送資料給伺服器，限制單一 WebSocket 訊息大小避免記憶體濫用。 */
+/** 前端只送播放操作與應援這類小訊息，限制單一 WebSocket 訊息大小避免記憶體濫用。 */
 const WS_MAX_PAYLOAD_BYTES = 4096;
 /** 憑證到期與成員離開語音頻道時的關閉代碼（前端收到任何關閉都會重新走授權流程）。 */
 const WS_CLOSE_SESSION_EXPIRED = 4001;
 const WS_CLOSE_LEFT_VOICE = 4003;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+const CHEERS_PER_SOCKET_PER_SECOND = 3;
 const SNOWFLAKE_RE = /^\d{17,20}$/;
 /** 本機預覽憑證的伺服器 ID 固定加上此前綴，與真實伺服器（純數字 snowflake）命名空間完全分離。 */
 const DEV_GUILD_PREFIX = "dev:";
@@ -341,6 +342,17 @@ export function sanitizeFetchSiteForLog(raw: string | undefined): string {
   if (raw === undefined) return "（缺少）";
   const cleaned = raw.replace(CONTROL_CHARS, "").trim().toLowerCase().slice(0, 32);
   return cleaned === "" ? "（空白）" : cleaned;
+}
+
+/** 不是應援訊息時回傳 undefined；是應援但格式不符時回傳 null，由呼叫端靜默丟棄。 */
+function parseCheer(raw: string): { x: number; y: number } | null | undefined {
+  let data;
+  try { data = JSON.parse(raw); } catch { return; }
+  if (data?.type !== "cheer") return;
+  const { x, y } = data;
+  const ratio = (n: unknown): n is number => typeof n === "number" && n >= 0 && n <= 1;
+  if (!ratio(x) || !ratio(y) || Object.keys(data).some(k => k !== "type" && k !== "x" && k !== "y")) return null;
+  return { x, y };
 }
 
 function rejectUpgrade(socket: Duplex, status: string): void {
@@ -1052,15 +1064,27 @@ export class ActivityServer {
       const unsubscribeStage = this.options.hub.subscribe(session.guildId, message => send({ ...message, serverNow: Date.now() }), session.channelId);
       const { player, isMemberInVoiceChannel } = this.options;
       // 沿用同一條已驗證的舞台連線，個人控制權不經共用舞台廣播。
-      if (player && isMemberInVoiceChannel && !session.guildId.startsWith(DEV_GUILD_PREFIX)) {
-        const songs = subscribeStagePlayer(session, player, isMemberInVoiceChannel, send, this.options.thumbnail);
-        ws.on("message", (data, binary) => {
-          if (!binary && ws.readyState === 1) songs.command(data.toString("utf8"));
-        });
-        entry.unsubscribe = () => { songs.stop(); unsubscribeStage(); };
-      } else {
-        entry.unsubscribe = unsubscribeStage;
-      }
+      const songs = player && isMemberInVoiceChannel && !session.guildId.startsWith(DEV_GUILD_PREFIX)
+        ? subscribeStagePlayer(session, player, isMemberInVoiceChannel, send, this.options.thumbnail) : undefined;
+      entry.unsubscribe = () => { songs?.stop(); unsubscribeStage(); };
+      let cheerResetAt = 0;
+      let cheers = 0;
+      ws.on("message", (data, binary) => {
+        if (binary || ws.readyState !== 1) return;
+        const raw = data.toString("utf8");
+        const cheer = parseCheer(raw);
+        // 應援與播放操作分開限流，狂點應援不會讓點歌者無法暫停。
+        if (cheer === undefined) return songs?.command(raw);
+        const now = Date.now();
+        if (!cheer || now >= session.exp) return;
+        if (now >= cheerResetAt) {
+          cheerResetAt = now + 1000;
+          cheers = 0;
+        }
+        if (++cheers <= CHEERS_PER_SOCKET_PER_SECOND) {
+          this.options.hub.cheer(session.guildId, session.channelId, cheer.x, cheer.y);
+        }
+      });
       this.activeSockets.add(entry);
       // 憑證只在連線時驗證一次，因此依 exp 排程到期即中斷；前端斷線後會重新授權取得新憑證
       entry.expiryTimer = setTimeout(() => {

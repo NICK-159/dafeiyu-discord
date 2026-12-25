@@ -243,3 +243,80 @@ test("讀取快取時一併掛上表演譜；缺少或損壞時仍能播放", as
   await writeFile(output + ".perf", bytes(sample()));
   assert.deepEqual((await load())?.beats, [20, 520, 1020, 1520]);
 });
+
+test("快取缺表演譜時照常播放並在背景補算，同時只跑一個、失敗不重試", async t => {
+  const { dir, renderer: plain } = await rendererFixture();
+  plain.close();
+  const calls: { mix: string; rms?: string }[] = [];
+  const gates: (() => void)[] = [];
+  let running = 0, peak = 0;
+  const renderer = new GiantRvcRenderer(path.join(dir, "config.json"), undefined, undefined,
+    async (mix, rms, out) => {
+      calls.push({ mix, rms });
+      peak = Math.max(peak, ++running);
+      await new Promise<void>(resolve => gates.push(resolve));
+      running--;
+      // 第二首寫出不合格的內容。
+      await writeFile(out, bytes(sample(calls.length === 2 ? { version: 2 } : {})));
+    });
+  t.after(async () => { renderer.close(); await rm(dir, { recursive: true, force: true }); });
+  const signal = new AbortController().signal;
+  const tracks = ["UsjsYMo3O1Q", "dQw4w9WgXcQ"].map(videoId => ({ title: videoId, videoId }));
+  const outputs: string[] = [];
+  for (const track of tracks) {
+    const output = await renderer["cachePath"](track);
+    await mkdir(path.dirname(output), { recursive: true });
+    await writeFile(output, wav(FRAME_BYTES * 40));
+    outputs.push(output);
+  }
+  await writeFile(outputs[0]! + ".rms", Buffer.alloc(160));
+  const load = async (i: number) => performanceAt(await renderer.render(tracks[i]!, signal), 0);
+  // 分析卡住時播放照常回傳。
+  assert.equal(await load(0), undefined);
+  assert.equal(await load(1), undefined);
+  assert.equal(await load(0), undefined);
+  const release = async () => {
+    while (!gates.length) await new Promise(resolve => setImmediate(resolve));
+    gates.shift()!();
+  };
+  await release();
+  await release();
+  await renderer["backfillTail"];
+  assert.deepEqual(calls, [{ mix: outputs[0], rms: outputs[0] + ".rms" }, { mix: outputs[1], rms: undefined }]);
+  assert.equal(peak, 1);
+  assert.deepEqual((await load(0))?.beats, [20, 520, 1020, 1520]);
+  assert.equal(await load(1), undefined);
+  await renderer["backfillTail"];
+  assert.equal(calls.length, 2);
+  assert.equal(existsSync(outputs[1]! + ".perf"), false);
+  assert.equal(existsSync(outputs[1]! + ".perf.tmp"), false);
+});
+
+test("應援只送到同一語音頻道、不帶身分，每房每秒有上限", () => {
+  let now = 1000;
+  const hub = new ActivityStageHub({ now: () => now });
+  const inbox = (channel: string, guild = "g") => {
+    const messages: ActivityStageMessage[] = [];
+    hub.subscribe(guild, message => { if (message.type === "cheer") messages.push(message); }, channel);
+    return messages;
+  };
+  hub.setGuildChannel("g", "c");
+  const first = inbox("c"), second = inbox("c"), other = inbox("d"), foreign = inbox("c", "h");
+  hub.cheer("g", "c", 0.25, 1);
+  assert.deepEqual(first, [{ type: "cheer", id: 1, x: 0.25, y: 1, at: 1000 }]);
+  assert.deepEqual(second, first);
+  assert.deepEqual([other, foreign], [[], []]);
+  for (let i = 0; i < 30; i++) hub.cheer("g", "c", 0, 0);
+  assert.equal(first.length, 20);
+  // 上限按頻道分開，不受別房影響。
+  hub.cheer("g", "d", 0, 0);
+  assert.equal(other.length, 1);
+  now = 2000;
+  hub.cheer("g", "c", 0, 0);
+  assert.equal(first.length, 21);
+  // 沒有機器人的本機預覽房間也收得到。
+  const preview = inbox("dev:voice", "dev:x");
+  hub.cheer("dev:x", "dev:voice", 0.5, 0.5);
+  assert.equal(preview.length, 1);
+  hub.dispose();
+});

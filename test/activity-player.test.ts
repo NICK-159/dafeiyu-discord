@@ -217,3 +217,61 @@ test("舞台先顯示進度，換曲時丟棄遲到的封面，新封面只送�
     { type: "player", ...state, videoId, canControl: true, songId: room.songId, cover: "new" },
   ]);
 });
+
+test("應援經 WebSocket 驗證與限流後廣播，不影響播放操作", { timeout: 12000 }, async t => {
+  const hub = new ActivityStageHub();
+  const server = new ActivityServer({
+    host: "127.0.0.1", port: 0, fadeMs: 5000, clientId, clientSecret: "fixture", hub,
+    strictVoiceCheck: false, onLog() {},
+    exchangeOAuthCode: async () => ({ userId: room.userId, accessToken: "fixture" }),
+    authorizeMember: () => ({ allowed: true }),
+    isMemberInVoiceChannel: () => true,
+    player: () => undefined,
+  });
+  await server.start();
+  t.after(async () => { await server.stop(); hub.dispose(); });
+  async function open(channelId: string) {
+    const res = await fetch(server.url + "/api/activity/auth", {
+      method: "POST", headers: { origin, "Content-Type": "application/json" },
+      body: JSON.stringify({ guildId: room.guildId, channelId, code: "x", userId: room.userId }),
+    });
+    const { wsToken } = await res.json();
+    const ws = new WsClient("ws://127.0.0.1:" + server.port + "/ws",
+      { origin, headers: { Authorization: "Bearer " + wsToken } });
+    t.after(() => ws.close());
+    const inbox = on(ws, "message", { close: ["close"] });
+    async function receive() {
+      const next = await inbox.next();
+      assert.ok(!next.done);
+      return JSON.parse(String(next.value[0]));
+    }
+    assert.equal((await receive()).type, "snapshot");
+    return { receive, send: (input: unknown) => ws.send(typeof input === "string" ? input : JSON.stringify(input)) };
+  }
+  const sender = await open(room.channelId);
+  const peer = await open(room.channelId);
+  const elsewhere = await open("223456789012345678");
+  const cheer = (x: unknown, y: unknown = 0.5, extra = {}) => ({ type: "cheer", x, y, ...extra });
+  for (const bad of [cheer(-0.1), cheer(1.1), cheer("0.5"), cheer(null), { type: "cheer", x: 0.5 },
+    cheer(0.5, 0.5, { userId: room.userId }), '{"type":"cheer","x":1e999,"y":0}']) sender.send(bad);
+  for (let i = 0; i < 6; i++) sender.send(cheer(i / 10, 1));
+  for (let i = 0; i < 3; i++) {
+    for (const client of [sender, peer]) {
+      const { id, at, serverNow, ...rest } = await client.receive();
+      assert.ok(Number.isInteger(id) && at > 0 && serverNow > 0);
+      assert.deepEqual(rest, { type: "cheer", x: i / 10, y: 1 });
+    }
+  }
+  // 下一則收到的是之後的訊號，代表超量與無效的應援都沒有轉發，也沒有回錯誤。
+  await new Promise(resolve => setTimeout(resolve, 100));
+  elsewhere.send(cheer(0, 0));
+  assert.deepEqual((({ x, y }) => ({ x, y }))(await elsewhere.receive()), { x: 0, y: 0 });
+  hub.applyDirectives(room.guildId, ["開心"]);
+  hub.updateVoiceOverlay(room.guildId, room.channelId, { state: "speaking", replyText: "結束" });
+  for (const client of [sender, peer]) {
+    let message = await client.receive();
+    while (message.type === "live2d_update") message = await client.receive();
+    assert.notEqual(message.type, "cheer");
+    assert.notEqual(message.type, "player_error");
+  }
+});

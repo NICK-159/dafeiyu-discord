@@ -1,5 +1,5 @@
 import { attachVocalEnvelope } from "./vocal-envelope.js";
-import { attachPerformance } from "./song-performance.js";
+import { attachPerformance, parsePerformance } from "./song-performance.js";
 import { createSongThumbnailLoader } from "./song-thumbnail.js";
 import { SongJobs, SongQueue } from "./song-jobs.js";
 import { SongYouTube, queryKey } from "./song-youtube.js";
@@ -221,6 +221,9 @@ async function cachedMix(file: string) {
   }
 }
 
+/** 只憑快取成品補算表演譜。rms 缺少時腳本不給音高。 */
+export type MixAnalyzer = (mix: string, rms: string | undefined, out: string, signal: AbortSignal) => Promise<unknown>;
+
 export class GiantRvcRenderer implements SongRenderer {
   readonly thumbnail: ReturnType<typeof createSongThumbnailLoader>;
   private readonly youtube: SongYouTube;
@@ -235,11 +238,18 @@ export class GiantRvcRenderer implements SongRenderer {
   private readonly settings: Settings;
   private readonly secondLeadDir?: string;
   private readonly scripts: ReturnType<typeof songWorkerScripts>;
+  /** 排隊中或已失敗的補算。失敗的留著，本次程序內不再重試。 */
+  private readonly backfills = new Set<string>();
+  /** 串接補算，同時最多一個分析程序。 */
+  private backfillTail = Promise.resolve();
 
   constructor(private readonly config: string,
     private readonly ytDlp = (args: string[], signal: AbortSignal, timeout: number) =>
       run("yt-dlp", [...youtubeArgs, ...args], signal, timeout),
-    private readonly scriptDir = singingDir) {
+    private readonly scriptDir = singingDir,
+    private readonly analyzeMix: MixAnalyzer = (mix, rms, out, signal) =>
+      run(this.settings.rvcPython,
+        [performanceScript(), "--mix", mix, ...(rms ? ["--rms", rms] : []), "--out", out], signal, 180000)) {
     this.cache = path.join(path.dirname(config), "cache");
     const cfg: Settings = JSON.parse(readFileSync(config, "utf8").replace(/^\uFEFF/, ""));
     if ((cfg.keepSources !== undefined && typeof cfg.keepSources !== "boolean") ||
@@ -408,16 +418,37 @@ export class GiantRvcRenderer implements SongRenderer {
         report("讀取已轉唱的快取");
         const pcm = decodeMix(await readFile(output, { signal: shared }));
         const levels = await readFile(output + ".rms", { signal: shared }).catch(() => undefined);
-        // 舊快取沒有表演譜，舞台會退回只看音量的動作。
+        // 缺表演譜時這次照常播放（舞台退回只看音量的動作），背景補算供下次使用。
         const perf = await readFile(output + ".perf", { signal: shared }).catch(() => undefined);
         shared.throwIfAborted();
         if (levels) attachVocalEnvelope(pcm, levels);
-        if (perf) attachPerformance(pcm, perf);
+        if (!perf || !attachPerformance(pcm, perf)) this.backfill(output, pcm.length);
         return pcm;
       }
       return this.renderQueue.run(shared, () => this.prepare(song, shared, report),
         () => report("等待前一首歌曲處理完成"));
     }, progress);
+  }
+
+  private backfill(output: string, pcmBytes: number): void {
+    if (this.backfills.has(output)) return;
+    this.backfills.add(output);
+    this.backfillTail = this.backfillTail.then(async () => {
+      const signal = this.shutdown.signal;
+      if (signal.aborted) return;
+      // 先寫暫存檔，驗證通過才改名，播放端不會讀到半成品。
+      const temp = output + ".perf.tmp";
+      try {
+        const rms = output + ".rms";
+        await this.analyzeMix(output, existsSync(rms) ? rms : undefined, temp, signal);
+        signal.throwIfAborted();
+        if (!parsePerformance(await readFile(temp), pcmBytes)) return;
+        await rename(temp, output + ".perf");
+        this.backfills.delete(output);
+      } finally {
+        await rm(temp, { force: true, maxRetries: 4 });
+      }
+    }).catch(() => undefined);
   }
 
   /** 回傳產生這次成品的腳本指紋。無法確定是哪一版時回傳 undefined。 */

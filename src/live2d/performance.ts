@@ -171,6 +171,104 @@ export function sampleCue(lipSync: CueSource, phrases: number[], elapsedMs: numb
   };
 }
 
+/** 舞台效果的強度。zoom 為鏡頭倍率，rate 為每秒粒子數，其餘介於 0 到 1。 */
+export interface StageLook { zoom: number; wash: number; pulse: number; spot: number; rate: number; }
+
+/** 此刻舞台該有的樣子。沒有唱歌或沒有表演提示時，只留不需要拍點的部分。 */
+export function stageTarget(cue: SingingCue | null, singing: boolean, reduced: boolean): StageLook {
+  const look = { zoom: 1, wash: 0, pulse: 0, spot: 0, rate: 0 };
+  if (!singing) return look;
+  look.wash = 0.4;
+  if (!cue) return look;
+  const ease = (v: number) => { const x = Math.min(1, Math.max(0, v)); return x * x * (3 - 2 * x); };
+  const energy = Math.min(1, Math.max(0, cue.energy));
+  const gap = ease((Math.min(cue.phraseIn, cue.phraseOut) - 1800) / 1200);
+  look.wash = 0.3 + 0.6 * energy * (1 - 0.4 * gap);
+  if (reduced) return look;
+  // 實際歌曲的段落能量多半偏高，門檻放在上段才分得出副歌
+  const chorus = ease((energy - 0.75) / 0.18) * (1 - gap);
+  look.zoom = 1 + 0.06 * chorus + 0.02 * Math.min(1, Math.max(0, cue.sustain));
+  look.spot = chorus;
+  const singingNow = cue.inPhrase || cue.phraseIn < 500;
+  look.rate = cue.rest ? 0 : (singingNow ? 0.5 : 0) + 9 * chorus;
+  const beat = cue.beat;
+  if (beat) {
+    // 拍點後快速亮起再衰減，頭尾都是 0 才不會閃一下
+    const hit = (x: number) => {
+      const u = x - Math.floor(x);
+      return u < 0.18 ? ease(u / 0.18) : (1 - (u - 0.18) / 0.82) ** 3;
+    };
+    const bp = beat.index + beat.phase;
+    const half = Math.min(1, Math.max(0, beat.half));
+    look.pulse = (hit(bp) * (1 - half) + hit(bp / 2) * half) *
+      Math.min(1, Math.max(0, beat.strength)) * (0.35 + 0.65 * energy) * (1 - gap);
+  }
+  return look;
+}
+
+/** 往目標緩動。唱歌中鏡頭與光要花數秒，停下來則在 1 秒內收乾淨。 */
+export function easeStage(now: StageLook, goal: StageLook, dt: number, singing: boolean): StageLook {
+  const step = Math.min(0.1, Math.max(0, dt || 0));
+  const move = (from: number, to: number, tau: number) => {
+    const next = from + (to - from) * (1 - Math.exp(-step / tau));
+    return Math.abs(next - to) < 0.0005 ? to : next;
+  };
+  return {
+    zoom: move(now.zoom, goal.zoom, singing ? 1.4 : 0.17),
+    wash: move(now.wash, goal.wash, singing ? 1.2 : 0.17),
+    pulse: move(now.pulse, goal.pulse, 0.04),
+    spot: move(now.spot, goal.spot, singing ? 1 : 0.17),
+    rate: move(now.rate, goal.rate, singing ? 0.8 : 0.1),
+  };
+}
+
+/** 依生成率決定這一幀要冒出幾顆。滿額時不累積，空出位置才不會一次噴出來。 */
+export function particleBudget(carry: number, rate: number, dt: number, alive: number, cap: number) {
+  const total = carry + Math.max(0, rate || 0) * Math.min(0.1, Math.max(0, dt || 0));
+  const spawn = Math.min(Math.floor(total), Math.max(0, cap - alive));
+  return { spawn, carry: total - Math.floor(total) };
+}
+
+/** 從縮圖的 RGBA 像素取主色調，調成適合當燈光的明度。太灰或太暗時回傳 null。 */
+export function coverTone(data: ArrayLike<number>): [number, number, number] | null {
+  // 依色相分 12 桶，以飽和度加權，避免大片黑底或膚色平均成灰色
+  const weight = new Array(12).fill(0), x = new Array(12).fill(0), y = new Array(12).fill(0);
+  for (let i = 0; i + 3 < data.length; i += 4) {
+    const r = data[i]! / 255, g = data[i + 1]! / 255, b = data[i + 2]! / 255;
+    const max = Math.max(r, g, b), d = max - Math.min(r, g, b);
+    if (d < 0.15 || max < 0.2) continue;
+    const hue = ((max === r ? (g - b) / d : max === g ? (b - r) / d + 2 : (r - g) / d + 4) + 6) % 6;
+    const bin = Math.floor(hue * 2) % 12, w = d * d;
+    weight[bin] += w;
+    x[bin] += w * Math.cos(hue * Math.PI / 3);
+    y[bin] += w * Math.sin(hue * Math.PI / 3);
+  }
+  const best = weight.indexOf(Math.max(...weight));
+  if (!(weight[best] > data.length / 4 * 0.005)) return null;
+  const h = (Math.atan2(y[best], x[best]) / (Math.PI * 2) + 1) % 1;
+  // 固定彩度與明度：任何封面都不會變成刺眼或髒掉的燈
+  const channel = (n: number) => {
+    const k = (n + h * 12) % 12;
+    return Math.round(255 * (0.6 - 0.26 * Math.max(-1, Math.min(k - 3, 9 - k, 1))));
+  };
+  return [channel(0), channel(8), channel(4)];
+}
+
+/** 本地應援限流：一秒內最多三次。允許時把時間記進 recent。 */
+export function allowCheer(recent: number[], now: number): boolean {
+  while (recent.length && now - recent[0]! >= 1000) recent.shift();
+  if (recent.length >= 3) return false;
+  recent.push(now);
+  return true;
+}
+
+/** 依嘴型時間軸判斷歌曲是否自然唱完。停止或切歌會讓時間軸提早消失，回傳 drop。 */
+export function curtainDue(endAt: number, present: boolean, singing: boolean, now: number): "wait" | "bow" | "drop" {
+  // 伺服器的停止訊息可能比本機時間軸略早到，容許一點誤差
+  if (now >= endAt - 1200 && (!present || now >= endAt)) return "bow";
+  return present && singing ? "wait" : "drop";
+}
+
 /** 本機預覽與測試用的合成歌曲：前奏、主歌、副歌、間奏、副歌，預設每分鐘 100 拍。各種速度都約 40 秒。 */
 export function demoSong(bpm = 100): CueSource & { performance: SongPerformance; durationMs: number; sections: [number, string][] } {
   const frameMs = 50, beatMs = 60000 / bpm, energyMs = 500;

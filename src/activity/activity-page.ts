@@ -68,7 +68,37 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     justify-content: center;
     overflow: hidden;
   }
+  #stage-fx {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+  .cheer-heart {
+    position: fixed;
+    z-index: 15;
+    width: 30px;
+    height: 30px;
+    margin: -15px 0 0 -15px;
+    pointer-events: none;
+    fill: #ff9ec4;
+    stroke: #fff4f8;
+    stroke-width: 1.2;
+    filter: drop-shadow(0 2px 6px rgba(255, 90, 150, 0.55));
+    animation: cheer-rise 1.6s ease-out forwards;
+  }
+  @keyframes cheer-rise {
+    0% { opacity: 0; transform: translateY(6px) scale(0.5); }
+    15% { opacity: 1; transform: translateY(-6px) scale(1.1); }
+    100% { opacity: 0; transform: translateY(-110px) scale(0.9); }
+  }
+  @keyframes cheer-fade { 0%, 100% { opacity: 0; } 20%, 60% { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) {
+    .cheer-heart { animation-name: cheer-fade; }
+  }
   #live2d-canvas {
+    position: relative;
     width: 100%;
     height: 100%;
     display: block;
@@ -273,6 +303,7 @@ ${playerStyle}
   ${playerMarkup}
   ${microphoneMarkup}
   <div class="canvas-layer">
+    <canvas id="stage-fx" aria-hidden="true"></canvas>
     <canvas id="live2d-canvas" hidden></canvas>
   </div>
 
@@ -358,6 +389,10 @@ ${playerStyle}
       activeExpressionData: new Map(),
       motions: new Map(),
       singing: false,
+      look: { zoom: 1, wash: 0, pulse: 0, spot: 0, rate: 0 },
+      cheer: null,
+      bowAt: 0,
+      fxOff: false,
       activeGesture: null,
       blinkState: { nextAt: performance.now() + 2800, startedAt: 0 },
       live2dModel: null,
@@ -770,11 +805,16 @@ ${playerStyle}
             // 平滑會讓動作晚約 50 ms，提前取樣讓下沉落在拍點上
             const cue = stageState.singing && stageState.phrases
               ? sampleCue(stageState.lipSync, stageState.phrases, now - stageState.lipSyncLocalStart + 50) : null;
-            const pose = mixPose({
+            let pose = mixPose({
               time: now / 1000, state: stageState.room?.state ?? "idle", blink: computeBlinkValue(now),
               mouth: stageState.smoothedMouth, action, offset, elapsed, singing: stageState.singing, cue,
               side: event?.side ?? 1,
             });
+            // 應援與謝幕疊在目標姿態上，一起經過平滑
+            const cheer = stageState.cheer;
+            if (cheer) pose = cheerPose(pose, cheer.x, cheer.y, cheer.side, (now - cheer.startedAt) / 1000);
+            const bowing = stageState.bowAt ? (now - stageState.bowAt) / 1000 : 0;
+            pose = bowPose(pose, bowing);
             if (lastPose) {
               // 一般姿態的係數會把每秒兩拍的律動抹平
               const alpha = 1 - Math.exp(-dt * (cue ? 18 : event ? 14 : 6));
@@ -817,7 +857,12 @@ ${playerStyle}
                 write(p.Id, cur + w * (value - cur));
               }
             }
-            model.scale.set(baseModelScale * (1 + Math.max(0, -(offset?.posZ ?? 0)) * 0.019));
+            // 以臉部高度為縮放中心，推近時頭不會頂出畫面
+            const zoom = stageState.look.zoom, bow = bowWeight(bowing);
+            const stageHeight = window.innerHeight - (stageState.songHeight || 0);
+            const focusY = stageHeight * 0.32;
+            model.scale.set(baseModelScale * zoom * (1 + bow * 0.02 + Math.max(0, -(offset?.posZ ?? 0)) * 0.019));
+            model.position.set(baseModelX, focusY + (baseModelY - focusY) * zoom + bow * stageHeight * 0.025);
           };
         }
 
@@ -845,6 +890,7 @@ ${playerStyle}
       if (stageState.smoothedMouth < 0.005) stageState.smoothedMouth = 0;
 
       microphone.light(stageState.smoothedMouth);
+      stageEffects.frame(nowMs);
       if (!stageState.live2dReady) {
         const tSec = nowMs / 1000;
         const floatY = Math.sin(tSec * 2.1) * 6;
@@ -861,11 +907,231 @@ ${playerStyle}
       requestAnimationFrame(animationLoop);
     }
 
+    // 舞台效果畫在模型後方的 2D 畫布：不碰 Cubism 的算繪管線，沒有 Live2D 時也能用；
+    // 光暈本來就是柔的，用六成解析度省填色。沒唱歌時不畫。
+    function createStageEffects() {
+      const canvas = document.getElementById("stage-fx");
+      const ctx = canvas?.getContext("2d");
+      const micLayer = document.getElementById("stage-mic");
+      const reducedQuery = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+      const HOME_TONE = [56, 189, 248];
+      const RES = 0.6, CAP = 36, HEARTS = 12;
+      let tone = HOME_TONE, goal = HOME_TONE, painted = "", glow, beam, song = "";
+      let particles = [], carry = 0, last = 0, curtain = null, dirty = false, zoomed = false;
+      const hearts = [], sent = [];
+
+      const sprite = (w, h, paint) => {
+        const c = document.createElement("canvas");
+        c.width = w; c.height = h;
+        paint(c.getContext("2d"));
+        return c;
+      };
+      const dot = ctx && sprite(32, 32, g => {
+        const fill = g.createRadialGradient(16, 16, 0, 16, 16, 16);
+        fill.addColorStop(0, "rgba(255,255,255,0.95)");
+        fill.addColorStop(0.35, "rgba(200,235,255,0.5)");
+        fill.addColorStop(1, "rgba(200,235,255,0)");
+        g.fillStyle = fill;
+        g.fillRect(0, 0, 32, 32);
+      });
+      const note = ctx && sprite(32, 32, g => {
+        g.fillStyle = "#dff6ff";
+        g.font = "26px serif";
+        g.textAlign = "center";
+        g.textBaseline = "middle";
+        g.fillText("♪", 16, 17);
+      });
+
+      // 顏色過渡中分級重畫，不必每幀重建漸層
+      function paintLights() {
+        const rgb = tone.map(v => Math.round(v / 10) * 10).join(",");
+        if (rgb === painted) return;
+        painted = rgb;
+        const color = a => "rgba(" + rgb + "," + a + ")";
+        glow = sprite(128, 128, g => {
+          const fill = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+          fill.addColorStop(0, color(1));
+          fill.addColorStop(0.55, color(0.38));
+          fill.addColorStop(1, color(0));
+          g.fillStyle = fill;
+          g.fillRect(0, 0, 128, 128);
+        });
+        beam = sprite(128, 256, g => {
+          const fill = g.createLinearGradient(0, 0, 0, 256);
+          fill.addColorStop(0, color(0.3));
+          fill.addColorStop(1, color(0));
+          g.fillStyle = fill;
+          // 疊幾層由窄到寬的梯形做柔邊，免用濾鏡
+          for (const spread of [20, 32, 44, 56, 64]) {
+            g.beginPath();
+            g.moveTo(60, 0);
+            g.lineTo(68, 0);
+            g.lineTo(64 + spread, 256);
+            g.lineTo(64 - spread, 256);
+            g.fill();
+          }
+        });
+      }
+
+      function setTone(msg) {
+        const key = String(msg.videoId || "") + "|" + String(msg.title || "");
+        if (key !== song) { song = key; goal = HOME_TONE; }
+        if (typeof msg.cover !== "string" || !ctx) return;
+        const image = new Image();
+        image.onload = () => {
+          if (key !== song) return;
+          const small = sprite(16, 16, g => g.drawImage(image, 0, 0, 16, 16));
+          goal = coverTone(small.getContext("2d").getImageData(0, 0, 16, 16).data) || HOME_TONE;
+        };
+        image.src = "data:image/jpeg;base64," + msg.cover;
+      }
+
+      function cheer(msg) {
+        if (stageState.fxOff || document.hidden || !Number.isFinite(msg.x) || !Number.isFinite(msg.y)) return;
+        const x = Math.min(1, Math.max(0, msg.x)), y = Math.min(1, Math.max(0, msg.y));
+        const ns = "http://www.w3.org/2000/svg";
+        const heart = document.createElementNS(ns, "svg");
+        heart.setAttribute("class", "cheer-heart");
+        heart.setAttribute("viewBox", "0 0 24 24");
+        heart.setAttribute("aria-hidden", "true");
+        const path = document.createElementNS(ns, "path");
+        path.setAttribute("d", "M12 21C5 15.5 2.5 12 2.5 8.5A5 5 0 0 1 12 6a5 5 0 0 1 9.5 2.5C21.5 12 19 15.5 12 21Z");
+        heart.appendChild(path);
+        heart.style.left = x * window.innerWidth + "px";
+        heart.style.top = y * window.innerHeight + "px";
+        const remove = () => {
+          const i = hearts.indexOf(heart);
+          if (i >= 0) hearts.splice(i, 1);
+          heart.remove();
+        };
+        heart.addEventListener("animationend", remove);
+        document.body.appendChild(heart);
+        hearts.push(heart);
+        while (hearts.length > HEARTS) hearts.shift().remove();
+        const now = performance.now(), old = stageState.cheer;
+        const active = old && now - old.startedAt < 800;
+        // 仍在回應中就只換方向，停在保持段，避免重新起手造成抽動
+        stageState.cheer = {
+          x, y,
+          side: active ? old.side : x < 0.5 ? -1 : 1,
+          startedAt: active ? now - Math.min(240, now - old.startedAt) : now,
+        };
+      }
+
+      // 只收舞台本身的點擊，播放器、按鈕、字幕與試配面板不算
+      window.addEventListener("pointerdown", event => {
+        const target = event.target;
+        const onStage = target === els.canvas || target === document.body || target === document.documentElement ||
+          target?.closest?.(".canvas-layer, .fallback-stage");
+        if (!onStage || !stageState.singing || stageState.fxOff || !allowCheer(sent, performance.now())) return;
+        const spot = {
+          type: "cheer",
+          x: Math.min(1, Math.max(0, event.clientX / window.innerWidth)),
+          y: Math.min(1, Math.max(0, event.clientY / Math.max(1, window.innerHeight))),
+        };
+        const ws = stageState.ws;
+        if (ws && ws.readyState === 1) ws.send(JSON.stringify(spot));
+        else if (stageState.localPreview) cheer(spot);
+      });
+
+      // 只有唱歌中的嘴型時間軸算一首歌，對話語音不會謝幕
+      function watchCurtain(now) {
+        const ls = stageState.lipSync;
+        if (curtain) {
+          const present = ls?.id === curtain.id;
+          if (present) curtain.endAt = stageState.lipSyncLocalStart + ls.values.length * ls.frameMs;
+          const due = curtainDue(curtain.endAt, present, stageState.singing, now);
+          if (due === "bow" && !stageState.fxOff) stageState.bowAt = now;
+          if (due !== "wait") curtain = null;
+          if (due === "bow") return;
+        }
+        if (!curtain && stageState.singing && ls && ls.values?.length * ls.frameMs > 20000) {
+          const endAt = stageState.lipSyncLocalStart + ls.values.length * ls.frameMs;
+          if (now < endAt) curtain = { id: ls.id, endAt };
+        }
+      }
+
+      function draw(now, dt, look, height) {
+        const w = window.innerWidth, h = window.innerHeight;
+        const cw = Math.round(w * RES), ch = Math.round(h * RES);
+        if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+        ctx.setTransform(RES, 0, 0, RES, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+        dirty = look.wash > 0 || particles.length > 0;
+        if (!dirty) return;
+        paintLights();
+        const presence = Math.min(1, look.wash / 0.3);
+        ctx.globalCompositeOperation = "lighter";
+        ctx.globalAlpha = Math.min(1, look.wash * 0.2 + look.pulse * 0.08 + look.spot * 0.04);
+        const size = Math.max(w, height) * 1.25;
+        ctx.drawImage(glow, w / 2 - size / 2, height * 0.45 - size / 2, size, size);
+        if (look.spot > 0) {
+          ctx.globalAlpha = look.spot * 0.55 + look.pulse * look.spot * 0.12;
+          for (const side of [-1, 1]) {
+            ctx.save();
+            ctx.translate(w * (0.5 + side * 0.34), -height * 0.06);
+            ctx.rotate(side * (0.3 + 0.13 * Math.sin(now / 1300 + side)));
+            ctx.drawImage(beam, -height * 0.26, 0, height * 0.52, height * 1.1);
+            ctx.restore();
+          }
+        }
+        const room = particleBudget(carry, look.rate, dt, particles.length, CAP);
+        carry = room.carry;
+        for (let i = 0; i < room.spawn; i++) {
+          particles.push({
+            x: Math.random() * w, y: height + 10, age: 0, life: 4 + Math.random() * 3,
+            rise: height * (0.08 + Math.random() * 0.08), sway: 8 + Math.random() * 18, phase: Math.random() * 7,
+            size: 7 + Math.random() * 9, note: Math.random() < 0.2,
+          });
+        }
+        particles = particles.filter(p => {
+          p.age += dt;
+          p.y -= p.rise * dt;
+          if (p.age >= p.life || p.y < -20 || presence <= 0) return false;
+          ctx.globalAlpha = 0.7 * presence * Math.min(1, p.age * 2, (p.life - p.age) / 1.5);
+          const px = p.x + Math.sin(p.age * 1.4 + p.phase) * p.sway;
+          const d = p.note ? p.size * 1.8 : p.size;
+          ctx.drawImage(p.note ? note : dot, px - d / 2, p.y - d / 2, d, d);
+          return true;
+        });
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = "source-over";
+      }
+
+      function frame(now) {
+        const dt = Math.min(0.1, Math.max(0, (now - (last || now)) / 1000));
+        last = now;
+        watchCurtain(now);
+        refreshPhrases();
+        const singing = stageState.singing && !stageState.fxOff;
+        const cue = singing && stageState.phrases
+          ? sampleCue(stageState.lipSync, stageState.phrases, now - stageState.lipSyncLocalStart) : null;
+        const reduced = Boolean(reducedQuery?.matches);
+        const look = stageState.look = easeStage(stageState.look, stageTarget(cue, singing, reduced), dt, singing);
+        if (reduced || document.hidden) particles = [];
+        const height = window.innerHeight - (stageState.songHeight || 0);
+        // 麥克風架跟著同一個中心縮放，推近時才不會和嘴巴錯開
+        if (micLayer && (look.zoom !== 1 || zoomed)) {
+          zoomed = look.zoom !== 1;
+          micLayer.style.transformOrigin = "50% " + height * 0.32 + "px";
+          micLayer.style.transform = zoomed ? "scale(" + look.zoom + ")" : "";
+        }
+        tone = tone.map((v, i) => v + (goal[i] - v) * Math.min(1, dt * 1.2));
+        if (ctx && (look.wash > 0 || dirty || particles.length)) draw(now, dt, look, height);
+      }
+      return { frame, cheer, setTone };
+    }
+
     ${playerScript}
     stageState.player = createStagePlayer();
+    const stageEffects = createStageEffects();
 
     function handleServerMessage(msg) {
-      if (msg?.type === "player") stageState.singing = !msg.paused;
+      if (msg?.type === "cheer") return stageEffects.cheer(msg);
+      if (msg?.type === "player") {
+        stageState.singing = !msg.paused;
+        stageEffects.setTone(msg);
+      }
       if (msg?.type === "player_end") stageState.singing = false;
       if (msg?.type === "player" || msg?.type === "player_end" || msg?.type === "player_error") {
         stageState.player.receive(msg);

@@ -30,29 +30,35 @@ const midi = (n: number) => n >= MIDI_MIN && n <= MIDI_MAX;
 
 /** 驗證 performance.py 寫出的 JSON 並掛到播放緩衝區；任何一項不符就整份不用。 */
 export function attachPerformance(pcm: Buffer, json: Buffer): boolean {
-  const frames = Math.ceil(pcm.length / (48 * 4 * VOCAL_FRAME_MS));
-  if (!frames) return false;
+  const track = parsePerformance(json, pcm.length);
+  if (track) tracks.set(pcm, track);
+  return track !== undefined;
+}
+
+/** 只需要成品長度即可驗證，背景補算不必為此把整首歌留在記憶體。 */
+export function parsePerformance(json: Buffer, pcmBytes: number): SongPerformance | undefined {
+  const frames = Math.ceil(pcmBytes / (48 * 4 * VOCAL_FRAME_MS));
+  if (!frames) return;
   let data: Record<string, unknown>;
   try {
     data = JSON.parse(json.toString("utf8"));
   } catch {
-    return false;
+    return;
   }
-  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return;
   const { pitch, energy, beats, pitchLow, pitchHigh } = data;
-  if (data.version !== 1 || data.frameMs !== VOCAL_FRAME_MS || data.energyMs !== ENERGY_MS) return false;
-  if (!numbers(pitch, n => n === 0 || midi(n)) || pitch.length !== frames) return false;
+  if (data.version !== 1 || data.frameMs !== VOCAL_FRAME_MS || data.energyMs !== ENERGY_MS) return;
+  if (!numbers(pitch, n => n === 0 || midi(n)) || pitch.length !== frames) return;
   if (!numbers(energy, n => n >= 0 && n <= 1) ||
-      energy.length !== Math.ceil(frames * VOCAL_FRAME_MS / ENERGY_MS)) return false;
+      energy.length !== Math.ceil(frames * VOCAL_FRAME_MS / ENERGY_MS)) return;
   const length = frames * VOCAL_FRAME_MS;
   if (!numbers(beats, n => Number.isInteger(n) && n >= 0 && n < length) ||
-      beats.some((n, i) => i > 0 && n <= beats[i - 1]!)) return false;
-  if (!numbers([pitchLow, pitchHigh], n => n === 0 || midi(n))) return false;
+      beats.some((n, i) => i > 0 && n <= beats[i - 1]!)) return;
+  if (!numbers([pitchLow, pitchHigh], n => n === 0 || midi(n))) return;
   const [low, high] = [pitchLow as number, pitchHigh as number];
   // 整首沒有音高時兩者都是 0，否則必須是一段有效的音域。
-  if (pitch.some(n => n > 0) ? !(low > 0 && low <= high) : low !== 0 || high !== 0) return false;
-  tracks.set(pcm, { frameMs: VOCAL_FRAME_MS, pitch, pitchLow: low, pitchHigh: high, energyMs: ENERGY_MS, energy, beats });
-  return true;
+  if (pitch.some(n => n > 0) ? !(low > 0 && low <= high) : low !== 0 || high !== 0) return;
+  return { frameMs: VOCAL_FRAME_MS, pitch, pitchLow: low, pitchHigh: high, energyMs: ENERGY_MS, energy, beats };
 }
 
 /** 從播放位置起算的表演譜；音高的切點與 vocalAt 相同，才能和嘴型對齊。 */

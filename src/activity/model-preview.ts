@@ -19,7 +19,8 @@ export const previewScript = `
         '<div><input type="range" class="seek" min="0" max="1" step="0.1" value="0" disabled aria-label="播放位置">' +
         '<span class="clock"></span></div>' +
         '<div><label><input type="checkbox" class="legacy">只用舊動畫</label>' +
-        '<label><input type="checkbox" class="sound" checked>聲音</label></div>' +
+        '<label><input type="checkbox" class="sound" checked>聲音</label>' +
+        '<label><input type="checkbox" class="effects" checked>舞台效果</label></div>' +
         '<div class="info" hidden></div>' +
         '<label>設定片段<textarea aria-label="設定片段" readonly rows="5"></textarea></label>' +
         '<small></small>';
@@ -317,7 +318,14 @@ export const previewScript = `
         if (demoAudio?.master) demoAudio.master.gain.setTargetAtTime(sound.checked ? demoAudio.level : 0, demoAudio.ctx.currentTime, 0.02);
         else if (demoAudio?.element) demoAudio.element.muted = !sound.checked;
       };
+      const effects = panel.querySelector(".effects");
+      const applyEffects = () => {
+        stageState.fxOff = legacy.checked || !effects.checked;
+        if (stageState.fxOff) { stageState.cheer = null; stageState.bowAt = 0; }
+      };
+      effects.onchange = applyEffects;
       legacy.onchange = () => {
+        applyEffects();
         if (demoActive()) stageState.lipSync = { ...stageState.lipSync, vocal: !legacy.checked };
       };
       axis.add(new Option("自動控制", ""));

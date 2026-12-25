@@ -168,6 +168,55 @@ export function computeGesturePose(
 }
 
 
+/** 回應觀眾應援：看向 (x, y) 一眼、單眼眨眼並微笑，約 0.8 秒。疊加在既有姿態上，不動嘴型。
+ * x、y 為舞台比例；side 是眨哪一側，連續應援時沿用舊值，眼皮才不會左右跳。 */
+export function cheerPose(pose: Pose, x: number, y: number, side: number, elapsed: number): Pose {
+  if (!(elapsed > 0 && elapsed < 0.8)) return pose;
+  const ease = (v: number) => { const u = Math.min(1, Math.max(0, v)); return u * u * (3 - 2 * u); };
+  const w = ease(elapsed / 0.16) * ease((0.8 - elapsed) / 0.26);
+  const dx = Math.min(1, Math.max(-1, x * 2 - 1));
+  const dy = Math.min(1, Math.max(-1, (0.4 - y) * 2));
+  const out = { ...pose };
+  out.headYaw += w * 0.3 * dx;
+  out.headPitch += w * 0.18 * dy;
+  out.gazeX += w * (dx * 0.8 - out.gazeX);
+  out.gazeY += w * (dy * 0.6 - out.gazeY);
+  out.smile += w * (1 - out.smile) * 0.8;
+  const wink = 1 - ease((elapsed - 0.1) / 0.14) * ease((0.66 - elapsed) / 0.18);
+  if (side >= 0) out.eyeOpenLeft *= wink;
+  else out.eyeOpenRight *= wink;
+  return out;
+}
+
+/** 謝幕鞠躬的程度，約 1.8 秒：俯身、停一下、回正。 */
+export function bowWeight(elapsed: number): number {
+  if (!(elapsed > 0 && elapsed < 1.8)) return 0;
+  const ease = (v: number) => { const u = Math.min(1, Math.max(0, v)); return u * u * (3 - 2 * u); };
+  return ease(elapsed / 0.55) * ease((1.8 - elapsed) / 0.6);
+}
+
+/** 以鞠躬姿態蓋過當下動作：低頭、前傾、閉眼微笑。 */
+export function bowPose(pose: Pose, elapsed: number): Pose {
+  const w = bowWeight(elapsed);
+  if (!w) return pose;
+  const out = { ...pose };
+  const toward = (key: keyof Pose, value: number) => { out[key] += w * (value - out[key]); };
+  toward("headYaw", 0);
+  toward("headRoll", 0);
+  toward("headPitch", -0.65);
+  toward("bodyYaw", 0);
+  toward("bodyPitch", -0.45);
+  toward("bodyRoll", -0.4);
+  toward("gazeX", 0);
+  toward("gazeY", -0.2);
+  toward("smile", 0.9);
+  // 眼睛比身體早閉上一些
+  const shut = Math.min(1, w * 1.4);
+  out.eyeOpenLeft *= 1 - shut;
+  out.eyeOpenRight *= 1 - shut;
+  return out;
+}
+
 export interface Behavior {
   duration: number;
   pose: Partial<Pose>;

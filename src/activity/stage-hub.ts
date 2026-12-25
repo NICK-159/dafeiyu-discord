@@ -13,6 +13,8 @@ import type { ActivityModelCatalog } from "./model-catalog.js";
 const DEFAULT_LIPSYNC_FRAME_MS = VOCAL_FRAME_MS; // 20Hz 時間軸嘴型包
 const DEFAULT_EXPRESSION_AUTO_RESET_MS = 18000;
 const MAX_DISPLAY_CHARS = 180;
+/** 單一語音房的應援上限：每則都要扇出給全房觀眾，只限制單一連線擋不住人多時的洗版。 */
+const CHEERS_PER_ROOM_PER_SECOND = 20;
 
 export interface ActivityGestureEvent {
   name: string;
@@ -53,7 +55,9 @@ export type ActivityStageMessage =
   | { type: "stage_update"; room: RoomStageSnapshot }
   | { type: "live2d_update"; room: RoomStageSnapshot }
   | { type: "lipsync_start"; guildId: string; channelId: string; lipSync: ActivityLipSyncPayload }
-  | { type: "lipsync_stop"; guildId: string; channelId: string; updatedAt: number };
+  | { type: "lipsync_stop"; guildId: string; channelId: string; updatedAt: number }
+  /** 觀眾應援。刻意不帶送出者身分；x、y 為相對舞台寬高的比例。 */
+  | { type: "cheer"; id: number; x: number; y: number; at: number };
 
 export type ActivityRoomSubscriber = (message: ActivityStageMessage) => void;
 
@@ -72,6 +76,7 @@ interface RoomRuntime {
   expressionResetTimer: ReturnType<typeof setTimeout> | null;
   lipSyncId: number;
   gestureSide: 1 | -1;
+  cheerWindows: Map<string, { resetAt: number; count: number }>;
 }
 
 function clipText(raw: string | undefined): string {
@@ -150,6 +155,7 @@ function cloneSnapshot(snap: RoomStageSnapshot, includeAudio = true): RoomStageS
 export class ActivityStageHub {
   private readonly actions: ActionLibrary;
   private gestureSequence = 0;
+  private cheerSequence = 0;
   private readonly rooms = new Map<string, RoomRuntime>();
   private readonly modelCatalog: ActivityModelCatalog | null;
   private readonly lipSyncGain: number;
@@ -196,6 +202,7 @@ export class ActivityStageHub {
         expressionResetTimer: null,
         lipSyncId: 0,
         gestureSide: 1,
+        cheerWindows: new Map(),
       };
       this.rooms.set(guildId, room);
     }
@@ -384,6 +391,27 @@ export class ActivityStageHub {
       updatedAt: now,
     };
     this.broadcast(room, { type: "lipsync_stop", guildId, channelId: room.snapshot.channelId, updatedAt: now });
+  }
+
+  /**
+   * 轉發觀眾應援給同一語音頻道的訂閱者。比對送出者的頻道而非機器人所在頻道：
+   * 本機預覽的房間沒有機器人，仍要收得到自己的應援。超過上限直接丟棄。
+   */
+  cheer(guildId: string, channelId: string, x: number, y: number): void {
+    const room = this.rooms.get(guildId);
+    if (!room || !channelId) return;
+    const listeners = [...room.subscribers].filter(([, subscribed]) => subscribed === channelId);
+    if (!listeners.length) return;
+    const at = this.now();
+    let window = room.cheerWindows.get(channelId);
+    if (!window || at >= window.resetAt) {
+      window = { resetAt: at + 1000, count: 0 };
+      room.cheerWindows.set(channelId, window);
+    }
+    if (window.count >= CHEERS_PER_ROOM_PER_SECOND) return;
+    window.count++;
+    const message: ActivityStageMessage = { type: "cheer", id: ++this.cheerSequence, x, y, at };
+    for (const [subscriber] of listeners) this.deliver(subscriber, message);
   }
 
   /** 套用模型回覆中解析出的 `[live2d:...]` 表情與內建肢體動作到指定語音房。 */
