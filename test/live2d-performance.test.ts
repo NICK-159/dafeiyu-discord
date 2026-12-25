@@ -413,10 +413,10 @@ test("快歌以兩拍當一拍律動，拍長在門檻邊浮動時不跳動", ()
 
 test("試唱歌曲可指定速度，各速度長度相近且快歌走兩拍律動", () => {
   assert.deepEqual(demoSong(100), song);
-  assert.equal(song.durationMs, 40800);
+  assert.equal(song.durationMs, 45600);
   for (const bpm of [80, 100, 128, 170]) {
     const fast = demoSong(bpm), p = fast.performance;
-    assert.ok(Math.abs(fast.durationMs - 40000) < 4000, bpm + " BPM 長度 " + fast.durationMs);
+    assert.ok(Math.abs(fast.durationMs - 45000) < 4500, bpm + " BPM 長度 " + fast.durationMs);
     assert.equal(fast.values.length, p.pitch.length);
     assert.ok(Math.abs(p.beats[1]! - 60000 / bpm) < 0.1 && p.beats[p.beats.length - 1]! <= fast.durationMs + 0.1);
     assert.deepEqual(fast.sections.map(s => s[1]), ["前奏", "主歌", "副歌", "間奏", "副歌"]);

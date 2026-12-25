@@ -20,7 +20,8 @@ export const previewScript = `
         '<span class="clock"></span></div>' +
         '<div><label><input type="checkbox" class="legacy">只用舊動畫</label>' +
         '<label><input type="checkbox" class="sound" checked>聲音</label>' +
-        '<label><input type="checkbox" class="effects" checked>舞台效果</label></div>' +
+        '<label><input type="checkbox" class="effects" checked>舞台效果</label>' +
+        '<label><input type="checkbox" class="scenes" checked>編排</label></div>' +
         '<div class="info" hidden></div>' +
         '<label>設定片段<textarea aria-label="設定片段" readonly rows="5"></textarea></label>' +
         '<small></small>';
@@ -319,11 +320,14 @@ export const previewScript = `
         else if (demoAudio?.element) demoAudio.element.muted = !sound.checked;
       };
       const effects = panel.querySelector(".effects");
+      const scenes = panel.querySelector(".scenes");
       const applyEffects = () => {
+        stageState.sceneOff = legacy.checked || !scenes.checked;
+        if (stageState.sceneOff) stageState.joy = { recent: [], until: -1e9 };
         stageState.fxOff = legacy.checked || !effects.checked;
         if (stageState.fxOff) { stageState.cheer = null; stageState.bowAt = 0; }
       };
-      effects.onchange = applyEffects;
+      effects.onchange = scenes.onchange = applyEffects;
       legacy.onchange = () => {
         applyEffects();
         if (demoActive()) stageState.lipSync = { ...stageState.lipSync, vocal: !legacy.checked };
@@ -358,6 +362,7 @@ export const previewStyle = `
   #model-preview input { width: 100%; margin: 12px 0 0; accent-color: #96e4fa; }
   #model-preview input[type="checkbox"] { width: auto; margin: 0; }
   #model-preview label:has(input[type="checkbox"]) { margin-top: 0; white-space: nowrap; }
+  #model-preview div:has(> label > input[type="checkbox"]) { flex-wrap: wrap; }
   #model-preview .part, #model-preview .clock { white-space: nowrap; }
   #model-preview .seek { flex: 1; margin: 0; }
   #model-preview .info { display: block; color: #a4bed1; overflow-wrap: anywhere; }

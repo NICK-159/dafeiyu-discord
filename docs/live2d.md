@@ -66,7 +66,12 @@ npm run live2d:inspect -- "data/live2d/Example/Example.model3.json" --preview
   },
   "expressions": { "害羞": "face/blush.exp3.json" },
   "motions": { "打招呼": "moves/wave.motion3.json" },
-  "camera": { "scale": 1.05, "offsetY": -0.03 }
+  "camera": { "scale": 1.05, "offsetY": -0.03 },
+  "singing": {
+    "chorus": { "enter": "moves/raise.motion3.json", "exit": "moves/lower.motion3.json" },
+    "interlude": { "enter": "moves/prop-out.motion3.json", "exit": "moves/prop-away.motion3.json" },
+    "cheer": ["face/love-eyes.exp3.json", "face/blush.exp3.json"]
+  }
 }
 ```
 
@@ -75,7 +80,18 @@ npm run live2d:inspect -- "data/live2d/Example/Example.model3.json" --preview
 | `parameters` | 指定參數 ID 或用物件調整方向與增益。陣列可同時驅動多個參數。`false` 停用該軸。 |
 | `expressions` | 對應表情。預設比對確切名稱與繁簡字，遇到同名請指定相對路徑。 |
 | `motions` | 指定單次播放的 `.motion3.json`。支援 Parameter 曲線的直線、貝茲、階梯與反階梯插值。結尾淡出回到當前姿態，不處理循環、事件或部件透明度軌。 |
+| `singing` | 唱歌編排的槽位，見下表。沒填的槽位不做。 |
 | `camera` | `scale` 為構圖倍率。正的 `offsetY` 往下移，單位為舞台可用高度的比例。 |
+
+`singing` 的槽位如下。檔案寫相對路徑，或在不重名時只寫檔名。任一項格式不符、找不到檔案或被排除名單擋下，該槽位整個略過並在檢查時提示，不影響其他設定。
+
+| 槽位 | 內容 | 何時使用 |
+| --- | --- | --- |
+| `chorus` | `enter`、`exit` 兩支 `.motion3.json` | 副歌的高昂姿態，例如撫胸、舉手。 |
+| `interlude` | `enter`、`exit` 兩支 `.motion3.json` | 長間奏拿出道具。 |
+| `cheer` | 一到四個 `.exp3.json`（單一個可直接寫字串） | 觀眾熱烈應援時的開心表情。 |
+
+`enter` 播完會停在最後一格，直到播 `exit`，所以兩支要成對：`exit` 的開頭就是 `enter` 的結尾。長度建議在 1.3 秒內，道具的出場太長會壓到下一句。
 
 可用控制軸包含頭部 `headYaw`、`headPitch`、`headRoll`，身體 `bodyYaw`、`bodyPitch`、`bodyRoll`，視線 `gazeX`、`gazeY`，雙眼 `eyeOpenLeft`、`eyeOpenRight`，眉毛 `browLeft`、`browRight`，以及 `mouthOpen`、`smile`、`breath`。
 
@@ -128,8 +144,16 @@ npm run live2d:inspect -- "data/live2d/Example/Example.model3.json" --preview
 - **應援**：唱歌時點擊舞台（每秒最多 3 次），所有觀眾都會看到該處飄起愛心，大肥魚看過去眨眼微笑。
 - **謝幕**：歌曲唱到時間軸結尾時鞠躬，停止或切歌不會。
 
+模型的校正檔填了 `singing` 槽位時，還會加上編排：
+
+- **副歌**：段落能量持續偏高時在拍點上進入姿態，副歌結束或遇到空檔時收回。每次 6 到 30 秒，兩次至少隔 8 秒，整首最多四次。需要表演譜的拍點。
+- **間奏**：句子之間超過 8 秒的空檔拿出道具，下一句開口前收回，整首最多三次。只需要人聲強度。
+- **熱烈應援**：4 秒內三次應援換上開心表情 5 秒，之後休息 6 秒。單次應援維持眨眼。房間指定了表情時不蓋過去。
+
+房間有手勢、暫停、停止或斷線時姿態會放下。系統設定「減少動態效果」時不做姿態與道具。
+
 效果在停止或暫停後約 1 秒內收掉。沒有表演譜的歌只有不需要拍點的部分。系統設定「減少動態效果」時關閉推近、脈動、柔光與光點，只保留緩慢的色調，愛心原地淡出。
 
-本機預覽的「本機試配」面板有 **試唱** 按鈕，會播放一段約 40 秒的合成歌曲（前奏、主歌、副歌、間奏、副歌），按鈕旁可選速度並顯示目前段落。聲音由瀏覽器即時合成，鼓點落在拍點上，可取消勾選 **聲音** 靜音。勾選 **只用舊動畫** 可即時切回固定搖擺對照，聲音不中斷，舞台效果一併關閉；取消 **舞台效果** 則只關效果。選 170 BPM 可看快歌的兩拍律動。
+本機預覽的「本機試配」面板有 **試唱** 按鈕，會播放一段約 45 秒的合成歌曲（前奏、主歌、副歌、間奏、副歌），按鈕旁可選速度並顯示目前段落。聲音由瀏覽器即時合成，鼓點落在拍點上，可取消勾選 **聲音** 靜音。勾選 **只用舊動畫** 可即時切回固定搖擺對照，聲音不中斷，舞台效果一併關閉；取消 **舞台效果** 則只關效果，取消 **編排** 則只關姿態、道具與應援表情。選 170 BPM 可看快歌的兩拍律動。
 
 要用已轉唱的歌曲驗收，啟動預覽時加上 `--songs <轉唱設定檔 config.json>`（省略時讀 `VOICE_SINGING_CONFIG`，再不然是 `data/singing/config.json`）。「試唱」旁的選單會列出設定檔旁 `cache/` 裡有 `.rms` 的歌，以轉唱時間和長度標示。選一首按 **試唱** 會播放成品並讓模型照時間軸表演，可拖曳進度條跳段。沒有 `.perf` 的舊歌第一次會顯示「分析中…」，用設定檔的 `rvcPython` 執行 `scripts/singing/performance.py --mix` 補做表演譜，約需半分鐘；結果存在 `data/live2d-cache/perf/`，不會寫進歌曲快取。分析失敗時仍可播放，只有樂句演出，面板會顯示原因。

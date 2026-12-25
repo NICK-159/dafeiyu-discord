@@ -538,6 +538,7 @@ export class ActivityServer {
       greeting: this.options.hub.localAction("打招呼"),
       rig: { bindings: catalog.profile.bindings, outputs: catalog.profile.outputs, camera: catalog.profile.camera },
       expressions: catalog.expressions.map((e) => e.name),
+      singing: catalog.profile.singing,
     };
   }
 

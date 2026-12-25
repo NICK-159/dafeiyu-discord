@@ -18,11 +18,18 @@ export interface Rig {
   outputs: string[];
   camera: { scale: number; offsetY: number };
 }
+/** 唱歌編排的槽位，值為相對於模型根目錄的檔案。 */
+export interface SingingSlots {
+  chorus?: { enter: string; exit: string };
+  interlude?: { enter: string; exit: string };
+  cheer?: string[];
+}
 export interface ModelProfile extends Rig {
   version: 1;
   detected: string[];
   expressions: Record<string, string>;
   motions: Record<string, string>;
+  singing?: SingingSlots;
   warnings: string[];
 }
 

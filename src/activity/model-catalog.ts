@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { analyzeRig, isRecord, type ModelProfile } from "../live2d/profile.js";
+import { analyzeRig, isRecord, type ModelProfile, type SingingSlots } from "../live2d/profile.js";
 import { mkdirSync, renameSync, writeFileSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { toTraditionalTaiwan } from "../core/traditional.js";
@@ -108,7 +108,7 @@ interface ImportedModel {
 }
 
 const MODEL_ASSET = /\.(?:(?:model3|physics3|cdi3|pose3|exp3|motion3|userdata3)\.json|moc3|png|jpe?g|webp)$/i;
-const PROFILE_FORMAT = 4;
+const PROFILE_FORMAT = 5;
 
 /** 同層有多套模型時，只採用入口或該模型校正檔明列的資源。 */
 function modelFiles(root: string, entry: string, settings: string, files: string[]): string[] {
@@ -132,8 +132,37 @@ function modelFiles(root: string, entry: string, settings: string, files: string
     for (const group of [overrides.motions, overrides.expressions]) {
       if (isRecord(group)) Object.values(group).forEach(add);
     }
+    const singing = isRecord(overrides.singing) ? overrides.singing : {};
+    for (const slot of [singing.chorus, singing.interlude]) {
+      if (isRecord(slot)) Object.values(slot).forEach(add);
+    }
+    [singing.cheer].flat().forEach(add);
   }
   return assets.filter(f => allowed.has(f) && (f === entry || !/\.model3\.json$/i.test(f)));
+}
+
+/** 編排槽位要嘛整組有效，要嘛不做：只有進場沒有出場，手會收不回來。 */
+function singingSlots(raw: unknown, motions: string[], expressions: string[], warnings: string[]): SingingSlots | undefined {
+  if (raw === undefined) return;
+  if (!isRecord(raw)) { warnings.push("singing 必須是物件，已略過"); return; }
+  const find = (target: unknown, available: string[]) => {
+    const matching = typeof target !== "string" ? [] : available.includes(target) ? [target]
+      : available.filter(f => path.basename(f) === target);
+    return matching.length === 1 ? matching[0]! : null;
+  };
+  const slots: SingingSlots = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if ((key === "chorus" || key === "interlude") && isRecord(value) &&
+        Object.keys(value).every(k => k === "enter" || k === "exit")) {
+      const enter = find(value.enter, motions), exit = find(value.exit, motions);
+      if (enter && exit) { slots[key] = { enter, exit }; continue; }
+    } else if (key === "cheer") {
+      const files = [value].flat().map(v => find(v, expressions));
+      if (files.length >= 1 && files.length <= 4 && files.every(f => f !== null)) { slots.cheer = files as string[]; continue; }
+    }
+    warnings.push("singing." + (["chorus", "interlude", "cheer"].includes(key) ? key + " 格式錯誤或找不到唯一對應檔案" : "有無法辨識的槽位") + "，已略過");
+  }
+  return Object.keys(slots).length ? slots : undefined;
 }
 
 function revisionFor(root: string, entry: string, files: string[], excluded: string[]) {
@@ -202,6 +231,7 @@ function importModel(root: string, entry: string, settingsFile: string, files: s
       } else profile.warnings.push("一項動作或表情找不到唯一對應檔案，已略過");
     }
   }
+  profile.singing = singingSlots(settings.singing, motions, expressions.map(e => e.file), profile.warnings);
   return { profile, mouthParts, expressions, motions };
 }
 

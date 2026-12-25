@@ -383,6 +383,10 @@ ${playerStyle}
       lipSyncLocalStart: 0,
       phrases: null,
       phraseSource: null,
+      plan: [],
+      held: null,
+      joy: { recent: [], until: -1e9 },
+      sceneOff: false,
       mouthOpen: 0,
       smoothedMouth: 0,
       activeExpressionFiles: [],
@@ -608,7 +612,11 @@ ${playerStyle}
 
     async function loadExpressionFiles(files) {
       stageState.activeExpressionFiles = Array.isArray(files) ? files : [];
-      for (const relFile of stageState.activeExpressionFiles) {
+      await loadExpressionData(stageState.activeExpressionFiles);
+    }
+
+    async function loadExpressionData(files) {
+      for (const relFile of files) {
         if (stageState.activeExpressionData.has(relFile)) continue;
         try {
           const encoded = relFile.split("/").map(encodeURIComponent).join("/");
@@ -667,6 +675,7 @@ ${playerStyle}
       if (stageState.phraseSource === ls) return;
       stageState.phraseSource = ls;
       stageState.phrases = ls && ls.vocal === true && Array.isArray(ls.values) ? buildPhrases(ls.values, ls.frameMs) : null;
+      stageState.plan = stageState.phrases ? planScenes(ls, stageState.phrases) : [];
     }
 
     function computeBlinkValue(nowMs) {
@@ -792,6 +801,40 @@ ${playerStyle}
           const weights = new Map();
           let lastFrame = performance.now();
           let lastPose;
+          // 唱歌編排：校正檔沒填的槽位不做
+          const scenes = modelInfo.singing || {};
+          for (const slot of ["chorus", "interlude"]) {
+            void loadMotion(scenes[slot]?.enter);
+            void loadMotion(scenes[slot]?.exit);
+          }
+          void loadExpressionData(scenes.cheer || []);
+          const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+          const applyMotion = (motion, at, weight) => {
+            for (const curve of motion.Curves) {
+              if (curve?.Target !== "Parameter" || !ids.has(curve.Id) || locked.has(curve.Id)) continue;
+              const value = sampleCurve(curve.Segments, at);
+              if (!Number.isFinite(value)) continue;
+              const current = coreModel.getParameterValueById(curve.Id);
+              write(curve.Id, current + weight * (value - current));
+            }
+          };
+          const holdScene = (now, event, gestureMotion) => {
+            const clips = {};
+            for (const slot of ["chorus", "interlude"]) {
+              const enter = stageState.motions.get(scenes[slot]?.enter), exit = stageState.motions.get(scenes[slot]?.exit);
+              if (enter && exit) clips[slot] = [enter.Meta.Duration * 1000, exit.Meta.Duration * 1000];
+            }
+            // bowAt 謝幕後不歸零，只在鞠躬那 1.8 秒讓開
+            const bowingNow = stageState.bowAt && now - stageState.bowAt < 1800;
+            const on = stageState.singing && !stageState.sceneOff && !reducedMotion?.matches && !event && !bowingNow;
+            const want = on ? sceneAt(stageState.plan, now - stageState.lipSyncLocalStart) : null;
+            // 手勢自帶動畫時立刻讓出手臂；只有姿態偏移的手勢則照常出場
+            stageState.held = stepHeld(stageState.held, want, now, clips, Boolean(gestureMotion));
+            if (!stageState.held) return;
+            const sample = heldSample(stageState.held, now, clips);
+            const files = scenes[stageState.held.slot];
+            applyMotion(stageState.motions.get(sample.leaving ? files.exit : files.enter), sample.time, sample.weight);
+          };
           model.internalModel.updateNaturalMovements = function patchedNaturalMovements() {
             const now = performance.now();
             const dt = Math.min(0.15, Math.max(0, (now - lastFrame) / 1000));
@@ -827,16 +870,11 @@ ${playerStyle}
             lastPose = pose;
             if (stageState.calibrate) pose[stageState.calibrate.axis] = stageState.calibrate.value;
             applyPose(bindings, pose, write);
+            holdScene(now, event, motion);
             // 原生動作只播一次。淡出後回到當前姿態，音訊和物理輸出保持獨立。
             if (motion && elapsed >= 0 && elapsed < motion.Meta.Duration) {
               const weight = Math.min(1, elapsed / 0.12, (motion.Meta.Duration - elapsed) / 0.18);
-              for (const curve of motion.Curves) {
-                if (curve?.Target !== "Parameter" || !ids.has(curve.Id) || locked.has(curve.Id)) continue;
-                const value = sampleCurve(curve.Segments, elapsed);
-                if (!Number.isFinite(value)) continue;
-                const current = coreModel.getParameterValueById(curve.Id);
-                write(curve.Id, current + weight * (value - current));
-              }
+              applyMotion(motion, elapsed, weight);
             }
             if (event && !offset && elapsed > Math.max(action?.duration ?? 0, motion?.Meta.Duration ?? 0)) {
               if (stageState.activeGesture === event) {
@@ -845,9 +883,13 @@ ${playerStyle}
                 els.exprPills.querySelector(".gesture")?.remove();
               }
             }
-            for (const file of stageState.activeExpressionFiles) if (!weights.has(file)) weights.set(file, 0);
+            // 房間指定的表情優先，眼睛款式疊在一起會破圖
+            const joyful = stageState.singing && !stageState.sceneOff && now < stageState.joy.until &&
+              !stageState.activeExpressionFiles.length;
+            const shown = joyful ? scenes.cheer || [] : stageState.activeExpressionFiles;
+            for (const file of shown) if (!weights.has(file)) weights.set(file, 0);
             for (const [file, prev] of weights) {
-              const w = Math.max(0, Math.min(1, prev + (stageState.activeExpressionFiles.includes(file) ? 1 : -1) * dt * 5));
+              const w = Math.max(0, Math.min(1, prev + (shown.includes(file) ? 1 : -1) * dt * 5));
               if (w === 0) { weights.delete(file); continue; }
               weights.set(file, w);
               for (const p of stageState.activeExpressionData.get(file) || []) {
@@ -987,6 +1029,7 @@ ${playerStyle}
       }
 
       function cheer(msg) {
+        if (stageState.singing && !stageState.sceneOff) stageState.joy = joyCheer(stageState.joy, performance.now());
         if (stageState.fxOff || document.hidden || !Number.isFinite(msg.x) || !Number.isFinite(msg.y)) return;
         const x = Math.min(1, Math.max(0, msg.x)), y = Math.min(1, Math.max(0, msg.y));
         const ns = "http://www.w3.org/2000/svg";

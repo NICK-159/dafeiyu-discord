@@ -269,12 +269,12 @@ export function curtainDue(endAt: number, present: boolean, singing: boolean, no
   return present && singing ? "wait" : "drop";
 }
 
-/** 本機預覽與測試用的合成歌曲：前奏、主歌、副歌、間奏、副歌，預設每分鐘 100 拍。各種速度都約 40 秒。 */
+/** 本機預覽與測試用的合成歌曲：前奏、主歌、副歌、間奏、副歌，預設每分鐘 100 拍。各種速度都約 45 秒。間奏要夠長，才看得到道具編排。 */
 export function demoSong(bpm = 100): CueSource & { performance: SongPerformance; durationMs: number; sections: [number, string][] } {
   const frameMs = 50, beatMs = 60000 / bpm, energyMs = 500;
   // 快歌的旋律以兩拍當一拍唱，句尾的換氣才夠長
   const unit = beatMs < 440 ? 2 : 1;
-  const plan = ([["前奏", 8, 0.2], ["主歌", 20, 0.35], ["副歌", 16, 0.9], ["間奏", 8, 0.3], ["副歌", 16, 0.95]] as [string, number, number][])
+  const plan = ([["前奏", 8, 0.2], ["主歌", 20, 0.35], ["副歌", 16, 0.9], ["間奏", 16, 0.3], ["副歌", 16, 0.95]] as [string, number, number][])
     .map(([label, beats, level]): [string, number, number] => [label, Math.max(1, Math.round(beats * bpm / 400 / unit)) * 4 * unit, level]);
   // 每句四個單位：[音長（單位數）, MIDI] 依序排列，句尾留白換氣
   const verse = [[0.5, 57], [0.5, 59], [0.5, 60], [0.5, 62], [0.5, 60], [0.75, 59]];
