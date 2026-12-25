@@ -3,10 +3,15 @@ import { loadEnv, PROJECT_ROOT } from "../config.js";
 import { loadActivityModelCatalog } from "../activity/model-catalog.js";
 import { ActivityStageHub } from "../activity/stage-hub.js";
 import { ActivityServer } from "../activity/activity-server.js";
+import { PreviewSongs } from "../activity/preview-songs.js";
 import { loadActions } from "./actions.js";
 
 loadEnv();
 const args = process.argv.slice(2);
+// --songs 的值不是模型路徑，先取出才不會被當成模型
+const songsAt = args.indexOf("--songs");
+const songsArg = songsAt >= 0 ? args.splice(songsAt, 2)[1] : undefined;
+const songsConfig = path.resolve(PROJECT_ROOT, songsArg || process.env.VOICE_SINGING_CONFIG?.trim() || "data/singing/config.json");
 const selection = args.find(v => !v.startsWith("--")) || process.env.ACTIVITY_MODEL_DIR;
 if (!selection) {
   console.error("請指定模型資料夾或 .model3.json，或設定 ACTIVITY_MODEL_DIR。");
@@ -37,6 +42,10 @@ if (!selection) {
         host: "127.0.0.1", port: 0, fadeMs: 4000, clientId: "", clientSecret: "",
         vendorDir: process.env.ACTIVITY_VENDOR_DIR || path.join(PROJECT_ROOT, "data/activity-vendor"),
         allowDevPreview: true, hub, modelCatalog: model, authorizeMember: () => ({ allowed: false }),
+        previewSongs: new PreviewSongs({
+          config: songsConfig, script: path.join(PROJECT_ROOT, "scripts/singing/performance.py"),
+          perfDir: path.join(PROJECT_ROOT, "data/live2d-cache/perf"),
+        }),
         onLog: () => {},
       });
       await server.start();

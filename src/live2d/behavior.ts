@@ -1,5 +1,6 @@
 import { toTraditionalTaiwan } from "../core/traditional.js";
 import type { Pose } from "./profile.js";
+import type { SingingCue } from "./performance.js";
 
 export type VtsActivityState = "idle" | "listening" | "thinking" | "speaking";
 
@@ -185,6 +186,8 @@ export interface FrameInput {
   action?: Behavior;
   elapsed?: number;
   singing?: boolean;
+  /** 唱歌時的表演提示。沒有時維持固定搖擺（VTS 與沒有人聲強度的歌）。 */
+  cue?: SingingCue | null;
 }
 
 /** 純函式，兩種輸出共用。角度與位移轉成相對於中立點的比例，嘴型由音訊獨佔。 */
@@ -196,7 +199,9 @@ export function mixPose(input: FrameInput): Pose {
   const microX = Math.sin(t * 0.73) * 2.4 + Math.cos(t * 0.41) * 1.5;
   const microZ = Math.cos(t * 0.59) * 2.2;
 
-  const isSpeaking = state === "speaking" || mouthVal > 0.02;
+  const cue = input.singing ? input.cue : null;
+  // 有表演提示時由節拍與樂句主導，說話的搖頭晃腦會和律動打架
+  const isSpeaking = !cue && (state === "speaking" || mouthVal > 0.02);
   let targetAngleX = drift.angleX + microX;
   let targetAngleY = drift.angleY + Math.sin(t * 0.52) * 2.0;
   let targetAngleZ = drift.angleZ + microZ;
@@ -246,7 +251,82 @@ export function mixPose(input: FrameInput): Pose {
   }
 
 
-  if (input.singing) {
+  let eyeScale = 1;
+  let smileAdd = 0;
+  let breathLift = 0;
+  if (cue) {
+    const unit = (v: number) => Math.min(1, Math.max(0, v));
+    const ease = (v: number) => { const x = unit(v); return x * x * (3 - 2 * x); };
+    const limit = (v: number, max: number) => Math.min(max, Math.max(-max, v));
+    // 樂句包絡。buildPhrases 保證句長至少 300 ms、句距至少 350 ms，以下各段才會首尾相接不跳動。
+    const lead = ease(1 - cue.phraseIn / 350);
+    const tail = ease(1 - cue.phraseOut / 350);
+    const kick = cue.inPhrase ? ease(1 - cue.phraseAge / 300) : lead; // 吸氣：句前升起，開口後放掉
+    const lean = cue.inPhrase ? ease(cue.phraseAge / 300) : tail;
+    const voice = cue.inPhrase ? 1 : Math.max(lead, tail);
+    const rest = ease((Math.min(cue.phraseIn, cue.phraseOut) - 1800) / 1200);
+    const blinkOut = !cue.inPhrase && cue.phraseOut < 220 ? Math.sin(cue.phraseOut / 220 * Math.PI) : 0;
+    // 聆聽與思考的姿勢優先，律動只輕輕疊上
+    const scale = state === "listening" || state === "thinking" ? 0.45 : 1;
+    const energy = unit(cue.energy);
+    const drive = (0.3 + 1.1 * energy) * (1 - 0.5 * rest) * scale;
+
+    const swing = (x: number) => { const c = Math.cos(x * Math.PI); return c * (1.5 - 0.5 * c * c); }; // 在兩端稍作停留
+    // 依序為身體起伏、點頭、頭側傾、轉頭、身體左右、身體前後、空檔張望方向
+    const groove = (bp: number, hard: boolean) => {
+      const dip = (x: number) => {
+        const u = x - Math.floor(x);
+        if (!hard) return 0.35 * Math.cos(u * Math.PI * 2);
+        return (u < 0.55 ? (1 - u / 0.55) ** 3 : ((u - 0.55) / 0.45) ** 2) - 0.29; // 拍點最低，快速彈起後加速落下
+      };
+      const accent = 1 + 0.22 * Math.cos(bp * Math.PI); // 偶數拍較重，連續變化避免拍點跳動
+      return [-dip(bp) * accent * 1.05, -dip(bp - 0.1) * 4, swing(bp - 0.22) * 6.5, swing(bp / 2 - 0.15) * 5,
+        swing(bp) * 0.85, swing(bp - 0.5) * 0.35, swing(bp / 3)];
+    };
+    // 沒有拍點時以時間驅動圓滑的起伏；拍點頭尾外推的幾拍在兩者間漸變
+    const beat = cue.beat;
+    const lock = beat ? unit(beat.strength) : 0;
+    const free = groove(t * 1.55, false);
+    let locked = free;
+    if (beat && lock > 0) {
+      const bp = beat.index + beat.phase;
+      const half = unit(beat.half);
+      const whole = half < 1 ? groove(bp, true) : free;
+      const slow = half > 0 ? groove(bp / 2, true) : whole; // 快歌以兩拍當一拍，避免每拍起伏像在抖
+      locked = whole.map((v, i) => v + (slow[i]! - v) * half);
+    }
+    const [bounce, nod, roll, turn, shift, depth, look] = free.map((v, i) => v + (locked[i]! - v) * lock) as
+      [number, number, number, number, number, number, number];
+    const tone = cue.tone * scale;
+    const high = Math.max(0, tone), low = Math.max(0, -tone);
+    const sustain = cue.sustain * scale;
+
+    targetPosY += bounce * drive + kick * 0.45 - breathY * 0.5; // 呼吸起伏減半，免得蓋過律動
+    targetAngleY += nod * drive * (1 + rest) + high * 5 - low * 3.5 + sustain * 4 + kick * 3 + mouthVal * 2 * voice;
+    targetAngleZ += roll * drive + Math.sin(t * 34) * 0.9 * sustain;
+    targetAngleX += turn * drive + look * 7 * rest * scale; // 空檔時每三拍換邊張望
+    targetPosX += shift * drive;
+    targetPosZ += depth * drive + kick * 0.5 - lean * (0.6 + 0.5 * energy) * scale;
+    if (scale === 1) {
+      targetEyeX *= 1 - 0.85 * voice;
+      targetEyeY *= 1 - 0.85 * voice;
+      targetEyeX += (look * 0.45 - targetEyeX) * rest;
+    }
+    targetBrows += high * 0.15 - low * 0.07 + (mouthVal * 0.1 + energy * 0.04) * voice;
+    eyeScale = (1 - 0.2 * high) * (1 - 0.78 * sustain) * (1 - 0.92 * blinkOut);
+    smileAdd = high * 0.16 + energy * 0.1 * voice + sustain * 0.08 - rest * 0.06;
+    breathLift = kick;
+
+    targetAngleX = limit(targetAngleX, 22);
+    targetAngleY = limit(targetAngleY, 20);
+    targetAngleZ = limit(targetAngleZ, 20);
+    targetPosX = limit(targetPosX, 3);
+    targetPosY = limit(targetPosY, 3);
+    targetPosZ = limit(targetPosZ, 3);
+    targetEyeX = limit(targetEyeX, 1);
+    targetEyeY = limit(targetEyeY, 1);
+    targetBrows = unit(targetBrows);
+  } else if (input.singing) {
     targetAngleZ += Math.sin(t * 3.6) * 5;
     targetAngleY += mouthVal * 8;
     targetPosX += Math.sin(t * 3.6) * 0.7;
@@ -264,6 +344,11 @@ export function mixPose(input: FrameInput): Pose {
     eyeOpenLeft: blink, eyeOpenRight: blink, browLeft: brows, browRight: brows,
     smile: 0.3 + mouthVal * 0.4, breath: 0.5 + 0.5 * Math.sin(t * 1.65), mouthOpen: mouthVal,
   };
+  if (cue) {
+    pose.eyeOpenLeft = pose.eyeOpenRight = blink * eyeScale;
+    pose.smile = Math.min(1, Math.max(0, pose.smile + smileAdd));
+    pose.breath += (1 - pose.breath) * breathLift;
+  }
   if (action && elapsed >= 0 && elapsed < action.duration) {
     const edge = Math.min(1, elapsed / 0.22, (action.duration - elapsed) / 0.32);
     const weight = edge * edge * (3 - 2 * edge);

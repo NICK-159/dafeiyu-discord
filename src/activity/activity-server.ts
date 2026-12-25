@@ -1,5 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -8,6 +8,7 @@ import { isLoopbackHost } from "../config.js";
 import { subscribeStagePlayer, type ActivityPlayer } from "./song-activity.js";
 import { renderActivityHtml } from "./activity-page.js";
 import { resolveSafeAssetPath, type ActivityModelCatalog } from "./model-catalog.js";
+import type { PreviewSongs } from "./preview-songs.js";
 import type { ActivityStageHub } from "./stage-hub.js";
 
 const SESSION_COOKIE_NAME = "dafeiyu_activity_session";
@@ -82,6 +83,8 @@ export interface ActivityServerOptions {
    * 不可能取得任何真實伺服器房間的舞台內容。
    */
   allowDevPreview?: boolean;
+  /** 本機預覽可試唱的已轉唱歌曲。只在 allowDevPreview 時提供端點。 */
+  previewSongs?: PreviewSongs;
   /**
    * 是否要求觀眾持續待在憑證綁定的語音頻道（預設 false）。
    * 啟用時收到成員語音狀態事件或定期快取重查發現已離開，即主動中斷 WebSocket。
@@ -739,6 +742,11 @@ export class ActivityServer {
       return;
     }
 
+    if (method === "GET" && this.options.allowDevPreview && pathname.startsWith("/api/preview/songs")) {
+      await this.handlePreviewSongs(req, res, pathname.slice("/api/preview/songs".length));
+      return;
+    }
+
     if (method === "GET" && pathname.startsWith("/assets/vendor/")) {
       const subPath = pathname.slice("/assets/vendor/".length);
       this.serveStaticAsset(this.options.vendorDir, subPath, res, true);
@@ -888,6 +896,63 @@ export class ActivityServer {
       },
       { "Set-Cookie": `${SESSION_COOKIE_NAME}=${wsToken}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${maxAgeSec}` },
     );
+  }
+
+  /** 本機預覽專用：歌曲清單、音檔與時間軸。只接受本機直連的同站請求，路徑只認 64 位十六進位的歌曲代號。 */
+  private async handlePreviewSongs(req: IncomingMessage, res: ServerResponse, rest: string): Promise<void> {
+    const site = req.headers["sec-fetch-site"];
+    if (!isLoopbackHost(req.socket.remoteAddress ?? "") || hasProxyHeaders(req) ||
+        (site !== undefined && site !== "same-origin" && site !== "none")) {
+      sendJson(res, 403, { error: "本機預覽僅限本機直接連線" });
+      return;
+    }
+    const songs = this.options.previewSongs;
+    if (rest === "" || rest === "/") {
+      sendJson(res, 200, songs ? { songs: songs.list(), hint: songs.hint } : { songs: [], hint: "未設定轉唱設定檔" });
+      return;
+    }
+    const match = /^\/([a-f0-9]{64})\/(audio|timeline)$/.exec(rest);
+    if (!match) {
+      sendJson(res, 400, { error: "無效的歌曲代號" });
+      return;
+    }
+    const song = songs?.locate(match[1]!);
+    if (!songs || !song) {
+      sendJson(res, 404, { error: "找不到可試唱的歌曲" });
+      return;
+    }
+    if (match[2] === "timeline") {
+      const timeline = await songs.timeline(match[1]!);
+      if (timeline) sendJson(res, 200, timeline);
+      else sendJson(res, 404, { error: "找不到可試唱的歌曲" });
+      return;
+    }
+    const range = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range ?? ""));
+    const partial = Boolean(range && (range[1] || range[2]));
+    let start = 0, end = song.size - 1;
+    if (range && range[1]) {
+      start = Number(range[1]);
+      if (range[2]) end = Math.min(end, Number(range[2]));
+    } else if (range && range[2]) {
+      start = Math.max(0, song.size - Number(range[2]));
+    }
+    if (!(start <= end)) {
+      res.writeHead(416, { "Content-Range": "bytes */" + song.size });
+      res.end();
+      return;
+    }
+    res.writeHead(partial ? 206 : 200, {
+      "Content-Type": "audio/wav",
+      "Content-Length": String(end - start + 1),
+      "Accept-Ranges": "bytes",
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+      ...(partial ? { "Content-Range": "bytes " + start + "-" + end + "/" + song.size } : {}),
+    });
+    const stream = createReadStream(song.file, { start, end });
+    stream.on("error", () => res.destroy());
+    res.on("close", () => stream.destroy());
+    stream.pipe(res);
   }
 
   private serveStaticAsset(

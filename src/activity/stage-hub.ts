@@ -7,6 +7,7 @@ import {
   resolveBuiltinGesture,
 } from "../live2d/vts.js";
 import { PCM_BYTES_PER_SECOND } from "../voice/voice.js";
+import type { SongPerformance } from "../voice/song-performance.js";
 import type { ActivityModelCatalog } from "./model-catalog.js";
 
 const DEFAULT_LIPSYNC_FRAME_MS = VOCAL_FRAME_MS; // 20Hz 時間軸嘴型包
@@ -27,6 +28,10 @@ export interface ActivityLipSyncPayload {
   frameMs: number;
   startedAt: number;
   values: number[];
+  /** values 來自純人聲強度（唱歌且有 .rms）時為 true。 */
+  vocal?: boolean;
+  /** 有表演譜時才有，時間原點與 values 相同。 */
+  performance?: SongPerformance;
 }
 
 export interface RoomStageSnapshot {
@@ -114,13 +119,24 @@ function createIdleSnapshot(guildId: string, channelId: string, updatedAt: numbe
   };
 }
 
+function cloneLipSync(lipSync: ActivityLipSyncPayload, includeAudio = true): ActivityLipSyncPayload {
+  // 整首歌的時間軸只在開始播放與補發快照時送，一般狀態更新不重送。
+  const { performance, ...rest } = lipSync;
+  const copy: ActivityLipSyncPayload = { ...rest, values: includeAudio ? [...lipSync.values] : [] };
+  if (performance && includeAudio) {
+    copy.performance = { ...performance, pitch: [...performance.pitch],
+      energy: [...performance.energy], beats: [...performance.beats] };
+  }
+  return copy;
+}
+
 function cloneSnapshot(snap: RoomStageSnapshot, includeAudio = true): RoomStageSnapshot {
   return {
     ...snap,
     activeExpressions: [...snap.activeExpressions],
     activeExpressionFiles: [...snap.activeExpressionFiles],
     activeGesture: snap.activeGesture ? { ...snap.activeGesture } : null,
-    lipSync: snap.lipSync ? { ...snap.lipSync, values: includeAudio ? [...snap.lipSync.values] : [] } : null,
+    lipSync: snap.lipSync ? cloneLipSync(snap.lipSync, includeAudio) : null,
   };
 }
 
@@ -327,7 +343,7 @@ export class ActivityStageHub {
   }
 
   /** 依該句 48kHz PCM 產生嘴型時間軸包並推播給指定語音房。 */
-  startLipSync(guildId: string, pcm48kStereo: Buffer, vocals?: Float32Array): void {
+  startLipSync(guildId: string, pcm48kStereo: Buffer, vocals?: Float32Array, performance?: SongPerformance): void {
     const values = vocals ? Array.from(vocals, rms => mouthFromLevel(rms, this.lipSyncGain))
       : computeMouthEnvelopeFromPcm(pcm48kStereo, this.lipSyncGain, DEFAULT_LIPSYNC_FRAME_MS);
     if (values.length === 0) return;
@@ -339,6 +355,11 @@ export class ActivityStageHub {
       startedAt: this.now(),
       values,
     };
+    if (vocals) {
+      payload.vocal = true;
+      // 表演譜只跟著人聲時間軸走；沒有人聲強度時舞台無從對齊。
+      if (performance) payload.performance = performance;
+    }
     room.snapshot = {
       ...room.snapshot,
       lipSync: payload,
@@ -348,7 +369,7 @@ export class ActivityStageHub {
       type: "lipsync_start",
       guildId,
       channelId: room.snapshot.channelId,
-      lipSync: { ...payload, values: [...payload.values] },
+      lipSync: cloneLipSync(payload),
     });
   }
 

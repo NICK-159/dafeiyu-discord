@@ -1,4 +1,5 @@
 import { attachVocalEnvelope } from "./vocal-envelope.js";
+import { attachPerformance } from "./song-performance.js";
 import { createSongThumbnailLoader } from "./song-thumbnail.js";
 import { SongJobs, SongQueue } from "./song-jobs.js";
 import { SongYouTube, queryKey } from "./song-youtube.js";
@@ -63,6 +64,11 @@ export function songWorkerScripts(guideLeadPitch = true) {
 
 export function unifiedWorkerScript() {
   return fileURLToPath(new URL("../../scripts/singing/unified_worker.py", import.meta.url));
+}
+
+// 只分析成品旁的分軌，不影響歌聲；刻意不列入快取雜湊，改它不會讓已轉唱的歌失效。
+export function performanceScript() {
+  return fileURLToPath(new URL("../../scripts/singing/performance.py", import.meta.url));
 }
 
 // 由 SongYouTube 統一管理重試，避免下載器在遇到驗證時自行重送。
@@ -344,8 +350,11 @@ export class GiantRvcRenderer implements SongRenderer {
         report("讀取已轉唱的快取");
         const pcm = decodeMix(await readFile(output, { signal: shared }));
         const levels = await readFile(output + ".rms", { signal: shared }).catch(() => undefined);
+        // 舊快取沒有表演譜，舞台會退回只看音量的動作。
+        const perf = await readFile(output + ".perf", { signal: shared }).catch(() => undefined);
         shared.throwIfAborted();
         if (levels) attachVocalEnvelope(pcm, levels);
+        if (perf) attachPerformance(pcm, perf);
         return pcm;
       }
       return this.renderQueue.run(shared, () => this.prepare(song, output, shared, report),
@@ -388,6 +397,18 @@ export class GiantRvcRenderer implements SongRenderer {
     }
   }
 
+  /** 表演譜是選用的：分析失敗或逾時只會少了舞台動作的依據，不能讓整首轉唱作廢。 */
+  private async analyze(job: string, signal: AbortSignal, progress: SongProgress): Promise<Buffer | undefined> {
+    signal.throwIfAborted();
+    progress("⑥ 分析音高與節拍", Date.now() + 3000);
+    try {
+      await run(this.settings.rvcPython, [performanceScript(), job], signal, 60000);
+      return await readFile(path.join(job, "vocal.perf"), { signal });
+    } catch {
+      signal.throwIfAborted();
+    }
+  }
+
   private async prepare(song: Song, output: string, signal: AbortSignal, progress: SongProgress): Promise<Buffer> {
     await mkdir(this.cache, { recursive: true });
     const job = await mkdtemp(path.join(this.cache, "render-"));
@@ -425,6 +446,7 @@ export class GiantRvcRenderer implements SongRenderer {
       signal.throwIfAborted();
       const estimate = new SongEstimate(this.timings, seconds);
       await this.infer(path.resolve(job), estimate, signal, progress);
+      const perf = await this.analyze(path.resolve(job), signal, progress);
       const mix = path.join(job, "mix.wav");
       const pcm = decodeMix(await readFile(mix, { signal }));
       signal.throwIfAborted();
@@ -435,6 +457,11 @@ export class GiantRvcRenderer implements SongRenderer {
         await rename(envelope, output + ".rms").catch(() => undefined);
       } else {
         await rm(output + ".rms", { force: true }).catch(() => undefined);
+      }
+      if (perf && attachPerformance(pcm, perf)) {
+        await rename(path.join(job, "vocal.perf"), output + ".perf").catch(() => undefined);
+      } else {
+        await rm(output + ".perf", { force: true }).catch(() => undefined);
       }
       await rename(mix, output);
       estimate.finish();

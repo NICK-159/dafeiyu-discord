@@ -350,6 +350,8 @@ ${playerStyle}
       room: null,
       lipSync: null,
       lipSyncLocalStart: 0,
+      phrases: null,
+      phraseSource: null,
       mouthOpen: 0,
       smoothedMouth: 0,
       activeExpressionFiles: [],
@@ -615,12 +617,21 @@ ${playerStyle}
       const i0 = Math.floor(idx);
       if (i0 >= ls.values.length) {
         stageState.lipSync = null;
+        refreshPhrases();
         return 0;
       }
       const v0 = ls.values[i0] || 0;
       const v1 = i0 + 1 < ls.values.length ? ls.values[i0 + 1] || 0 : 0;
       const frac = idx - i0;
       return v0 + (v1 - v0) * frac;
+    }
+
+    // 樂句只在嘴型來自純人聲時有意義。任何路徑換掉或清掉 lipSync 後都要重算。
+    function refreshPhrases() {
+      const ls = stageState.lipSync;
+      if (stageState.phraseSource === ls) return;
+      stageState.phraseSource = ls;
+      stageState.phrases = ls && ls.vocal === true && Array.isArray(ls.values) ? buildPhrases(ls.values, ls.frameMs) : null;
     }
 
     function computeBlinkValue(nowMs) {
@@ -755,13 +766,18 @@ ${playerStyle}
             const action = event?.action;
             const offset = action?.gesture ? computeGesturePose(action.gesture, elapsed, event.side) : null;
             const motion = stageState.motions.get(event?.motion);
+            refreshPhrases();
+            // 平滑會讓動作晚約 50 ms，提前取樣讓下沉落在拍點上
+            const cue = stageState.singing && stageState.phrases
+              ? sampleCue(stageState.lipSync, stageState.phrases, now - stageState.lipSyncLocalStart + 50) : null;
             const pose = mixPose({
               time: now / 1000, state: stageState.room?.state ?? "idle", blink: computeBlinkValue(now),
-              mouth: stageState.smoothedMouth, action, offset, elapsed, singing: stageState.singing,
+              mouth: stageState.smoothedMouth, action, offset, elapsed, singing: stageState.singing, cue,
               side: event?.side ?? 1,
             });
             if (lastPose) {
-              const alpha = 1 - Math.exp(-dt * (event ? 14 : 6));
+              // 一般姿態的係數會把每秒兩拍的律動抹平
+              const alpha = 1 - Math.exp(-dt * (cue ? 18 : event ? 14 : 6));
               for (const key of Object.keys(pose)) {
                 if (!key.startsWith("eyeOpen") && key !== "mouthOpen") {
                   pose[key] = lastPose[key] + alpha * (pose[key] - lastPose[key]);
@@ -862,6 +878,7 @@ ${playerStyle}
         stageState.room = room;
         syncTimeline(stageState, room.activeGesture, room.lipSync, msg.serverNow ?? room.updatedAt,
           performance.now(), msg.type === "snapshot");
+        refreshPhrases();
         void loadMotion(stageState.activeGesture?.motion);
         renderRoomSubtitle({ ...room, activeGesture: stageState.activeGesture });
         stageState.player.syncSubtitle();
@@ -873,12 +890,14 @@ ${playerStyle}
           stageState.lipSync = msg.lipSync;
           const elapsed = Math.max(0, (msg.serverNow ?? msg.lipSync.startedAt) - msg.lipSync.startedAt);
           stageState.lipSyncLocalStart = performance.now() - elapsed;
+          refreshPhrases();
         }
         return;
       }
       if (msg.type === "lipsync_stop") {
         stageState.smoothedMouth = 0;
         stageState.lipSync = null;
+        refreshPhrases();
       }
     }
 
@@ -920,6 +939,7 @@ ${playerStyle}
         stageState.activeGesture = null;
         stageState.activeExpressionFiles = [];
         stageState.lipSync = null;
+        stageState.phrases = stageState.phraseSource = null;
         clearTimeout(stageState.reconnectTimer);
         clearTimeout(stageState.stableTimer);
         const code = ev && typeof ev.code === "number" ? ev.code : 0;

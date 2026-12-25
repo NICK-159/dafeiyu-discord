@@ -469,9 +469,9 @@ async function main(): Promise<void> {
 
   if (voice && (vts || activityHub)) {
     voice.setHooks({
-      onPlaybackAudioStart: (guildId, pcm, vocals) => {
+      onPlaybackAudioStart: (guildId, pcm, vocals, performance) => {
         vts?.startLipSyncForPcm(pcm, vocals);
-        activityHub?.startLipSync(guildId, pcm, vocals);
+        activityHub?.startLipSync(guildId, pcm, vocals, performance);
       },
       onPlaybackAudioEnd: (guildId) => {
         vts?.stopLipSync();
