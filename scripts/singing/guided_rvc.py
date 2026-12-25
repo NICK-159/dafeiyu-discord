@@ -11,7 +11,8 @@ import torch
 
 from lead_pitch import analyze_pitch
 import duet_response as duet
-from phrase_register import extend_low_phrases, recover_short_dips
+from phrase_register import recover_short_dips
+from voice_range import pitch_bins
 
 
 def _audio(path):
@@ -112,12 +113,6 @@ def _resume(job, pipeline, model):
     return path, frames, f0
 
 
-def _pitch_bins(f0):
-    lo, hi = 1127 * np.log(1 + np.array([50, 1100]) / 700)
-    mel = 1127 * np.log(1 + f0 / 700)
-    return np.rint(np.clip(1 + (mel - lo) * 254 / (hi - lo), 1, 255)).astype(np.int32)
-
-
 class GuidedVoice:
     """只替換本次 RVC 取音高的步驟，不將音高或來源留給下一首。"""
 
@@ -134,13 +129,11 @@ class GuidedVoice:
                 raise ValueError("unaligned RVC input")
             pad = self.vc.pipeline.t_pad // self.vc.pipeline.window
             f0 = self.f0.copy()
-            section = slice(pad, len(f0) - pad)
-            if self.raise_low:
-                base.raise_low_phrases(f0, pad)
-                f0[section] = extend_low_phrases(self.f0[section], f0[section])
+            base.raise_low_phrases(f0, pad, self.raise_low)
+            # 校音只改了核心區，補邊一律依最後的音高重做。
             if pad:
-                f0 = np.pad(f0[section], pad, mode="reflect")
-            return _pitch_bins(f0), f0
+                f0 = np.pad(f0[pad:len(f0) - pad], pad, mode="reflect")
+            return pitch_bins(f0), f0
 
         original = self.vc.pipeline.get_f0
         try:

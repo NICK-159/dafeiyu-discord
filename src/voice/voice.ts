@@ -31,6 +31,9 @@ const DEFAULT_FADE_IN_MS = 5;
 const DEFAULT_NORMAL_FADE_OUT_MS = 8;
 const DEFAULT_INTERRUPT_FADE_OUT_MS = 60;
 const DEFAULT_TRAILING_SILENCE_FRAMES = 3; // 60ms 純靜音收尾，避免 Discord Opus PLC 卡住爆音
+const PCM_FRAME_MS = 20;
+// 跳轉會在大音量中途換新 Opus 編碼器，接收端解碼器卻留著舊狀態，首幀可能解出滿刻度。先送一幀數位靜音讓兩端狀態一致。
+const SEEKABLE_LEADING_SILENCE_FRAMES = 1;
 
 export interface VoiceSegment {
   guildId: string;
@@ -166,11 +169,13 @@ export class PcmSegmentCollector {
  * - 逐 20ms 幀送出（高水位僅 1 幀），插話中斷幾乎零延遲生效
  * - 起音 5ms 淡入、正常句尾 8ms 淡出，消除起止爆音（click/pop）
  * - 呼叫 fadeOutAndEnd() 時以 60ms 餘弦曲線平滑淡出並補 60ms 全靜音自然結束，避免 Discord Opus PLC 卡頓爆音
+ * - leadingSilenceFrames 會在所有內容之前先送出全零幀，不佔用 pcm 的位置，淡入仍從 pcm 第一個樣本算起
  */
 export class FadeablePcmStream extends Readable {
   private offset = 0;
   private fadingOut = false;
   private fadeOutBytesSent = 0;
+  private leadingSilenceLeft: number;
   private trailingSilenceLeft: number;
   private readonly fadeInBytes: number;
   private readonly normalFadeOutBytes: number;
@@ -182,6 +187,7 @@ export class FadeablePcmStream extends Readable {
       fadeInMs?: number;
       normalFadeOutMs?: number;
       interruptFadeOutMs?: number;
+      leadingSilenceFrames?: number;
       trailingSilenceFrames?: number;
     } = {},
   ) {
@@ -194,6 +200,7 @@ export class FadeablePcmStream extends Readable {
       4,
       align4(options.interruptFadeOutMs ?? DEFAULT_INTERRUPT_FADE_OUT_MS),
     );
+    this.leadingSilenceLeft = Math.max(0, options.leadingSilenceFrames ?? 0);
     this.trailingSilenceLeft = Math.max(
       0,
       options.trailingSilenceFrames ?? DEFAULT_TRAILING_SILENCE_FRAMES,
@@ -208,6 +215,13 @@ export class FadeablePcmStream extends Readable {
 
   override _read(): void {
     if (this.destroyed) return;
+
+    // 排在淡出判斷之前：剛跳轉就被中止時，淡出的內容同樣是新編碼器的第一批有聲幀。
+    if (this.leadingSilenceLeft > 0) {
+      this.leadingSilenceLeft -= 1;
+      this.push(Buffer.alloc(PCM_FRAME_BYTES));
+      return;
+    }
 
     if (this.fadingOut) {
       if (this.fadeOutBytesSent < this.interruptFadeOutBytes && this.offset < this.pcm.length) {
@@ -589,13 +603,15 @@ export class DiscordVoiceManager implements VoiceController {
       let volume = 100;
       let pendingSeek: number | undefined;
       let resource: ReturnType<typeof createAudioResource>;
+      // 只有可操作的播放（唱歌）能跳轉。語音句子接在上一句的靜音收尾之後，不必多等一幀。
+      const leadFrames = controls ? SEEKABLE_LEADING_SILENCE_FRAMES : 0;
       const part = (seconds: number) => pcm.subarray(Math.floor(seconds * PCM_SAMPLE_RATE) * 4);
       // 更換資源會丟棄編碼器已緩衝的舊音訊，沿用同一次播放的結束事件。
       const start = (seconds: number) => {
         offset = seconds;
         pendingSeek = undefined;
         const audio = part(seconds);
-        stream = new FadeablePcmStream(audio);
+        stream = new FadeablePcmStream(audio, { leadingSilenceFrames: leadFrames });
         session.activeStream = stream;
         resource = createAudioResource(stream, { inputType: StreamType.Raw, inlineVolume: !!controls });
         resource.volume?.setVolume(volume / 100);
@@ -604,7 +620,10 @@ export class DiscordVoiceManager implements VoiceController {
       };
       start(0);
       controls?.({
-        get position() { return pendingSeek ?? Math.min(duration, offset + resource.playbackDuration / 1000); },
+        // playbackDuration 把開頭的靜音幀也算進去，扣掉後才是歌曲內的位置。
+        get position() {
+          return pendingSeek ?? Math.min(duration, offset + Math.max(0, resource.playbackDuration - leadFrames * PCM_FRAME_MS) / 1000);
+        },
         get paused() { return session.player.state.status === AudioPlayerStatus.Paused; },
         get volume() { return volume; },
         pause() {

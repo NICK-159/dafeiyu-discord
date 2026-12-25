@@ -10,7 +10,7 @@ import { SongEstimate, SongTimings, type SongProgress } from "./song-eta.js";
 import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, open, readFile, rename, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -39,7 +39,12 @@ interface Settings {
   raiseLowPhrases?: boolean;
   guideLeadPitch?: boolean;
   secondLeadDir?: string | false;
+  targetLufs?: number;
 }
+
+// 轉唱流程的版本。同時寫進快取鍵與診斷檔，升版後舊快取不再命中。
+const renderVersion = "giant-rvc-c-v3";
+const singingDir = fileURLToPath(new URL("../../scripts/singing", import.meta.url));
 
 function resolveSecondLead(cfg: Settings): string | undefined {
   const dir = cfg.secondLeadDir;
@@ -56,13 +61,40 @@ function resolveSecondLead(cfg: Settings): string | undefined {
 }
 
 // 常駐與單次推論共用入口。二次分離腳本也會載入原始 Giant 模組。
-export function songWorkerScripts(guideLeadPitch = true) {
-  const giant = fileURLToPath(new URL("../../scripts/singing/giant_rvc.py", import.meta.url));
-  return { giant, rvc: guideLeadPitch ? path.join(path.dirname(giant), "guided_rvc.py") : giant };
+export function songWorkerScripts(guideLeadPitch = true, dir = singingDir) {
+  const giant = path.join(dir, "giant_rvc.py");
+  return { giant, rvc: guideLeadPitch ? path.join(dir, "guided_rvc.py") : giant };
 }
 
-export function unifiedWorkerScript() {
-  return fileURLToPath(new URL("../../scripts/singing/unified_worker.py", import.meta.url));
+export function unifiedWorkerScript(dir = singingDir) {
+  return path.join(dir, "unified_worker.py");
+}
+
+const scriptDigests = new Map<string, { size: number; mtimeMs: number; digest: string }>();
+
+/**
+ * 轉唱腳本的內容指紋。腳本互相匯入，逐一列舉會漏掉新模組，因此整個目錄一起算，只排除測試。
+ * 比對內容而非路徑與修改時間，換 worktree 或重新 checkout 不會讓快取整批失效。
+ * git 在 Windows 上 checkout 時會把換行換成 CRLF，同一份 commit 的位元組因此不同，先統一成 LF 再算。
+ * 大小與修改時間都沒變的檔案沿用上次的摘要，查快取時不必重讀。
+ */
+export async function singingScriptFingerprint(dir = singingDir): Promise<string> {
+  const names = (await readdir(dir, { withFileTypes: true }))
+    .filter(entry => entry.isFile() && entry.name.endsWith(".py") && !entry.name.startsWith("test_"))
+    .map(entry => entry.name).sort();
+  const hash = createHash("sha256");
+  for (const name of names) {
+    const file = path.join(dir, name);
+    const info = await stat(file);
+    let known = scriptDigests.get(file);
+    if (known?.size !== info.size || known.mtimeMs !== info.mtimeMs) {
+      const digest = createHash("sha256").update((await readFile(file, "utf8")).replaceAll("\r\n", "\n")).digest("hex");
+      known = { size: info.size, mtimeMs: info.mtimeMs, digest };
+      scriptDigests.set(file, known);
+    }
+    hash.update(JSON.stringify([name, known.digest]));
+  }
+  return hash.digest("hex");
 }
 
 // 由 SongYouTube 統一管理重試，避免下載器在遇到驗證時自行重送。
@@ -98,7 +130,7 @@ const key = (name: string) => name.normalize("NFKC").toLowerCase().replace(/[\s\
 
 // 子程序的其他輸出可能含路徑或第三方訊息，僅接受這幾個固定的進度事件。
 export function workerProgress(line: string): string | undefined {
-  if (line === "DFY:octave") return "④ 低音樂句升八度，RVC C 換聲中";
+  if (line === "DFY:octave") return "④ 依聲線音域調整八度，RVC C 換聲中";
   if (line === "DFY:single") return "② 顯存不足，本首改用單段分軌";
   if (line === "DFY:activity") return "③ 偵測人聲活動";
   if (line === "DFY:refine") return "③ 載入主唱二次分離模型";
@@ -188,6 +220,7 @@ export class GiantRvcRenderer implements SongRenderer {
   private readonly renders = new SongJobs<Buffer>();
   private readonly renderQueue = new SongQueue();
   private unified?: SongWorker;
+  private unifiedScripts?: string;
   private readonly shutdown = new AbortController();
   private readonly sources?: SongSources;
   private readonly cache: string;
@@ -197,7 +230,8 @@ export class GiantRvcRenderer implements SongRenderer {
 
   constructor(private readonly config: string,
     private readonly ytDlp = (args: string[], signal: AbortSignal, timeout: number) =>
-      run("yt-dlp", [...youtubeArgs, ...args], signal, timeout)) {
+      run("yt-dlp", [...youtubeArgs, ...args], signal, timeout),
+    private readonly scriptDir = singingDir) {
     this.cache = path.join(path.dirname(config), "cache");
     const cfg: Settings = JSON.parse(readFileSync(config, "utf8").replace(/^\uFEFF/, ""));
     if ((cfg.keepSources !== undefined && typeof cfg.keepSources !== "boolean") ||
@@ -211,10 +245,16 @@ export class GiantRvcRenderer implements SongRenderer {
           ...cfg.giantImports, ...cfg.songs.map(s => s.file)].every(p => typeof p === "string" && path.isAbsolute(p))) {
       throw new Error("唱歌設定需要完整路徑");
     }
+    // 母帶目標響度由 Python 讀取。超出範圍多半是填錯單位，直接拒絕比默默套用安全。
+    // 上限取 -14：用快取成品實測，再高就要靠 limiter 長時間壓住峰值，成品達不到目標，各首歌的響度也重新散開。
+    if (cfg.targetLufs !== undefined &&
+        !(typeof cfg.targetLufs === "number" && cfg.targetLufs >= -30 && cfg.targetLufs <= -14)) {
+      throw new Error("唱歌設定的 targetLufs 須為 -30 到 -14 之間的數字");
+    }
     this.secondLeadDir = resolveSecondLead(cfg);
     this.youtube = new SongYouTube(path.join(path.dirname(config), "youtube.sqlite"));
     this.settings = cfg;
-    this.scripts = songWorkerScripts(cfg.guideLeadPitch);
+    this.scripts = songWorkerScripts(cfg.guideLeadPitch, scriptDir);
     if (this.secondLeadDir) {
       this.scripts.giant = path.join(path.dirname(this.scripts.giant), "duet_giant.py");
     }
@@ -241,23 +281,41 @@ export class GiantRvcRenderer implements SongRenderer {
   }
 
   private unifiedArgs() {
-    const args = [unifiedWorkerScript(), "unified", path.resolve(this.config)];
+    const args = [unifiedWorkerScript(this.scriptDir), "unified", path.resolve(this.config)];
     if (this.settings.guideLeadPitch === false) args.push("--no-guide");
     if (this.secondLeadDir) args.push("--second-lead", this.secondLeadDir);
     return args;
   }
 
   private async startUnified(signal: AbortSignal) {
-    signal.throwIfAborted();
-    const worker = new SongWorker(this.settings.rvcPython, this.unifiedArgs(), workerEnv(), () => this.release());
-    this.unified = worker;
-    try {
-      await worker.ready(signal);
-      return worker;
-    } catch (error) {
+    for (let attempt = 0; ; attempt++) {
+      signal.throwIfAborted();
+      // 常駐程序在啟動到就緒之間讀入全部轉唱模組。啟動前與就緒後的指紋相同，
+      // 才能確定它載入的就是這個指紋的內容；之後磁碟上的改動都與它無關。
+      const scripts = await singingScriptFingerprint(this.scriptDir);
+      signal.throwIfAborted();
+      const worker = new SongWorker(this.settings.rvcPython, this.unifiedArgs(), workerEnv(), () => this.release());
+      this.unified = worker;
+      this.unifiedScripts = scripts;
+      try {
+        await worker.ready(signal);
+      } catch (error) {
+        this.release();
+        throw error;
+      }
+      if (scripts === await singingScriptFingerprint(this.scriptDir)) return worker;
+      // 啟動途中腳本被改過，載入的可能是新舊混合的版本。重來一次，腳本仍在變動就放棄這首。
       this.release();
-      throw error;
+      if (attempt) throw new SongError("inference");
     }
+  }
+
+  /**
+   * 目前會執行的轉唱腳本指紋。常駐程序只在啟動時讀腳本，它還在時以啟動當下的指紋為準：
+   * 快取鍵對應實際執行的程式，機器人執行中改動磁碟上的腳本不會讓成品存錯鍵，也不會打斷它。
+   */
+  private async activeScripts(): Promise<string> {
+    return (this.unified && this.unifiedScripts) || singingScriptFingerprint(this.scriptDir);
   }
 
   local(title: string): Song | undefined {
@@ -307,25 +365,23 @@ export class GiantRvcRenderer implements SongRenderer {
     });
   }
 
-  private async cachePath(song: Song): Promise<string> {
+  private async cachePath(song: Song, scripts?: string): Promise<string> {
     const cfg = this.settings;
-    const files = [this.scripts.giant, cfg.giantYaml, cfg.giantWeights, cfg.rvcIndex,
+    // 權重檔太大無法每次讀內容，維持比對路徑、大小與修改時間。腳本改用內容指紋。
+    const files = [cfg.giantYaml, cfg.giantWeights, cfg.rvcIndex,
       ...["weights/dfyUV100.pth", "hubert_base/pytorch_model.bin", "rmvpe/rmvpe.pt"].map(f => path.join(cfg.rvcRoot, "assets", f))];
-    // 主唱校音與原合軌模式各自快取轉唱結果，共用原曲及影片資料。
-    if (this.scripts.rvc !== this.scripts.giant) {
-      const dir = path.dirname(this.scripts.rvc);
-      files.push(this.scripts.rvc, path.join(dir, "lead_pitch.py"), path.join(dir, "phrase_register.py"));
-    }
     if (this.secondLeadDir) {
-      const dir = path.dirname(this.scripts.giant);
-      files.push(path.join(dir, "giant_rvc.py"), path.join(dir, "duet_response.py"),
-        path.join(this.secondLeadDir, "A.yaml"), path.join(this.secondLeadDir, "A.ckpt"));
+      files.push(path.join(this.secondLeadDir, "A.yaml"), path.join(this.secondLeadDir, "A.ckpt"));
     }
     if ("file" in song) files.push(song.file);
-    // 舊常駐程序仍可能在腳本更新後寫入舊音色，將轉唱快取按版本隔開。
-    const hash = createHash("sha256").update("giant-rvc-c-v2").update("videoId" in song ? song.videoId : "local");
+    const hash = createHash("sha256").update(renderVersion).update("videoId" in song ? song.videoId : "local");
+    hash.update(scripts ?? await this.activeScripts());
     hash.update(cfg.residentBatch === false ? "single" : "batch2");
-    hash.update(cfg.raiseLowPhrases === false ? "original" : "low-octave-v1");
+    hash.update(cfg.raiseLowPhrases === false ? "original" : "register-plan-v1");
+    // 主唱校音與原合軌模式各自快取轉唱結果。指紋涵蓋整個目錄，模式不再能靠腳本清單區分。
+    hash.update(this.scripts.rvc === this.scripts.giant ? "merged" : "guided");
+    // 未填時的目標值由腳本決定，已含在指紋內，這裡不重複一份預設值。
+    hash.update("lufs:" + (cfg.targetLufs ?? "default"));
     for (const file of files) {
       const info = await stat(file);
       hash.update(JSON.stringify([file, info.size, info.mtimeMs]));
@@ -348,15 +404,19 @@ export class GiantRvcRenderer implements SongRenderer {
         if (levels) attachVocalEnvelope(pcm, levels);
         return pcm;
       }
-      return this.renderQueue.run(shared, () => this.prepare(song, output, shared, report),
+      return this.renderQueue.run(shared, () => this.prepare(song, shared, report),
         () => report("等待前一首歌曲處理完成"));
     }, progress);
   }
 
-  private async infer(job: string, estimate: SongEstimate, signal: AbortSignal, progress: SongProgress) {
+  /** 回傳產生這次成品的腳本指紋。無法確定是哪一版時回傳 undefined。 */
+  private async infer(job: string, estimate: SongEstimate, signal: AbortSignal, progress: SongProgress): Promise<string | undefined> {
     const resident = this.settings.residentBatch !== false;
     if (resident && !this.unified) progress("② 載入 Giant 和 RVC C 常駐模型", estimate.initial());
     const unified = resident ? this.unified ?? await this.startUnified(signal) : undefined;
+    // 磁碟上的腳本更新後不重啟常駐程序：merge 或逐檔編輯途中的半成品會讓原本正常的程序起不來。
+    // 新腳本在重新啟動機器人後生效，在那之前成品都記在舊指紋的鍵下。
+    const scripts = unified ? this.unifiedScripts : await singingScriptFingerprint(this.scriptDir);
     const step = async (stage: "giant" | "rvc", label: string, readyAt?: number) => {
       signal.throwIfAborted();
       progress(label, readyAt);
@@ -386,9 +446,27 @@ export class GiantRvcRenderer implements SongRenderer {
       await step("giant", "③ 主唱二次分離");
       await step("rvc", "③ 核對二次分離主唱", estimate.resumeRvc());
     }
+    // 單次模式每個階段各開新行程、各讀一次腳本，途中被改過就可能是新舊混合。
+    return unified || scripts === await singingScriptFingerprint(this.scriptDir) ? scripts : undefined;
   }
 
-  private async prepare(song: Song, output: string, signal: AbortSignal, progress: SongProgress): Promise<Buffer> {
+  /** 把 Python 寫下的轉唱診斷補上歌曲資訊，留在快取檔旁供日後掃全庫找問題歌。任何失敗都不影響播放。 */
+  private async saveDiagnostics(job: string, output: string, song: Song): Promise<void> {
+    const target = output.replace(/\.wav$/, ".json");
+    try {
+      const report: unknown = JSON.parse((await readFile(path.join(job, "render.json"), "utf8")).replace(/^\uFEFF/, ""));
+      if (typeof report !== "object" || report === null || Array.isArray(report)) throw new Error("診斷檔格式不符");
+      await writeFile(target, JSON.stringify({
+        ...report, videoId: "videoId" in song ? song.videoId : undefined, title: song.title,
+        createdAt: new Date().toISOString(), version: renderVersion,
+      }));
+    } catch {
+      // 留著上一次的診斷會對不上剛換新的音檔。
+      await rm(target, { force: true }).catch(() => undefined);
+    }
+  }
+
+  private async prepare(song: Song, signal: AbortSignal, progress: SongProgress): Promise<Buffer> {
     await mkdir(this.cache, { recursive: true });
     const job = await mkdtemp(path.join(this.cache, "render-"));
     try {
@@ -424,19 +502,23 @@ export class GiantRvcRenderer implements SongRenderer {
       if (downloaded && "videoId" in song) await this.sources?.save(song, source, seconds, signal);
       signal.throwIfAborted();
       const estimate = new SongEstimate(this.timings, seconds);
-      await this.infer(path.resolve(job), estimate, signal, progress);
+      const scripts = await this.infer(path.resolve(job), estimate, signal, progress);
       const mix = path.join(job, "mix.wav");
       const pcm = decodeMix(await readFile(mix, { signal }));
       signal.throwIfAborted();
       const envelope = path.join(job, "vocal.rms");
       const levels = await readFile(envelope, { signal }).catch(() => undefined);
       signal.throwIfAborted();
-      if (levels && attachVocalEnvelope(pcm, levels)) {
-        await rename(envelope, output + ".rms").catch(() => undefined);
-      } else {
-        await rm(output + ".rms", { force: true }).catch(() => undefined);
+      const mouth = levels !== undefined && attachVocalEnvelope(pcm, levels);
+      // 點歌時的快取鍵在排隊、下載之前算好，輪到這首時執行的腳本可能已是另一版。
+      // 成品只存進實際版本的鍵；版本無法確定時這次照常播放，但不進快取。
+      const output = scripts && await this.cachePath(song, scripts);
+      if (output) {
+        if (mouth) await rename(envelope, output + ".rms").catch(() => undefined);
+        else await rm(output + ".rms", { force: true }).catch(() => undefined);
+        await rename(mix, output);
+        await this.saveDiagnostics(job, output, song);
       }
-      await rename(mix, output);
       estimate.finish();
       return pcm;
     } finally {

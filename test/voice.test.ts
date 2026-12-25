@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setImmediate as tick } from "node:timers/promises";
+import { AudioPlayerStatus, StreamType, createAudioResource, type AudioResource } from "@discordjs/voice";
+import OpusScript from "opusscript";
 import { MessageFlags, type VoiceBasedChannel } from "discord.js";
 import {
   OpenAiAsrProvider,
@@ -40,11 +44,13 @@ import {
   voiceSpeakerName,
 } from "../src/voice/voice-chat.js";
 import {
+  DiscordVoiceManager,
   FadeablePcmStream,
   PCM_BYTES_PER_SECOND,
   PCM_FRAME_BYTES,
   PcmSegmentCollector,
   generateTestTonePcm,
+  type SongPlayback,
   type VoiceController,
   type VoiceGuildStatus,
   type VoiceSegment,
@@ -142,6 +148,192 @@ test("FadeablePcmStream 插話中斷時平滑淡出至零並補靜音收尾幀�
   assert.ok(fadeStartSample > 12000, `淡出起點應維持原音量附近，實得 ${fadeStartSample}`);
   assert.ok(fadeMidSample < fadeStartSample && fadeMidSample > fadeEndSample, "淡出中段應平滑遞減");
   assert.ok(fadeEndSample < 500, `淡出尾端應趨近 0，實得 ${fadeEndSample}`);
+});
+
+test("FadeablePcmStream 的 leadingSilenceFrames 先送全零幀，其後與未加時逐位元組相同", async () => {
+  const pcm = Buffer.alloc(PCM_FRAME_BYTES * 6);
+  for (let i = 0; i < pcm.length; i += 2) pcm.writeInt16LE(1000 + (i % 20000), i);
+  const collect = async (stream: FadeablePcmStream) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) chunks.push(chunk as Buffer);
+    return chunks;
+  };
+
+  const plain = await collect(new FadeablePcmStream(pcm));
+  // 預設不加靜音：第一幀就是淡入後的原資料，總長只多 3 幀收尾靜音。
+  assert.equal(plain.length, 9);
+  assert.equal(plain[0]!.readInt16LE(0), 0);
+  assert.ok(plain[0]!.readInt16LE(PCM_FRAME_BYTES - 4) > 1000);
+  assert.deepEqual(plain[2], pcm.subarray(PCM_FRAME_BYTES * 2, PCM_FRAME_BYTES * 3));
+
+  const led = await collect(new FadeablePcmStream(pcm, { leadingSilenceFrames: 1 }));
+  assert.equal(led.length, plain.length + 1);
+  assert.deepEqual(led[0], Buffer.alloc(PCM_FRAME_BYTES));
+  // 靜音不佔用 pcm 的位置：淡入、淡出、收尾都和未加時一樣。
+  assert.deepEqual(Buffer.concat(led.slice(1)), Buffer.concat(plain));
+
+  // 還沒送出任何幀就被中止：仍先送靜音幀，再走 60ms 淡出與收尾靜音。
+  const direct = new FadeablePcmStream(pcm);
+  direct.fadeOutAndEnd();
+  const stopped = new FadeablePcmStream(pcm, { leadingSilenceFrames: 2 });
+  stopped.fadeOutAndEnd();
+  const [directOut, stoppedOut] = [await collect(direct), await collect(stopped)];
+  assert.deepEqual(Buffer.concat(stoppedOut.slice(0, 2)), Buffer.alloc(PCM_FRAME_BYTES * 2));
+  assert.deepEqual(Buffer.concat(stoppedOut.slice(2)), Buffer.concat(directOut));
+});
+
+test("playPcmAndWait 可操作的播放在每次起播與跳轉後先送一幀靜音，position 不因此超前", async () => {
+  const frames = 600; // 12 秒
+  const pcm = Buffer.alloc(PCM_FRAME_BYTES * frames);
+  for (let i = 0; i < pcm.length; i += 2) pcm.writeInt16LE(8000, i);
+  const starts: Buffer[] = [];
+  const manager = new DiscordVoiceManager({ hooks: { onPlaybackAudioStart: (_guild, audio) => { starts.push(audio); } } });
+  const player = Object.assign(new EventEmitter(), {
+    state: { status: AudioPlayerStatus.Playing },
+    resource: undefined as AudioResource | undefined,
+    // 真正的播放器換資源時會銷毀舊的串流與編碼器。
+    play(resource: AudioResource) { this.resource?.playStream.destroy(); this.resource = resource; },
+    pause() { this.state = { status: AudioPlayerStatus.Paused }; return true; },
+    unpause() { this.state = { status: AudioPlayerStatus.Playing }; return true; },
+    stop() { return true; },
+  });
+  const session: { player: typeof player; activeStream: FadeablePcmStream | null } = { player, activeStream: null };
+  (manager as unknown as { sessions: Map<string, unknown> }).sessions.set("g", session);
+  // 像播放器一樣每次取一個 Opus 封包；真正的 AudioResource 每取一個就把 playbackDuration 加 20ms。
+  const pull = async (count: number) => {
+    for (let got = 0, spins = 0; got < count; spins++) {
+      assert.ok(spins < 5000, "編碼器沒有產出封包");
+      if (player.resource!.read()) got++;
+      else await tick();
+    }
+  };
+  const near = (actual: number, expected: number) => assert.ok(Math.abs(actual - expected) < 1e-9, actual + " 應為 " + expected);
+
+  let playback: SongPlayback | undefined;
+  const playing = manager.playPcmAndWait("g", pcm, undefined, controls => { playback = controls; });
+  assert.ok(playback);
+  const firstStream = session.activeStream;
+  assert.equal(playback.position, 0);
+  await pull(1);
+  assert.equal(player.resource!.playbackDuration, 20);
+  near(playback.position, 0); // 這一幀是靜音，歌曲還沒前進
+  await pull(2);
+  near(playback.position, 0.04);
+
+  playback.seek(10);
+  assert.notEqual(session.activeStream, firstStream);
+  assert.equal(playback.position, 10);
+  await pull(1);
+  near(playback.position, 10);
+  await pull(3);
+  near(playback.position, 10.06);
+  // 快轉、倒轉以 position 為基準，不能每按一次多漂 20ms。
+  playback.seek(playback.position - 10);
+  near(playback.position, 0.06);
+
+  // 暫停中跳轉：位置立刻是目標值，繼續播放後從那裡起算。
+  assert.equal(playback.pause(), true);
+  playback.seek(3);
+  assert.equal(playback.position, 3);
+  assert.equal(playback.resume(), true);
+  near(playback.position, 3);
+  await pull(2);
+  near(playback.position, 3.02);
+  // 交給嘴型與舞台的音訊仍從跳轉點的樣本開始，沒有被靜音幀推移。
+  assert.deepEqual(starts.map(audio => (pcm.length - audio.length) / PCM_BYTES_PER_SECOND), [0, 10, 0.06, 3]);
+
+  player.resource!.playStream.destroy();
+  player.emit(AudioPlayerStatus.Idle);
+  assert.equal(await playing, true);
+
+  // 沒有操作介面的播放（語音句子）不加靜音：5 幀內容加 3 幀收尾，共 8 個封包。
+  const speech = manager.playPcmAndWait("g", pcm.subarray(0, PCM_FRAME_BYTES * 5));
+  let packets = 0;
+  for (let spins = 0; !player.resource!.ended; spins++) {
+    assert.ok(spins < 5000, "語音串流沒有結束");
+    if (player.resource!.read()) packets++;
+    else await tick();
+  }
+  assert.equal(packets, 8);
+  player.emit(AudioPlayerStatus.Idle);
+  assert.equal(await speech, true);
+});
+
+test("跳轉後接收端沿用解碼器：開頭的靜音幀讓新內容不被上一段的編碼狀態放大", async () => {
+  // 1.2 秒接近滿刻度的低音，後面接小聲的段落。跳轉會換新的 Opus 編碼器，Discord 用戶端的解碼器卻沿用。
+  const tone = (frames: number, hz: number, level: number) => {
+    const out = Buffer.alloc(PCM_FRAME_BYTES * frames);
+    for (let n = 0; n < frames * 960; n++) {
+      const value = Math.round(level * Math.sin(2 * Math.PI * hz * n / 48000));
+      out.writeInt16LE(value, n * 4);
+      out.writeInt16LE(value, n * 4 + 2);
+    }
+    return out;
+  };
+  const quiet = tone(30, 440, 1500);
+  const pcm = Buffer.concat([tone(60, 220, 26000), quiet]);
+  const manager = new DiscordVoiceManager({ hooks: {} });
+  const player = Object.assign(new EventEmitter(), {
+    state: { status: AudioPlayerStatus.Playing },
+    resource: undefined as AudioResource | undefined,
+    play(resource: AudioResource) { this.resource?.playStream.destroy(); this.resource = resource; },
+    pause: () => false, unpause: () => false, stop: () => true,
+  });
+  (manager as unknown as { sessions: Map<string, unknown> }).sessions.set("g", { player, activeStream: null });
+  const pull = async (resource: AudioResource, count: number) => {
+    const packets: Buffer[] = [];
+    for (let spins = 0; packets.length < count; spins++) {
+      assert.ok(spins < 5000, "編碼器沒有產出封包");
+      const packet = resource.read();
+      if (packet) packets.push(Buffer.from(packet));
+      else await tick();
+    }
+    return packets;
+  };
+  // 沿用的解碼器先解完大聲段再解跳轉後的封包，參考值是全新的解碼器解同一批封包。
+  // 解碼有 6.5ms 延遲，新內容的前 10ms 還含上一段的尾巴，所以量第 10 到 30ms 的峰值。
+  const heard = (before: Buffer[], after: Buffer[], leadFrames: number) => {
+    const reused = new OpusScript(48000, 2), fresh = new OpusScript(48000, 2);
+    try {
+      for (const packet of before) reused.decode(packet);
+      const peak = (decoder: OpusScript) => {
+        const audio = Buffer.concat(after.map(packet => Buffer.from(decoder.decode(packet))));
+        let max = 0;
+        for (let i = (leadFrames * 960 + 480) * 4; i < (leadFrames * 960 + 1440) * 4; i += 2) {
+          max = Math.max(max, Math.abs(audio.readInt16LE(i)));
+        }
+        return max;
+      };
+      return { got: peak(reused), ref: peak(fresh) };
+    } finally {
+      reused.delete();
+      fresh.delete();
+    }
+  };
+
+  let playback: SongPlayback | undefined;
+  const playing = manager.playPcmAndWait("g", pcm, undefined, controls => { playback = controls; });
+  assert.ok(playback);
+  const before = await pull(player.resource!, 50);
+  playback.seek(1.2);
+  const after = await pull(player.resource!, 10);
+  // 全零的一幀只佔幾個位元組，編解碼兩端的能量狀態在這一幀歸到同一個值。
+  assert.ok(after[0]!.length <= 3, "跳轉後第一個封包應是靜音幀，實得 " + after[0]!.length + " 位元組");
+  const fixed = heard(before, after, 1);
+  assert.ok(Math.abs(fixed.ref - 1500) < 100, "參考值應是小聲段本身，實得 " + fixed.ref);
+  assert.ok(fixed.got <= fixed.ref * 1.05, "跳轉後的峰值 " + fixed.got + " 超過參考 " + fixed.ref);
+
+  // 對照：同一段內容不加靜音幀，沿用的解碼器會把它放大數倍。這個對照失效表示上面的檢查已量不到問題。
+  const bare = createAudioResource(new FadeablePcmStream(quiet), { inputType: StreamType.Raw, inlineVolume: true });
+  const direct = await pull(bare, 10);
+  bare.playStream.destroy();
+  const broken = heard(before, direct, 0);
+  assert.ok(Math.abs(broken.ref - 1500) < 100);
+  assert.ok(broken.got > broken.ref * 1.5, "不加靜音幀時應重現爆音，實得 " + broken.got + " 對 " + broken.ref);
+
+  player.resource!.playStream.destroy();
+  player.emit(AudioPlayerStatus.Idle);
+  assert.equal(await playing, true);
 });
 
 test("handleSlashCommand 處理 /join、/leave、/stop、/voice-test（白名單與 Ephemeral 強制隔離）", async () => {
