@@ -34,6 +34,8 @@ export interface SingingCue {
   phraseAge: number;
   /** 是否處於前奏或間奏等長空檔。 */
   rest: boolean;
+  /** 此刻的母音嘴型：spread 為 -1（收圓）到 1（橫展），open 為 0（小開）到 1（大開）。表演譜沒有嘴型時為 null。 */
+  shape: { spread: number; open: number } | null;
 }
 
 /** 從嘴型時間軸找出樂句，回傳 [開始, 結束, ...]。保證句長至少 300 ms、句距至少 350 ms。 */
@@ -165,8 +167,25 @@ export function sampleCue(lipSync: CueSource, phrases: number[], elapsedMs: numb
     }
   }
 
+  let shape: SingingCue["shape"] = null;
+  const spread = perf?.spread, open = perf?.open;
+  if (perf && Array.isArray(spread) && Array.isArray(open) && spread.length && spread.length === open.length
+      && perf.frameMs > 0) {
+    // 前後約 80 ms 的三角加權：換母音時嘴形漸變，又不像事後緩動那樣落後於字
+    const x = t / perf.frameMs, last = spread.length - 1;
+    let s = 0, o = 0, total = 0;
+    for (let j = Math.floor(x) - 1; j <= Math.floor(x) + 2; j++) {
+      const w = Math.max(0, 1 - Math.abs(j - x) / 1.6);
+      const k = Math.min(last, Math.max(0, j));
+      s += w * spread[k]!;
+      o += w * open[k]!;
+      total += w;
+    }
+    shape = { spread: s / total, open: o / total };
+  }
+
   return {
-    beat, energy, pitch, tone, held, sustain, phraseIn, phraseOut, inPhrase, phraseAge,
+    beat, energy, pitch, tone, held, sustain, phraseIn, phraseOut, inPhrase, phraseAge, shape,
     rest: phraseIn > 2500 && phraseOut > 2500,
   };
 }
@@ -285,6 +304,11 @@ export function demoSong(bpm = 100): CueSource & { performance: SongPerformance;
   const frames = Math.round(durationMs / frameMs);
   const values: number[] = new Array(frames).fill(0);
   const pitch: number[] = new Array(frames).fill(0);
+  const spread: number[] = new Array(frames).fill(0);
+  const open: number[] = new Array(frames).fill(0.5);
+  // 逐音輪替的 [spread, open]：あ、い、う、え、お
+  const vowels = [[0, 1], [1, 0.2], [-1, 0.15], [0.7, 0.55], [-0.8, 0.65]];
+  let sung = 0;
   const energy: number[] = [];
   const sections: [number, string][] = [];
   let at = 0;
@@ -296,11 +320,14 @@ export function demoSong(bpm = 100): CueSource & { performance: SongPerformance;
       for (const [units, midi] of line) {
         const length = units! * unit * beatMs;
         const first = Math.round(cursor / frameMs), size = Math.round(length / frameMs);
+        const vowel = vowels[sung++ % vowels.length]!;
         for (let i = 0; i < size; i++) {
           const p = (i + 0.5) / size;
           values[first + i] = Math.round((label === "主歌" ? 0.55 : 0.9) * (0.45 + 0.55 * Math.sin(p * Math.PI) ** 0.6) * 1000) / 1000;
           const vibrato = i * frameMs > 400 ? Math.sin(i * frameMs * 0.0345) * 0.3 : 0;
           pitch[first + i] = Math.round((midi! + vibrato) * 10) / 10;
+          spread[first + i] = vowel[0]!;
+          open[first + i] = vowel[1]!;
         }
         cursor += length;
       }
@@ -312,6 +339,6 @@ export function demoSong(bpm = 100): CueSource & { performance: SongPerformance;
   for (let i = 0; i <= totalBeats; i++) beats.push(Math.round(i * beatMs * 10) / 10);
   return {
     frameMs, values, vocal: true, durationMs, sections,
-    performance: { frameMs, pitch, pitchLow: 58, pitchHigh: 69, energyMs, energy, beats },
+    performance: { frameMs, pitch, spread, open, pitchLow: 58, pitchHigh: 69, energyMs, energy, beats },
   };
 }

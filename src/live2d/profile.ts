@@ -3,6 +3,7 @@ export const axes = [
   "headYaw", "headPitch", "headRoll", "bodyYaw", "bodyPitch", "bodyRoll",
   "gazeX", "gazeY", "eyeOpenLeft", "eyeOpenRight", "browLeft", "browRight",
   "mouthOpen", "smile", "breath",
+  "mouthSpread", "mouthFunnel",
 ] as const;
 export type Axis = (typeof axes)[number];
 export type Pose = Record<Axis, number>;
@@ -41,7 +42,11 @@ const defaults: Record<Axis, string[]> = {
   eyeOpenLeft: ["ParamEyeLOpen"], eyeOpenRight: ["ParamEyeROpen"],
   browLeft: ["ParamBrowLY"], browRight: ["ParamBrowRY"],
   mouthOpen: ["ParamMouthOpenY"], smile: ["ParamMouthForm"], breath: ["ParamBreath"],
+  // 只在唱母音時使用；嘴角的橫展與收圓主要靠 smile，這兩軸是有獨立嘴唇參數的模型才有的加強
+  mouthSpread: ["MouthPuckerWiden"], mouthFunnel: ["MouthFunnel"],
 };
+/** 多數模型沒有的加強軸，缺少時不警告。 */
+const optional: readonly Axis[] = ["mouthSpread", "mouthFunnel"];
 
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v);
@@ -101,7 +106,7 @@ export function analyzeRig(model: Record<string, unknown>, display: Record<strin
       }
       bindings[axis] = rules;
     }
-    if (detected.length && !bindings[axis]?.some(b => b.ids.some(id => detected.includes(id)))) {
+    if (detected.length && !(params[axis] === undefined && optional.includes(axis)) && !bindings[axis]?.some(b => b.ids.some(id => detected.includes(id)))) {
       warnings.push(axis + " 未在顯示資訊中找到，需預覽確認");
     }
   }
@@ -132,7 +137,7 @@ export function bindRig(rig: Rig, table: ParameterTable) {
     gain: number; invert: boolean; unit: boolean }[] = [];
   for (const [name, rules] of Object.entries(rig.bindings)) {
     const axis = name as Axis;
-    const unit = ["breath", "eyeOpenLeft", "eyeOpenRight", "mouthOpen"].includes(axis);
+    const unit = ["breath", "eyeOpenLeft", "eyeOpenRight", "mouthOpen", "mouthFunnel"].includes(axis);
     for (const rule of rules) {
       const before = bindings.length;
       for (const id of rule.ids) {

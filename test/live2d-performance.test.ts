@@ -85,6 +85,7 @@ function legacyMixPose(input: FrameInput): Pose {
     gazeX: targetEyeX + (offset?.eyeX ?? 0), gazeY: targetEyeY + (offset?.eyeY ?? 0),
     eyeOpenLeft: blink, eyeOpenRight: blink, browLeft: brows, browRight: brows,
     smile: 0.3 + mouthVal * 0.4, breath: 0.5 + 0.5 * Math.sin(t * 1.65), mouthOpen: mouthVal,
+    mouthSpread: 0, mouthFunnel: 0,
   };
   if (action && elapsed >= 0 && elapsed < action.duration) {
     const edge = Math.min(1, elapsed / 0.22, (action.duration - elapsed) / 0.32);
@@ -186,7 +187,7 @@ test("沒有表演譜時只有樂句資訊", () => {
   const cue = sampleCue(plain, phrases, phrases[0]! + 500);
   assert.deepEqual(cue, {
     beat: null, energy: 0.5, pitch: null, tone: 0, held: 0, sustain: 0,
-    phraseIn: 0, phraseOut: 0, inPhrase: true, phraseAge: 500, rest: false,
+    phraseIn: 0, phraseOut: 0, inPhrase: true, phraseAge: 500, shape: null, rest: false,
   });
   const empty = sampleCue({ ...plain, performance: { frameMs: 50, pitch: [], pitchLow: 0, pitchHigh: 0, energyMs: 500, energy: [], beats: [] } }, phrases, 500);
   assert.deepEqual([empty.beat, empty.energy, empty.pitch], [null, 0.5, null]);
@@ -236,7 +237,9 @@ test("沒有表演提示時 mixPose 與加入前逐軸相同", () => {
 });
 
 test("有表演提示時整首歌的姿態有限、在範圍內且相鄰幀不抖", () => {
-  for (const source of [song, { frameMs: song.frameMs, values: song.values, vocal: true } as CueSource]) {
+  // 母音嘴型另在 live2d-vowel.test.ts 檢查，這裡只看表演本身
+  const plain: CueSource = { ...song, performance: { ...song.performance, spread: undefined, open: undefined } };
+  for (const source of [plain, { frameMs: song.frameMs, values: song.values, vocal: true } as CueSource]) {
     let last: Pose | undefined;
     for (let frame = -30; frame < 60 * 60; frame++) {
       const ms = frame * 1000 / 60;

@@ -392,11 +392,26 @@ export function mixPose(input: FrameInput): Pose {
     gazeX: targetEyeX + (offset?.eyeX ?? 0), gazeY: targetEyeY + (offset?.eyeY ?? 0),
     eyeOpenLeft: blink, eyeOpenRight: blink, browLeft: brows, browRight: brows,
     smile: 0.3 + mouthVal * 0.4, breath: 0.5 + 0.5 * Math.sin(t * 1.65), mouthOpen: mouthVal,
+    mouthSpread: 0, mouthFunnel: 0,
   };
   if (cue) {
     pose.eyeOpenLeft = pose.eyeOpenRight = blink * eyeScale;
     pose.smile = Math.min(1, Math.max(0, pose.smile + smileAdd));
     pose.breath += (1 - pose.breath) * breathLift;
+  }
+  const shape = cue?.shape;
+  if (shape) {
+    const unit = (v: number) => Math.min(1, Math.max(0, v));
+    // 嘴快閉上時退回原本的嘴型，才不會閉著嘴噘來噘去
+    const u = unit((mouthVal - 0.02) / 0.13);
+    const weight = u * u * (3 - 2 * u);
+    const spread = Math.min(1, Math.max(-1, shape.spread));
+    // 嘴角形狀併在 smile 裡，只有 ParamMouthForm 的模型也能唱出母音。先收掉一些音量帶出的笑，橫展才看得出差別
+    const base = pose.smile - weight * mouthVal * 0.3;
+    pose.smile = base + weight * Math.abs(spread) * ((spread > 0 ? 1 : -0.9) - base);
+    pose.mouthSpread = weight * spread || 0;
+    pose.mouthFunnel = weight * Math.max(0, -spread);
+    pose.mouthOpen = unit(mouthVal * (1 + weight * (unit(shape.open) - 0.5) * 0.7));
   }
   if (action && elapsed >= 0 && elapsed < action.duration) {
     const edge = Math.min(1, elapsed / 0.22, (action.duration - elapsed) / 0.32);

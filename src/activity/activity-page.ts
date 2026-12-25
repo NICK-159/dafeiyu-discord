@@ -397,6 +397,7 @@ ${playerStyle}
       cheer: null,
       bowAt: 0,
       fxOff: false,
+      vowelOff: false,
       activeGesture: null,
       blinkState: { nextAt: performance.now() + 2800, startedAt: 0 },
       live2dModel: null,
@@ -795,6 +796,11 @@ ${playerStyle}
           setupInteraction(modelInfo, bindings);
           const locked = new Set(modelInfo.rig.outputs);
           for (const b of bindings) if (b.axis === "mouthOpen") locked.add(b.id);
+          // 嘴形軸平時讓表情照常改，只在唱母音時擋住，shapeHold 讓交接不跳動
+          const shapeIds = new Set(bindings.filter(b => b.axis === "smile" || b.axis === "mouthSpread" || b.axis === "mouthFunnel")
+            .map(b => b.id));
+          let shapeHold = 0;
+          const free = id => shapeIds.has(id) ? 1 - shapeHold : 1;
           const write = (id, v) => {
             if (ids.has(id) && Number.isFinite(v)) coreModel.setParameterValueById(id, v);
           };
@@ -815,7 +821,7 @@ ${playerStyle}
               const value = sampleCurve(curve.Segments, at);
               if (!Number.isFinite(value)) continue;
               const current = coreModel.getParameterValueById(curve.Id);
-              write(curve.Id, current + weight * (value - current));
+              write(curve.Id, current + weight * free(curve.Id) * (value - current));
             }
           };
           const holdScene = (now, event, gestureMotion) => {
@@ -848,6 +854,8 @@ ${playerStyle}
             // 平滑會讓動作晚約 50 ms，提前取樣讓下沉落在拍點上
             const cue = stageState.singing && stageState.phrases
               ? sampleCue(stageState.lipSync, stageState.phrases, now - stageState.lipSyncLocalStart + 50) : null;
+            if (cue && stageState.vowelOff) cue.shape = null;
+            shapeHold += ((cue?.shape && cue.inPhrase ? 1 : 0) - shapeHold) * (1 - Math.exp(-dt * 6));
             let pose = mixPose({
               time: now / 1000, state: stageState.room?.state ?? "idle", blink: computeBlinkValue(now),
               mouth: stageState.smoothedMouth, action, offset, elapsed, singing: stageState.singing, cue,
@@ -896,7 +904,7 @@ ${playerStyle}
                 if (!p || !ids.has(p.Id) || locked.has(p.Id) || !Number.isFinite(p.Value)) continue;
                 const cur = coreModel.getParameterValueById(p.Id);
                 const value = p.Blend === "Multiply" ? cur * p.Value : p.Blend === "Overwrite" ? p.Value : cur + p.Value;
-                write(p.Id, cur + w * (value - cur));
+                write(p.Id, cur + w * free(p.Id) * (value - cur));
               }
             }
             // 以臉部高度為縮放中心，推近時頭不會頂出畫面

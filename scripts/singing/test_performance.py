@@ -5,9 +5,11 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import soundfile as sf
+from scipy.signal import lfilter
 
 if __package__:
     from . import performance
@@ -209,6 +211,81 @@ class PerformanceTests(unittest.TestCase):
                 self.assertEqual([p.name for p in job.glob("vocal.perf*")], [])
 
 
+# 合成用的共振峰刻意不同於分析端的範本（取經典量測值，a i u e o）。
+VOWELS = {"a": (730, 1090, 2440), "i": (270, 2290, 3010), "u": (300, 870, 2240),
+          "e": (530, 1840, 2480), "o": (570, 840, 2410)}
+
+
+def sing(vowel, pitch, seconds, scale=1.):
+    """脈衝列通過串接的二階共振器。"""
+    n = int(seconds * RATE)
+    vibrato = 1 + .012 * np.sin(2 * np.pi * 5.5 * np.arange(n) / RATE)
+    phase = np.cumsum(pitch * vibrato) / RATE
+    audio = np.diff(np.floor(phase), prepend=0.)
+    audio = lfilter([1.], [1., -.97], audio)  # 聲帶脈衝的高頻衰減
+    for centre, width in zip(VOWELS[vowel], (80, 100, 150)):
+        radius = np.exp(-np.pi * width / RATE)
+        audio = lfilter([1.], [1., -2 * radius * np.cos(2 * np.pi * centre * scale / RATE), radius ** 2], audio)
+    audio = np.diff(audio, prepend=0.)
+    return (.3 * audio / np.abs(audio).max()).astype("f")
+
+
+class MouthTests(unittest.TestCase):
+    def shapes(self, pitch, scale=1.):
+        lead = np.concatenate([sing(v, pitch, 1, scale) for v in VOWELS])
+        result = analyse(len(VOWELS), lead=lead)
+        self.assertEqual(len(result["spread"]), len(result["pitch"]))
+        self.assertEqual(len(result["open"]), len(result["pitch"]))
+        # 每個母音只看中段，避開交界。
+        return tuple({v: float(np.median(result[key][i * 20 + 4:i * 20 + 16])) for i, v in enumerate(VOWELS)}
+                     for key in ("spread", "open"))
+
+    def test_vowel_order_across_pitches(self):
+        for pitch in (150, 220, 300, 400, 500):
+            for scale in (.9, 1.15):
+                with self.subTest(pitch=pitch, scale=scale):
+                    spread, opening = self.shapes(pitch, scale)
+                    self.assertEqual(max(spread, key=spread.get), "i", spread)
+                    self.assertGreater(spread["e"], spread["a"], spread)
+                    self.assertGreater(spread["a"], min(spread["u"], spread["o"]), spread)
+                    self.assertGreater(spread["i"], .3, spread)
+                    # 約 500 Hz 時基頻已高過 う 的第一共振峰，物理上分不清，只要求 お 仍是收圓的。
+                    self.assertLess(spread["u" if pitch < 500 else "o"], -.2, spread)
+                    # 500 Hz 的基頻正落在 お 的第一共振峰上，大開只要求 あ 明顯大於 い。
+                    if pitch < 500:
+                        self.assertEqual(max(opening, key=opening.get), "a", opening)
+                    self.assertGreater(opening["a"], opening["i"] + .2, opening)
+                    self.assertLess(max(opening["i"], opening["u"]), min(opening["e"], opening["o"]), opening)
+
+    def test_very_high_notes_fall_back_to_neutral(self):
+        spread, opening = self.shapes(850)
+        self.assertLess(max(map(abs, spread.values())), .1)
+        self.assertLess(max(abs(v - .5) for v in opening.values()), .05)
+
+    def test_silence_and_noise_stay_neutral(self):
+        rng = np.random.default_rng(7)
+        lead = np.concatenate([np.zeros(2 * RATE, "f"), (.2 * rng.standard_normal(2 * RATE)).astype("f")])
+        result = analyse(4, lead=lead)
+        self.assertLess(np.count_nonzero(result["spread"]), 4)
+        self.assertLess(np.count_nonzero(np.array(result["open"]) != .5), 4)
+
+    def test_inaudible_converted_vocal_has_no_shape(self):
+        levels = np.full(40, .1)
+        levels[20:] = .001
+        with TemporaryDirectory() as folder:
+            result = performance.analyse(make_job(folder, 2, lead=sing("i", 220, 2), levels=levels))
+        self.assertGreater(min(result["spread"][2:18]), .3)
+        self.assertFalse(any(result["spread"][20:]))
+        self.assertEqual(set(result["open"][20:]), {.5})
+
+    def test_failure_only_drops_mouth_fields(self):
+        with patch.object(performance, "mouth_shapes", side_effect=RuntimeError("boom")):
+            result = analyse(2, lead=sing("a", 220, 2))
+        self.assertNotIn("spread", result)
+        self.assertNotIn("open", result)
+        self.assertTrue(any(result["pitch"]))
+
+
 def make_mix(folder, seconds, bpm=None, melody=None, chords=True, frames=None):
     """48 kHz 雙聲道 16-bit 成品：鼓點與旋律置中，和弦偏向兩側。回傳（路徑, 拍點毫秒）。"""
     n = int(seconds * RATE)
@@ -238,6 +315,8 @@ class MixTests(unittest.TestCase):
                 mix, expected = make_mix(folder, 30, bpm, melody=np.full(30 * RATE, 392.))
                 result = performance.analyse_mix(mix)
             self.check_shape(result, 30 * 48000)
+            self.assertNotIn("spread", result)
+            self.assertNotIn("open", result)
             self.assertAlmostEqual(result["bpm"], bpm, delta=2)
             beats = np.array(result["beats"])
             self.assertGreaterEqual(len(beats), .9 * len(expected))

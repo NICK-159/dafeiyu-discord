@@ -21,7 +21,8 @@ export const previewScript = `
         '<div><label><input type="checkbox" class="legacy">只用舊動畫</label>' +
         '<label><input type="checkbox" class="sound" checked>聲音</label>' +
         '<label><input type="checkbox" class="effects" checked>舞台效果</label>' +
-        '<label><input type="checkbox" class="scenes" checked>編排</label></div>' +
+        '<label><input type="checkbox" class="scenes" checked>編排</label>' +
+        '<label><input type="checkbox" class="vowels" checked>母音嘴型</label></div>' +
         '<div class="info" hidden></div>' +
         '<label>設定片段<textarea aria-label="設定片段" readonly rows="5"></textarea></label>' +
         '<small></small>';
@@ -328,6 +329,8 @@ export const previewScript = `
         if (stageState.fxOff) { stageState.cheer = null; stageState.bowAt = 0; }
       };
       effects.onchange = scenes.onchange = applyEffects;
+      const vowels = panel.querySelector(".vowels");
+      vowels.onchange = () => { stageState.vowelOff = !vowels.checked; };
       legacy.onchange = () => {
         applyEffects();
         if (demoActive()) stageState.lipSync = { ...stageState.lipSync, vocal: !legacy.checked };

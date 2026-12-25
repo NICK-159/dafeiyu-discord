@@ -16,6 +16,10 @@ export interface SongPerformance {
   energy: number[];
   /** 拍點，距時間原點的毫秒數，遞增；偵測不可靠時為空陣列。 */
   beats: number[];
+  /** 母音嘴形，格距與 pitch 相同：-1（收圓：う、お）到 1（橫展：い、え），0 為中性或無法判斷。舊表演譜沒有。 */
+  spread?: number[];
+  /** 0（小開：い、う）到 1（大開：あ），無法判斷時 0.5；與 spread 同在或同缺。 */
+  open?: number[];
 }
 
 const ENERGY_MS = 500;
@@ -46,7 +50,7 @@ export function parsePerformance(json: Buffer, pcmBytes: number): SongPerformanc
     return;
   }
   if (!data || typeof data !== "object" || Array.isArray(data)) return;
-  const { pitch, energy, beats, pitchLow, pitchHigh } = data;
+  const { pitch, energy, beats, pitchLow, pitchHigh, spread, open } = data;
   if (data.version !== 1 || data.frameMs !== VOCAL_FRAME_MS || data.energyMs !== ENERGY_MS) return;
   if (!numbers(pitch, n => n === 0 || midi(n)) || pitch.length !== frames) return;
   if (!numbers(energy, n => n >= 0 && n <= 1) ||
@@ -58,7 +62,12 @@ export function parsePerformance(json: Buffer, pcmBytes: number): SongPerformanc
   const [low, high] = [pitchLow as number, pitchHigh as number];
   // 整首沒有音高時兩者都是 0，否則必須是一段有效的音域。
   if (pitch.some(n => n > 0) ? !(low > 0 && low <= high) : low !== 0 || high !== 0) return;
-  return { frameMs: VOCAL_FRAME_MS, pitch, pitchLow: low, pitchHigh: high, energyMs: ENERGY_MS, energy, beats };
+  const result: SongPerformance =
+    { frameMs: VOCAL_FRAME_MS, pitch, pitchLow: low, pitchHigh: high, energyMs: ENERGY_MS, energy, beats };
+  if (spread === undefined && open === undefined) return result;
+  if (!numbers(spread, n => n >= -1 && n <= 1) || spread.length !== frames ||
+      !numbers(open, n => n >= 0 && n <= 1) || open.length !== frames) return;
+  return { ...result, spread, open };
 }
 
 /** 從播放位置起算的表演譜；音高的切點與 vocalAt 相同，才能和嘴型對齊。 */
@@ -71,6 +80,9 @@ export function performanceAt(pcm: Buffer, seconds: number): SongPerformance | u
   return {
     ...track,
     pitch: track.pitch.slice(offset / VOCAL_FRAME_MS),
+    ...(track.spread && track.open
+      ? { spread: track.spread.slice(offset / VOCAL_FRAME_MS), open: track.open.slice(offset / VOCAL_FRAME_MS) }
+      : {}),
     energy: track.energy.slice(Math.floor(offset / ENERGY_MS)),
     beats: first < 0 ? [] : track.beats.slice(first).map(beat => beat - offset),
   };

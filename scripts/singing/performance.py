@@ -1,4 +1,4 @@
-"""由分軌產生舞台用的表演譜（音高、拍點、段落能量）。只用 CPU，不載入模型。
+"""由分軌產生舞台用的表演譜（音高、拍點、段落能量、母音嘴形）。只用 CPU，不載入模型。
 
 用法：python performance.py <轉唱工作目錄>
 讀取 frames、lead.wav、music.wav 與選用的 vocal.rms，寫出 vocal.perf。
@@ -27,6 +27,23 @@ F_MIN, F_MAX = 80., 1000.
 PITCH_WINDOW = 1536   # 約 70 ms，80 Hz 仍有五個週期
 HOP = 256             # 起音強度每 11.6 ms 一點
 BPM_MIN, BPM_MAX = 60., 180.
+
+# 五個母音的典型共振峰（Hz，偏女聲）與對應嘴形。
+FORMANTS = np.array([
+    [850, 1400, 2850],  # あ
+    [320, 2600, 3300],  # い
+    [370, 1250, 2650],  # う
+    [530, 2200, 2900],  # え
+    [520, 920, 2800],   # お
+], dtype="f8")
+BANDWIDTHS = np.array([130., 170., 260.])
+VOWEL_SPREAD = np.array([.1, 1., -.75, .65, -.85])
+VOWEL_OPEN = np.array([1., .1, .1, .55, .55])
+TRACT_SCALES = (.82, .9, 1., 1.08, 1.16)  # 聲道長短讓整組共振峰一起平移
+VOWEL_WINDOW = 1024   # 約 46 ms
+VOWEL_FFT = 4096
+VOWEL_TOP = 4200.
+SHARPNESS = 8.        # 與範本差多少 dB² 時可能性降為 1/e
 
 
 def load(path, seconds):
@@ -147,6 +164,116 @@ def audibility(job, count, lead):
     if levels is None:
         levels = block_rms(lead, WORK * FRAME_MS // 1000, count)
     return audible(levels)
+
+
+def harmonic_peaks(audio, f0, cells):
+    """每格在各泛音附近取峰值，回傳（頻率, dB, 是否有效），形狀為（格數, 泛音數）。
+
+    歌聲音高一高泛音就很稀疏，直接估頻譜包絡會在泛音之間亂猜；只在真正有泛音的地方比對。
+    """
+    step = WORK / VOWEL_FFT
+    top = max(1, int(VOWEL_TOP / f0.min()))
+    half = VOWEL_WINDOW // 2
+    padded = np.pad(audio, (half, half + VOWEL_WINDOW))
+    window = np.hanning(VOWEL_WINDOW)
+    centres = np.round((cells + .5) * WORK * FRAME_MS / 1000).astype(int)
+    magnitude = np.abs(np.fft.rfft(padded[np.minimum(centres, len(audio))[:, None] + np.arange(VOWEL_WINDOW)]
+                                   * window, VOWEL_FFT, axis=1))
+    harmonics = np.arange(1, top + 1)
+    target = f0[:, None] * harmonics
+    # 音高估計與顫音都有誤差，在 ±0.25 個基頻內找最高點。
+    reach = np.maximum(1, (.25 * f0 / step).astype(int))
+    offsets = np.arange(-reach.max(), reach.max() + 1)
+    index = np.rint(target / step).astype(int)[:, :, None] + offsets
+    index = np.clip(index, 0, magnitude.shape[1] - 1)
+    values = magnitude[np.arange(len(f0))[:, None, None], index]
+    values = np.where(np.abs(offsets)[None, None, :] <= reach[:, None, None], values, -1)
+    best = values.argmax(axis=2)
+    frequency = np.take_along_axis(index, best[:, :, None], 2)[:, :, 0] * step
+    level = 20 * np.log10(np.maximum(np.take_along_axis(values, best[:, :, None], 2)[:, :, 0], 1e-7))
+    return frequency, level, target <= VOWEL_TOP
+
+
+def envelope_db(frequency, formants):
+    """串接二階共振器在指定頻率上的增益。"""
+    total = 0
+    for centre, width in zip(formants, BANDWIDTHS):
+        power = centre ** 2 + (width / 2) ** 2
+        total = total + 20 * np.log10(power / np.sqrt(
+            ((frequency - centre) ** 2 + (width / 2) ** 2) * ((frequency + centre) ** 2 + (width / 2) ** 2)))
+    return total
+
+
+def vowel_distance(frequency, level, weight, formants):
+    """扣掉整體音量與頻譜傾斜（聲帶、麥克風、混音 EQ）後的加權均方差。"""
+    residual = level - envelope_db(frequency, formants)
+    x = np.log2(np.maximum(frequency, 50.) / 1000)
+    total = weight.sum(axis=1)
+    mean_x = (weight * x).sum(axis=1) / total
+    mean_r = (weight * residual).sum(axis=1) / total
+    dx = x - mean_x[:, None]
+    # 泛音很少時傾斜容易吸走母音差異，以先驗拉住並限制幅度。
+    slope = (weight * dx * (residual - mean_r[:, None])).sum(axis=1) / ((weight * dx * dx).sum(axis=1) + 1.5)
+    error = np.abs(residual - mean_r[:, None] - np.clip(slope, -9, 9)[:, None] * dx)
+    # Huber：單一泛音的雜訊或反共振不該決定整格。
+    huber = np.where(error < 12, error ** 2, 24 * error - 144)
+    return (weight * huber).sum(axis=1) / total
+
+
+def smooth_track(values, confidence):
+    """三格中位數去掉單格跳動，再輕微平滑；母音轉換約 100 ms 內跟上。"""
+    padded = np.pad(values, 1, mode="edge")
+    median = np.median(np.lib.stride_tricks.sliding_window_view(padded, 3), axis=1)
+    out = np.convolve(np.pad(median, 1, mode="edge"), [.2, .6, .2], mode="valid")
+    return np.where(confidence > 0, out, 0)
+
+
+def mouth_shapes(lead, f0, heard):
+    """回傳每格的（spread, open）；f0 為 YIN 結果，0 表示沒有週期性（子音、氣音、靜音）。"""
+    count = len(f0)
+    spread, opening = np.zeros(count), np.full(count, .5)
+    frames = np.flatnonzero((f0 > 0) & heard)
+    if not len(frames):
+        return spread, opening
+    pitch = f0[frames]
+    peaks, levels, valid = [], [], []
+    for start in range(0, len(frames), 1024):
+        part = frames[start:start + 1024]
+        p, l, v = harmonic_peaks(lead, f0[part], part)
+        peaks.append(p), levels.append(l), valid.append(v)
+    width = max(p.shape[1] for p in peaks)
+    frequency, level, valid = (np.vstack([np.pad(a, ((0, 0), (0, width - a.shape[1]))) for a in group])
+                               for group in (peaks, levels, valid))
+    loudest = np.where(valid, level, -200).max(axis=1, keepdims=True)
+    # 比最強泛音低太多的多半是雜訊底，權重調低。
+    weight = np.where(valid, np.clip((level - loudest + 45) / 30, .03, 1), 0)
+    distances = [np.stack([vowel_distance(frequency, level, weight, f * scale) for f in FORMANTS], axis=1)
+                 for scale in TRACT_SCALES]
+    # 整首用同一個聲道比例：取平均最貼合的那組。
+    distance = min(distances, key=lambda d: np.minimum(d.min(axis=1), 200).mean())
+    closest = distance.min(axis=1)
+    likely = np.exp(-(distance - closest[:, None]) / SHARPNESS)
+    likely /= likely.sum(axis=1, keepdims=True)
+    # 音高越高泛音越稀疏、越不像任何母音時，都往中性收。
+    confidence = np.clip((800 - pitch) / 400, 0, 1) * np.clip((150 - closest) / 100, 0, 1)
+
+    def spread_out(value, neutral, limit):
+        """用整首分佈置中並放大；增益有上下限，才不會把小抖動放大成亂動。"""
+        sure = value[confidence > .5]
+        if len(sure) < 20:
+            return value - neutral
+        centre = np.clip(np.median(sure), neutral - limit, neutral + limit)
+        gain = np.clip(2 * limit / max(np.percentile(np.abs(sure - centre), 90), 1e-3), 1, 1.8)
+        return (value - centre) * gain
+
+    shape, gape = np.zeros(count), np.zeros(count)
+    reliability = np.zeros(count)
+    reliability[frames] = confidence
+    shape[frames] = spread_out(likely @ VOWEL_SPREAD, 0., .4) * confidence
+    gape[frames] = spread_out(likely @ VOWEL_OPEN, .5, .2) * confidence
+    spread = np.clip(smooth_track(shape, reliability), -1, 1)
+    opening = np.clip(.5 + smooth_track(gape, reliability), 0, 1)
+    return spread, opening
 
 
 MIX_GRID = 48 + np.arange(32 * 5) / 5   # MIDI 48–80，每半音五格
@@ -401,11 +528,21 @@ def analyse(job):
     seconds = frames / RATE
     lead = load(job / "lead.wav", seconds)
     music = load(job / "music.wav", seconds)
-    pitch = clean_pitch(yin(lead, count), audibility(job, count, lead))
+    f0 = yin(lead, count)
+    heard = audibility(job, count, lead)
+    pitch = clean_pitch(f0, heard)
     beats, bpm = detect_beats(music, seconds)
     result = summary(pitch, beats, bpm, section_energy(music + lead, seconds))
     if len(result["pitch"]) != count:
         raise ValueError("frame count mismatch")
+    try:
+        spread, opening = mouth_shapes(lead, f0, heard)
+        if len(spread) == len(opening) == count and np.isfinite(spread).all() and np.isfinite(opening).all():
+            # 加 0 把 -0.0 正規化。
+            result["spread"] = (np.round(spread, 2) + 0).tolist()
+            result["open"] = np.round(opening, 2).tolist()
+    except Exception as error:  # 嘴形只是加分，算不出來不能讓整份表演譜失敗
+        print(f"mouth shape skipped: {error}", file=sys.stderr)
     return result
 
 

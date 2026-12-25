@@ -108,7 +108,7 @@ interface ImportedModel {
 }
 
 const MODEL_ASSET = /\.(?:(?:model3|physics3|cdi3|pose3|exp3|motion3|userdata3)\.json|moc3|png|jpe?g|webp)$/i;
-const PROFILE_FORMAT = 5;
+const PROFILE_FORMAT = 6;
 
 /** 同層有多套模型時，只採用入口或該模型校正檔明列的資源。 */
 function modelFiles(root: string, entry: string, settings: string, files: string[]): string[] {

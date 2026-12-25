@@ -98,6 +98,34 @@ test("依播放位置切片：音高與嘴型同格、拍點改以新原點計�
   assert.deepEqual(performanceAt(pcm, -3), whole);
 });
 
+const mouth = () => ({
+  spread: Array.from({ length: 40 }, (_, i) => (i - 20) / 20),
+  open: Array.from({ length: 40 }, (_, i) => i / 40),
+});
+
+test("母音嘴形為選用欄位：兩者同在同缺，與音高同格驗證與切片", () => {
+  const pcm = song();
+  assert.ok(attachPerformance(pcm, bytes(sample(mouth()))));
+  const whole = performanceAt(pcm, 0)!;
+  assert.deepEqual([whole.spread, whole.open], [mouth().spread, mouth().open]);
+  const part = performanceAt(pcm, 0.52)!;
+  assert.deepEqual([part.spread, part.open], [mouth().spread.slice(10), mouth().open.slice(10)]);
+  part.spread!.fill(0);
+  assert.deepEqual(performanceAt(pcm, 0), whole);
+  // 舊表演譜照常通過，切片也不會多出欄位。
+  const old = song();
+  assert.ok(attachPerformance(old, bytes(sample())));
+  assert.equal("spread" in performanceAt(old, 0.5)!, false);
+  assert.equal("open" in performanceAt(old, 0.5)!, false);
+  const { spread, open } = mouth();
+  for (const value of [
+    { spread }, { open }, { spread, open: null }, { spread: spread.slice(1), open }, { spread, open: [...open, 0.5] },
+    { spread: spread.map((n, i) => i === 3 ? -1.01 : n), open }, { spread: spread.map((n, i) => i === 3 ? 1.01 : n), open },
+    { spread, open: open.map((n, i) => i === 3 ? -0.1 : n) }, { spread, open: open.map((n, i) => i === 3 ? 1.1 : n) },
+    { spread: spread.map((n, i) => i === 3 ? null : n), open }, { spread, open: "0.5" },
+  ]) assert.equal(attachPerformance(song(), bytes(sample(value))), false, JSON.stringify(value).slice(0, 80));
+});
+
 function stage() {
   const hub = new ActivityStageHub({ now: () => 1000 });
   const messages: ActivityStageMessage[] = [];
@@ -139,6 +167,19 @@ test("舞台嘴型包帶上人聲標記與表演譜，訂閱者各自拿到副�
   assert.equal(late[0].room.lipSync?.vocal, true);
   late[0].room.lipSync!.performance!.beats.length = 0;
   assert.equal(hub.getSnapshot("g").lipSync?.performance?.beats.length, 4);
+  hub.dispose();
+});
+
+test("舞台嘴型包的母音嘴形同樣是深拷貝", () => {
+  const { hub, messages } = stage();
+  const pcm = song();
+  assert.ok(attachPerformance(pcm, bytes(sample(mouth()))));
+  hub.startLipSync("g", pcm, new Float32Array(40), performanceAt(pcm, 0));
+  const [start] = messages;
+  assert.ok(start?.type === "lipsync_start");
+  start.lipSync.performance!.spread!.length = 0;
+  start.lipSync.performance!.open!.fill(9);
+  assert.deepEqual(hub.getSnapshot("g").lipSync?.performance, performanceAt(pcm, 0));
   hub.dispose();
 });
 

@@ -131,6 +131,8 @@ function cloneLipSync(lipSync: ActivityLipSyncPayload, includeAudio = true): Act
   if (performance && includeAudio) {
     copy.performance = { ...performance, pitch: [...performance.pitch],
       energy: [...performance.energy], beats: [...performance.beats] };
+    if (performance.spread) copy.performance.spread = [...performance.spread];
+    if (performance.open) copy.performance.open = [...performance.open];
   }
   return copy;
 }
