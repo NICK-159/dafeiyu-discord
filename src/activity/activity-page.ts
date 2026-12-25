@@ -384,6 +384,7 @@ ${playerStyle}
       phrases: null,
       phraseSource: null,
       plan: [],
+      chorus: [],
       held: null,
       joy: { recent: [], until: -1e9 },
       sceneOff: false,
@@ -677,6 +678,7 @@ ${playerStyle}
       stageState.phraseSource = ls;
       stageState.phrases = ls && ls.vocal === true && Array.isArray(ls.values) ? buildPhrases(ls.values, ls.frameMs) : null;
       stageState.plan = stageState.phrases ? planScenes(ls, stageState.phrases) : [];
+      stageState.chorus = stageState.phrases ? chorusSections(ls, stageState.phrases) : [];
     }
 
     function computeBlinkValue(nowMs) {
@@ -907,12 +909,11 @@ ${playerStyle}
                 write(p.Id, cur + w * free(p.Id) * (value - cur));
               }
             }
-            // 以臉部高度為縮放中心，推近時頭不會頂出畫面
-            const zoom = stageState.look.zoom, bow = bowWeight(bowing);
+            const zoom = cameraZoom(), bow = bowWeight(bowing);
             const stageHeight = window.innerHeight - (stageState.songHeight || 0);
-            const focusY = stageHeight * 0.32;
+            // 以畫面上緣為縮放中心：頭頂原本在畫面內，推多近都不會頂出去
             model.scale.set(baseModelScale * zoom * (1 + bow * 0.02 + Math.max(0, -(offset?.posZ ?? 0)) * 0.019));
-            model.position.set(baseModelX, focusY + (baseModelY - focusY) * zoom + bow * stageHeight * 0.025);
+            model.position.set(baseModelX, baseModelY * zoom + bow * stageHeight * 0.025);
           };
         }
 
@@ -932,6 +933,12 @@ ${playerStyle}
         els.modePill.textContent = "語音舞台（Live2D 降級）";
         els.fallbackHint.textContent = "Live2D 未就緒，已自動切換為動態語音舞台";
       }
+    }
+
+    // 全身模式要看得到整個人，推拉幅度打六折
+    function cameraZoom() {
+      const zoom = stageState.look.zoom;
+      return stageState.viewMode === "full" ? 1 + (zoom - 1) * 0.6 : zoom;
     }
 
     function animationLoop(nowMs) {
@@ -966,7 +973,7 @@ ${playerStyle}
       const reducedQuery = window.matchMedia?.("(prefers-reduced-motion: reduce)");
       const HOME_TONE = [56, 189, 248];
       const RES = 0.6, CAP = 36, HEARTS = 12;
-      let tone = HOME_TONE, goal = HOME_TONE, painted = "", glow, beam, song = "";
+      let tone = HOME_TONE, goal = HOME_TONE, painted = "", beam, dot, note, song = "";
       let particles = [], carry = 0, last = 0, curtain = null, dirty = false, zoomed = false;
       const hearts = [], sent = [];
 
@@ -976,20 +983,15 @@ ${playerStyle}
         paint(c.getContext("2d"));
         return c;
       };
-      const dot = ctx && sprite(32, 32, g => {
-        const fill = g.createRadialGradient(16, 16, 0, 16, 16, 16);
-        fill.addColorStop(0, "rgba(255,255,255,0.95)");
-        fill.addColorStop(0.35, "rgba(200,235,255,0.5)");
-        fill.addColorStop(1, "rgba(200,235,255,0)");
+      // 舞台中央的柔光固定用藍色：它鋪滿整個畫面，跟著封面換色就成了整個舞台染色
+      const glow = ctx && sprite(128, 128, g => {
+        const color = a => "rgba(60,190,250," + a + ")";
+        const fill = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+        fill.addColorStop(0, color(1));
+        fill.addColorStop(0.55, color(0.38));
+        fill.addColorStop(1, color(0));
         g.fillStyle = fill;
-        g.fillRect(0, 0, 32, 32);
-      });
-      const note = ctx && sprite(32, 32, g => {
-        g.fillStyle = "#dff6ff";
-        g.font = "26px serif";
-        g.textAlign = "center";
-        g.textBaseline = "middle";
-        g.fillText("♪", 16, 17);
+        g.fillRect(0, 0, 128, 128);
       });
 
       // 顏色過渡中分級重畫，不必每幀重建漸層
@@ -998,13 +1000,22 @@ ${playerStyle}
         if (rgb === painted) return;
         painted = rgb;
         const color = a => "rgba(" + rgb + "," + a + ")";
-        glow = sprite(128, 128, g => {
-          const fill = g.createRadialGradient(64, 64, 0, 64, 64, 64);
-          fill.addColorStop(0, color(1));
-          fill.addColorStop(0.55, color(0.38));
-          fill.addColorStop(1, color(0));
+        // 光點偏白一些才看得出是亮的
+        const pale = tone.map(v => Math.round(v + (255 - v) * 0.55)).join(",");
+        dot = sprite(32, 32, g => {
+          const fill = g.createRadialGradient(16, 16, 0, 16, 16, 16);
+          fill.addColorStop(0, "rgba(255,255,255,0.95)");
+          fill.addColorStop(0.35, "rgba(" + pale + ",0.6)");
+          fill.addColorStop(1, "rgba(" + pale + ",0)");
           g.fillStyle = fill;
-          g.fillRect(0, 0, 128, 128);
+          g.fillRect(0, 0, 32, 32);
+        });
+        note = sprite(32, 32, g => {
+          g.fillStyle = "rgb(" + pale + ")";
+          g.font = "26px serif";
+          g.textAlign = "center";
+          g.textBaseline = "middle";
+          g.fillText("♪", 16, 17);
         });
         beam = sprite(128, 256, g => {
           const fill = g.createLinearGradient(0, 0, 0, 256);
@@ -1117,7 +1128,9 @@ ${playerStyle}
         const size = Math.max(w, height) * 1.25;
         ctx.drawImage(glow, w / 2 - size / 2, height * 0.45 - size / 2, size, size);
         if (look.spot > 0) {
-          ctx.globalAlpha = look.spot * 0.55 + look.pulse * look.spot * 0.12;
+          // 加亮疊在深藍底上會讓紅變桃紫、黃變灰綠，光束改用一般混色才留得住色相
+          ctx.globalCompositeOperation = "source-over";
+          ctx.globalAlpha = look.spot * 0.62 + look.pulse * look.spot * 0.12;
           for (const side of [-1, 1]) {
             ctx.save();
             ctx.translate(w * (0.5 + side * 0.34), -height * 0.06);
@@ -1125,6 +1138,7 @@ ${playerStyle}
             ctx.drawImage(beam, -height * 0.26, 0, height * 0.52, height * 1.1);
             ctx.restore();
           }
+          ctx.globalCompositeOperation = "lighter";
         }
         const room = particleBudget(carry, look.rate, dt, particles.length, CAP);
         carry = room.carry;
@@ -1158,14 +1172,16 @@ ${playerStyle}
         const cue = singing && stageState.phrases
           ? sampleCue(stageState.lipSync, stageState.phrases, now - stageState.lipSyncLocalStart) : null;
         const reduced = Boolean(reducedQuery?.matches);
-        const look = stageState.look = easeStage(stageState.look, stageTarget(cue, singing, reduced), dt, singing);
+        const age = cue ? chorusAge(stageState.chorus, now - stageState.lipSyncLocalStart) : null;
+        const look = stageState.look = easeStage(stageState.look, stageTarget(cue, singing, reduced, age), dt, singing);
         if (reduced || document.hidden) particles = [];
         const height = window.innerHeight - (stageState.songHeight || 0);
         // 麥克風架跟著同一個中心縮放，推近時才不會和嘴巴錯開
-        if (micLayer && (look.zoom !== 1 || zoomed)) {
-          zoomed = look.zoom !== 1;
-          micLayer.style.transformOrigin = "50% " + height * 0.32 + "px";
-          micLayer.style.transform = zoomed ? "scale(" + look.zoom + ")" : "";
+        const zoom = cameraZoom();
+        if (micLayer && (zoom !== 1 || zoomed)) {
+          zoomed = zoom !== 1;
+          micLayer.style.transformOrigin = "50% 0";
+          micLayer.style.transform = zoomed ? "scale(" + zoom + ")" : "";
         }
         tone = tone.map((v, i) => v + (goal[i] - v) * Math.min(1, dt * 1.2));
         if (ctx && (look.wash > 0 || dirty || particles.length)) draw(now, dt, look, height);

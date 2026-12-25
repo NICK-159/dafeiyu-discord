@@ -10,7 +10,7 @@ import { previewScript } from "../src/activity/model-preview.js";
 import { renderActivityHtml } from "../src/activity/activity-page.js";
 import { buildPhrases, demoSong, type CueSource } from "../src/live2d/performance.js";
 import {
-  heldSample, joyCheer, planScenes, sceneAt, stepHeld, type HeldPose, type SceneClips, type SceneSlot,
+  chorusAge, chorusSections, heldSample, joyCheer, planScenes, sceneAt, stepHeld, type HeldPose, type SceneClips, type SceneSlot,
 } from "../src/live2d/scenes.js";
 
 const plan = (song: CueSource) => planScenes(song, buildPhrases(song.values, song.frameMs));
@@ -28,34 +28,55 @@ function track(parts: [number, number, boolean][], beats = true): CueSource {
     performance: { frameMs: 50, pitch: [], pitchLow: 0, pitchHigh: 0, energyMs: 500, energy, beats: marks } };
 }
 
-test("副歌在拍點抬起、結束或間奏前收回；長間奏拿道具並在下一句前放下", () => {
-  const song = track([[20, 0.3, true], [20, 0.95, true], [20, 0.3, false], [20, 0.95, true], [10, 0.3, true]]);
+const choruses = (song: CueSource) => plan(song).filter(s => s.slot === "chorus");
+const seconds = (list: { start: number; end: number }[]) => list.reduce((sum, s) => sum + s.end - s.start, 0);
+
+test("副歌剛進來時在拍點抬起、十幾秒內放下；長間奏拿道具並在下一句前放下", () => {
+  const song = track([[60, 0.6, true], [30, 0.95, true], [20, 0.3, false], [30, 0.95, true], [60, 0.6, true]]);
   const scenes = plan(song);
   assert.deepEqual(scenes.map(s => s.slot), ["chorus", "interlude", "chorus"]);
   const [first, gap, last] = scenes as [typeof scenes[0], typeof scenes[0], typeof scenes[0]];
-  assert.ok(first.start >= 20000 && first.start <= 22000 && first.start % 500 === 0, "拍點上進入 " + first.start);
-  assert.ok(first.end <= 40500 && first.end % 500 === 0, "間奏前收回 " + first.end);
+  for (const [scene, entry] of [[first, 60000], [last, 110000]] as const) {
+    assert.ok(scene.start >= entry - 1000 && scene.start <= entry + 1500 && scene.start % 500 === 0, "轉折處進入 " + scene.start);
+    assert.ok(scene.end - scene.start >= 8000 && scene.end - scene.start <= 16000 && scene.end % 500 === 0);
+  }
   assert.ok(gap.start >= first.end + 1000, "出場做完才拿道具");
-  assert.ok(gap.end <= 60000 - 1600 && gap.end > 55000, "下一句前收回 " + gap.end);
-  assert.ok(last.start >= 60000 && last.end <= 81500);
+  assert.ok(gap.end <= 110000 - 1600 && gap.end > 105000, "下一句前收回 " + gap.end);
   assert.equal(sceneAt(scenes, first.start), "chorus");
   assert.equal(sceneAt(scenes, first.end), null);
   assert.equal(sceneAt(scenes, 10000), null);
 });
 
-test("遲滯與次數限制：門檻邊抖動不反覆、整首很滿也不會每幾秒切換", () => {
-  const flicker = track([[30, 0.3, true], ...Array.from({ length: 40 }, (_, i): [number, number, boolean] => [1, i % 2 ? 0.9 : 0.8, true]), [20, 0.3, true]]);
-  assert.equal(plan(flicker).length, 1, "在進出門檻之間浮動只算一段");
+test("能量整首偏高的歌只取相對高點：有次數、長度、間隔與總佔比上限", () => {
+  // 主歌 0.9、副歌 0.98，固定門檻會把整首都當副歌
+  const loud = track(Array.from({ length: 16 }, (_, i): [number, number, boolean] => [20, i % 2 ? 0.98 : 0.9, true]));
+  const picked = choruses(loud);
+  assert.ok(picked.length >= 2 && picked.length <= 4, "次數 " + picked.length);
+  assert.ok(seconds(picked) <= 320000 * 0.2, "佔比 " + seconds(picked));
+  picked.forEach((s, i) => {
+    assert.ok(s.end - s.start >= 7000 && s.end - s.start <= 16000);
+    assert.equal(Math.floor(s.start / 20000) % 2, 1, "只在較高的段落 " + s.start);
+    if (i) assert.ok(s.start - picked[i - 1]!.end >= 8000);
+  });
+  // 名額有限時給轉折最大的那幾段
+  const ranked = track([[60, 0.5, true], [20, 0.8, true], [60, 0.5, true], [20, 0.99, true], [40, 0.5, true]]);
+  assert.ok(choruses(ranked).some(s => s.start >= 139000 && s.start <= 142000));
+  assert.deepEqual(plan(track([[400, 0.95, true]])), [], "沒有起伏就不硬挑");
   const blips = track([[30, 0.3, true], [2, 0.95, true], [30, 0.3, true], [3, 0.95, true], [30, 0.3, true]]);
   assert.deepEqual(plan(blips), [], "太短的高能量不抬手");
-  for (const song of [track([[400, 0.95, true]]), track(Array.from({ length: 12 }, (_, i): [number, number, boolean] => [20, i % 2 ? 0.95 : 0.3, true]))]) {
-    const scenes = plan(song);
-    assert.ok(scenes.length >= 2 && scenes.length <= 4, "次數 " + scenes.length);
-    scenes.forEach((s, i) => {
-      assert.ok(s.end - s.start >= 6000 && s.end - s.start <= 30000);
-      if (i) assert.ok(s.start - scenes[i - 1]!.end >= 8000);
-    });
-  }
+});
+
+test("副歌段落：能量下降或遇到間奏就結束，間奏裡爬升的能量在開唱時仍算進副歌", () => {
+  const sections = (song: CueSource) => chorusSections(song, buildPhrases(song.values, song.frameMs));
+  const [one, ...rest] = sections(track([[30, 0.4, true], [40, 0.95, true], [20, 0.4, true]]));
+  assert.equal(rest.length, 0);
+  assert.ok(Math.abs(one!.start - 30000) <= 1500 && Math.abs(one!.end - 70000) <= 1500, JSON.stringify(one));
+  assert.equal(chorusAge([one!], one!.start + 500), 500);
+  assert.equal(chorusAge([one!], one!.end), null);
+  const climbed = sections(track([[30, 0.4, true], [15, 0.95, false], [30, 0.95, true]]));
+  assert.equal(climbed.length, 1);
+  assert.ok(climbed[0]!.start >= 44000 && climbed[0]!.start <= 46000, String(climbed[0]!.start));
+  assert.deepEqual(sections({ ...track([[30, 0.9, true]]), performance: undefined }), []);
 });
 
 test("沒有拍點或表演譜時只做間奏道具；沒有人聲什麼都不做", () => {
@@ -66,9 +87,11 @@ test("沒有拍點或表演譜時只做間奏道具；沒有人聲什麼都不�
   assert.deepEqual(planScenes(bare, []), []);
 });
 
-test("合成示範在各種速度都看得到兩次舉手和一次道具", () => {
+test("合成示範在各種速度都看得到一次舉手、一次道具和兩次副歌", () => {
   for (const bpm of [80, 100, 128, 170]) {
-    assert.deepEqual(plan(demoSong(bpm)).map(s => s.slot), ["chorus", "interlude", "chorus"], bpm + " BPM");
+    const song = demoSong(bpm), slots = plan(song).map(s => s.slot);
+    assert.deepEqual(slots.sort(), ["chorus", "interlude"], bpm + " BPM");
+    assert.equal(chorusSections(song, buildPhrases(song.values, song.frameMs)).length, 2, bpm + " BPM");
   }
 });
 
@@ -133,10 +156,11 @@ test("數秒內多次應援才開心，幾秒後結束且不能靠狂點延長",
 });
 
 test("編排函式嵌入頁面後可獨立執行，正式頁與預覽頁腳本都能解析", () => {
-  const api = runInNewContext(avatarScript() + "; ({buildPhrases, planScenes, sceneAt, stepHeld, heldSample, joyCheer})");
+  const api = runInNewContext(avatarScript() + "; ({buildPhrases, chorusSections, chorusAge, planScenes, sceneAt, stepHeld, heldSample, joyCheer})");
   const song = demoSong();
   const remote = api.planScenes(song, api.buildPhrases(song.values, song.frameMs));
   assert.deepEqual(JSON.parse(JSON.stringify(remote)), plan(song));
+  assert.ok(api.chorusAge(api.chorusSections(song, api.buildPhrases(song.values, song.frameMs)), 30000) !== undefined);
   assert.equal(api.stepHeld(null, "chorus", 0, clips, false).slot, "chorus");
   assert.doesNotThrow(() => new Function(previewScript));
   const options = { clientId: "1", fadeMs: 4000, hasLive2dVendor: true } as unknown as Parameters<typeof renderActivityHtml>[0];

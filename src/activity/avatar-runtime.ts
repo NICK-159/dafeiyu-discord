@@ -1,7 +1,7 @@
 import { computeGesturePose, mixPose, cheerPose, bowWeight, bowPose } from "../live2d/behavior.js";
 import { buildPhrases, sampleCue, stageTarget, easeStage, particleBudget, coverTone, allowCheer, curtainDue } from "../live2d/performance.js";
 import { bindRig, applyPose } from "../live2d/profile.js";
-import { planScenes, sceneAt, stepHeld, heldSample, joyCheer } from "../live2d/scenes.js";
+import { chorusSections, chorusAge, planScenes, sceneAt, stepHeld, heldSample, joyCheer } from "../live2d/scenes.js";
 import type { ActivityGestureEvent, ActivityLipSyncPayload } from "./stage-hub.js";
 
 /** 只採樣 motion3 的參數曲線。支援直線、非等速貝茲、階梯及反階梯。 */
@@ -67,6 +67,6 @@ export function syncTimeline(state: Timeline, gesture: ActivityGestureEvent | nu
 export function avatarScript() {
   return "const __name = fn => fn;\n" + [bindRig, applyPose, computeGesturePose, mixPose, sampleCurve, syncTimeline, buildPhrases, sampleCue,
     cheerPose, bowWeight, bowPose, stageTarget, easeStage, particleBudget, coverTone, allowCheer, curtainDue,
-    planScenes, sceneAt, stepHeld, heldSample, joyCheer]
+    chorusSections, chorusAge,    planScenes, sceneAt, stepHeld, heldSample, joyCheer]
     .map(fn => "const " + fn.name + " = " + fn.toString() + ";").join("\n");
 }

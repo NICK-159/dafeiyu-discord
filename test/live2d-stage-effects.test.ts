@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { avatarScript } from "../src/activity/avatar-runtime.js";
+import { chorusAge, chorusSections } from "../src/live2d/scenes.js";
 import { bowPose, bowWeight, cheerPose, mixPose } from "../src/live2d/behavior.js";
 import {
   allowCheer, buildPhrases, coverTone, curtainDue, demoSong, easeStage, particleBudget, sampleCue, stageTarget,
@@ -10,6 +11,7 @@ import {
 
 const song = demoSong();
 const phrases = buildPhrases(song.values, song.frameMs);
+const sections = chorusSections(song, phrases);
 const NEUTRAL: StageLook = { zoom: 1, wash: 0, pulse: 0, spot: 0, rate: 0 };
 const KEYS = Object.keys(NEUTRAL) as (keyof StageLook)[];
 
@@ -17,7 +19,8 @@ const KEYS = Object.keys(NEUTRAL) as (keyof StageLook)[];
 function play(reduced: boolean, visit: (ms: number, look: StageLook, last: StageLook) => void) {
   let look = NEUTRAL;
   for (let ms = 0; ms < song.durationMs; ms += 1000 / 60) {
-    const next = easeStage(look, stageTarget(sampleCue(song, phrases, ms), true, reduced), 1 / 60, true);
+    const goal = stageTarget(sampleCue(song, phrases, ms), true, reduced, chorusAge(sections, ms));
+    const next = easeStage(look, goal, 1 / 60, true);
     visit(ms, next, look);
     look = next;
   }
@@ -25,11 +28,12 @@ function play(reduced: boolean, visit: (ms: number, look: StageLook, last: Stage
 }
 
 test("舞台效果有限、有上限、相鄰幀平滑，副歌才推近", () => {
-  const limit: StageLook = { zoom: 1.08, wash: 1, pulse: 1, spot: 1, rate: 10 };
-  const step: StageLook = { zoom: 0.002, wash: 0.02, pulse: 0.2, spot: 0.03, rate: 0.3 };
+  const limit: StageLook = { zoom: 1.14, wash: 1, pulse: 1, spot: 1, rate: 10 };
+  const step: StageLook = { zoom: 0.004, wash: 0.02, pulse: 0.2, spot: 0.03, rate: 0.3 };
   let verseZoom = 1, chorusZoom = 1, interludeRate = 0;
   play(false, (ms, look, last) => {
     for (const key of KEYS) {
+      // 間奏時鏡頭會退到原位以內
       assert.ok(Number.isFinite(look[key]) && look[key] >= 0 && look[key] <= limit[key], key + " " + look[key]);
       assert.ok(Math.abs(look[key] - last[key]) <= step[key], key + " 在 " + ms + " ms 跳動");
     }
@@ -40,8 +44,22 @@ test("舞台效果有限、有上限、相鄰幀平滑，副歌才推近", () =>
     if (ms > inter + 4000 && ms < inter + 4500) interludeRate = Math.max(interludeRate, look.rate);
   });
   assert.ok(verseZoom < 1.01, "主歌不推近 " + verseZoom);
-  assert.ok(chorusZoom > 1.04, "副歌推近 " + chorusZoom);
+  assert.ok(chorusZoom > 1.1, "副歌推近 " + chorusZoom);
   assert.ok(interludeRate < 0.2, "間奏沒有粒子 " + interludeRate);
+});
+
+test("鏡頭：進副歌推最近後回穩、長音再近、間奏拉回，且不隨拍起伏", () => {
+  const cue = { ...sampleCue(song, phrases, 20000), sustain: 0, phraseIn: 0, phraseOut: 0 };
+  const zoom = (age: number | null, over = {}) => stageTarget({ ...cue, ...over }, true, false, age).zoom;
+  assert.ok(zoom(0) >= 1.12 && zoom(0) <= 1.14);
+  assert.ok(zoom(12000) >= 1.09 && zoom(12000) < zoom(3000) && zoom(3000) < zoom(0));
+  assert.ok(zoom(12000, { sustain: 1 }) > zoom(12000) + 0.015);
+  assert.ok(zoom(0, { sustain: 1 }) <= 1.14);
+  assert.equal(zoom(null), 1);
+  assert.equal(zoom(null, { phraseIn: 4000, phraseOut: 4000 }), 0.97);
+  assert.equal(zoom(5000, { energy: 0.2 }), zoom(5000), "只看段落，不跟能量抖");
+  assert.equal(zoom(5000, { beat: { phase: 0.18, index: 2, period: 500, strength: 1, half: 0 } }), zoom(5000, { beat: null }));
+  assert.equal(stageTarget(cue, true, true, 0).zoom, 1);
 });
 
 test("減少動態時只留色調；停止唱歌 1 秒內回到原狀", () => {
@@ -77,6 +95,23 @@ test("封面取主色並固定明度，灰階回傳 null", () => {
   assert.ok(coverTone(mixed)![1] > 180, "黑底上的彩色仍取得到");
   assert.equal(coverTone(fill(128, 128, 128)), null);
   assert.equal(coverTone([]), null);
+  for (const gray of [fill(8, 7, 10), fill(246, 245, 248), fill(0, 0, 0), fill(255, 255, 255)]) assert.equal(coverTone(gray), null);
+  const dim = coverTone(fill(30, 6, 10))!, pale = coverTone(fill(250, 225, 232))!;
+  assert.ok(dim[0] > 180 && pale[0] > 180 && dim[1] < 120, "暗色與粉淡封面仍取得色相 " + dim + " " + pale);
+});
+
+test("各種封面色的燈光都落在安全範圍", () => {
+  const luma = (c: number[]) => 0.2126 * c[0]! + 0.7152 * c[1]! + 0.0722 * c[2]!;
+  const tones = [[56, 189, 248]];
+  for (let hue = 0; hue < 360; hue += 15) {
+    const channel = (n: number) => Math.round(127 + 120 * Math.cos((hue - n) * Math.PI / 180));
+    const pixels = Array.from({ length: 256 }, () => [channel(0), channel(120), channel(240), 255]).flat();
+    tones.push(coverTone(pixels)!);
+  }
+  for (const tone of tones) {
+    assert.ok(luma(tone) >= 70 && luma(tone) <= 225, "燈光亮度 " + tone);
+    assert.ok(Math.max(...tone) - Math.min(...tone) >= 120, "不灰 " + tone);
+  }
 });
 
 test("謝幕只在時間軸走到底時觸發", () => {
@@ -116,7 +151,7 @@ test("應援與謝幕的姿態疊加平滑、不動嘴型", () => {
 test("舞台效果函式嵌入頁面後可獨立執行", () => {
   const api = runInNewContext(avatarScript() + "; ({stageTarget, easeStage, cheerPose, bowPose, coverTone, sampleCue})");
   const cue = api.sampleCue(song, phrases, 20000);
-  assert.ok(api.easeStage(NEUTRAL, api.stageTarget(cue, true, false), 0.1, true).zoom > 1);
+  assert.ok(api.easeStage(NEUTRAL, api.stageTarget(cue, true, false, 0), 0.1, true).zoom > 1);
   const pose = mixPose({ time: 1, state: "idle", blink: 1, side: 1, mouth: 0 });
   assert.ok(api.bowPose(pose, 0.9).headPitch < -0.5 && api.cheerPose(pose, 0, 0, -1, 0.4).headYaw < pose.headYaw);
 });

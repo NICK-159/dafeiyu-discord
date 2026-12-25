@@ -23,6 +23,7 @@ export const previewScript = `
         '<label><input type="checkbox" class="effects" checked>舞台效果</label>' +
         '<label><input type="checkbox" class="scenes" checked>編排</label>' +
         '<label><input type="checkbox" class="vowels" checked>母音嘴型</label></div>' +
+        '<label>燈光色<select class="tint" aria-label="燈光色"></select></label>' +
         '<div class="info" hidden></div>' +
         '<label>設定片段<textarea aria-label="設定片段" readonly rows="5"></textarea></label>' +
         '<small></small>';
@@ -329,6 +330,19 @@ export const previewScript = `
         if (stageState.fxOff) { stageState.cheer = null; stageState.bowAt = 0; }
       };
       effects.onchange = scenes.onchange = applyEffects;
+      // 本機的歌沒有封面，用純色圖走和點歌封面相同的取色流程
+      const tint = panel.querySelector(".tint");
+      for (const [name, color] of [["預設藍", ""], ["紅", "#d0142c"], ["綠", "#17b84a"], ["紫", "#7a22c9"],
+        ["黃", "#f4d313"], ["近黑", "#08070a"], ["近白", "#f6f5f8"]]) tint.add(new Option(name, color));
+      tint.onchange = () => {
+        const swatch = document.createElement("canvas");
+        swatch.width = swatch.height = 16;
+        const paint = swatch.getContext("2d");
+        paint.fillStyle = tint.value;
+        paint.fillRect(0, 0, 16, 16);
+        stageEffects.setTone({ videoId: "preview" + tint.value,
+          cover: tint.value ? swatch.toDataURL("image/jpeg").split(",")[1] : undefined });
+      };
       const vowels = panel.querySelector(".vowels");
       vowels.onchange = () => { stageState.vowelOff = !vowels.checked; };
       legacy.onchange = () => {

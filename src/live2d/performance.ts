@@ -194,7 +194,8 @@ export function sampleCue(lipSync: CueSource, phrases: number[], elapsedMs: numb
 export interface StageLook { zoom: number; wash: number; pulse: number; spot: number; rate: number; }
 
 /** 此刻舞台該有的樣子。沒有唱歌或沒有表演提示時，只留不需要拍點的部分。 */
-export function stageTarget(cue: SingingCue | null, singing: boolean, reduced: boolean): StageLook {
+export function stageTarget(cue: SingingCue | null, singing: boolean, reduced: boolean,
+  chorusAge: number | null = null): StageLook {
   const look = { zoom: 1, wash: 0, pulse: 0, spot: 0, rate: 0 };
   if (!singing) return look;
   look.wash = 0.4;
@@ -206,7 +207,11 @@ export function stageTarget(cue: SingingCue | null, singing: boolean, reduced: b
   if (reduced) return look;
   // 實際歌曲的段落能量多半偏高，門檻放在上段才分得出副歌
   const chorus = ease((energy - 0.75) / 0.18) * (1 - gap);
-  look.zoom = 1 + 0.06 * chorus + 0.02 * Math.min(1, Math.max(0, cue.sustain));
+  // 鏡頭只認副歌段落，跟著能量高低推拉的話，偏滿的歌會整首都貼著臉。進副歌推最近，之後緩緩回穩
+  const push = chorusAge === null ? 0 : 0.095 + 0.03 * (1 - ease(chorusAge / 10000));
+  const near = Math.min(1.14, 1 + push + 0.02 * Math.min(1, Math.max(0, cue.sustain)));
+  // 間奏退得比原位遠一點，下一段推近才有落差
+  look.zoom = near + (0.97 - near) * gap;
   look.spot = chorus;
   const singingNow = cue.inPhrase || cue.phraseIn < 500;
   look.rate = cue.rest ? 0 : (singingNow ? 0.5 : 0) + 9 * chorus;
@@ -233,7 +238,8 @@ export function easeStage(now: StageLook, goal: StageLook, dt: number, singing: 
     return Math.abs(next - to) < 0.0005 ? to : next;
   };
   return {
-    zoom: move(now.zoom, goal.zoom, singing ? 1.4 : 0.17),
+    // 推近要快才有衝勁，退回慢一點才不暈
+    zoom: move(now.zoom, goal.zoom, !singing ? 0.17 : goal.zoom > now.zoom ? 0.8 : 1.5),
     wash: move(now.wash, goal.wash, singing ? 1.2 : 0.17),
     pulse: move(now.pulse, goal.pulse, 0.04),
     spot: move(now.spot, goal.spot, singing ? 1 : 0.17),
@@ -248,27 +254,32 @@ export function particleBudget(carry: number, rate: number, dt: number, alive: n
   return { spawn, carry: total - Math.floor(total) };
 }
 
-/** 從縮圖的 RGBA 像素取主色調，調成適合當燈光的明度。太灰或太暗時回傳 null。 */
+/** 從縮圖的 RGBA 像素取主色相，調成固定鮮豔度的燈光色。完全沒有色彩傾向時回傳 null。 */
 export function coverTone(data: ArrayLike<number>): [number, number, number] | null {
   // 依色相分 12 桶，以飽和度加權，避免大片黑底或膚色平均成灰色
-  const weight = new Array(12).fill(0), x = new Array(12).fill(0), y = new Array(12).fill(0);
-  for (let i = 0; i + 3 < data.length; i += 4) {
-    const r = data[i]! / 255, g = data[i + 1]! / 255, b = data[i + 2]! / 255;
-    const max = Math.max(r, g, b), d = max - Math.min(r, g, b);
-    if (d < 0.15 || max < 0.2) continue;
-    const hue = ((max === r ? (g - b) / d : max === g ? (b - r) / d + 2 : (r - g) / d + 4) + 6) % 6;
-    const bin = Math.floor(hue * 2) % 12, w = d * d;
-    weight[bin] += w;
-    x[bin] += w * Math.cos(hue * Math.PI / 3);
-    y[bin] += w * Math.sin(hue * Math.PI / 3);
-  }
-  const best = weight.indexOf(Math.max(...weight));
-  if (!(weight[best] > data.length / 4 * 0.005)) return null;
-  const h = (Math.atan2(y[best], x[best]) / (Math.PI * 2) + 1) % 1;
+  const pick = (minChroma: number, minValue: number) => {
+    const weight = new Array(12).fill(0), x = new Array(12).fill(0), y = new Array(12).fill(0);
+    for (let i = 0; i + 3 < data.length; i += 4) {
+      const r = data[i]! / 255, g = data[i + 1]! / 255, b = data[i + 2]! / 255;
+      const max = Math.max(r, g, b), d = max - Math.min(r, g, b);
+      if (d < minChroma || max < minValue) continue;
+      const hue = ((max === r ? (g - b) / d : max === g ? (b - r) / d + 2 : (r - g) / d + 4) + 6) % 6;
+      const bin = Math.floor(hue * 2) % 12, w = d * d;
+      weight[bin] += w;
+      x[bin] += w * Math.cos(hue * Math.PI / 3);
+      y[bin] += w * Math.sin(hue * Math.PI / 3);
+    }
+    const best = weight.indexOf(Math.max(...weight));
+    return weight[best] > data.length / 4 * minChroma * minChroma * 0.2
+      ? (Math.atan2(y[best], x[best]) / (Math.PI * 2) + 1) % 1 : null;
+  };
+  // 暗色或粉淡的封面沒有鮮色可取時，再放寬找一次色相
+  const h = pick(0.15, 0.2) ?? pick(0.06, 0.08);
+  if (h === null) return null;
   // 固定彩度與明度：任何封面都不會變成刺眼或髒掉的燈
   const channel = (n: number) => {
     const k = (n + h * 12) % 12;
-    return Math.round(255 * (0.6 - 0.26 * Math.max(-1, Math.min(k - 3, 9 - k, 1))));
+    return Math.round(255 * (0.58 - 0.34 * Math.max(-1, Math.min(k - 3, 9 - k, 1))));
   };
   return [channel(0), channel(8), channel(4)];
 }
