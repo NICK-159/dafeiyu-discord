@@ -99,6 +99,21 @@ class FakeVtsSocket implements VtsSocketLike {
   }
 }
 
+/** 輪詢到條件成立為止。固定睡幾十毫秒在 CPU 忙碌時不夠：讀寫 token 檔與計時器都會延後。 */
+async function until(condition: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!condition()) {
+    if (Date.now() > deadline) assert.fail(`一直沒等到：${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+/** 認證完成後的模型同步全在 microtask 內跑完，所以計時器看到已認證時，同步也已結束。 */
+async function startAndSync(vts: VtsAdapter): Promise<void> {
+  vts.start();
+  await until(() => vts.getStatus().authenticated, "VTS 認證");
+}
+
 test("computeMouthOpenFromPcm 靜音歸零、有聲音映射到 0～1", () => {
   const silent = Buffer.alloc(4800 * 4);
   assert.equal(computeMouthOpenFromPcm(silent), 0);
@@ -162,8 +177,7 @@ test("VtsAdapter 完成首次取 Token、重連免授權、PCM 嘴型驅動與�
       socketFactory: makeSocket,
       onLog: () => undefined,
     });
-    vts1.start();
-    await new Promise((r) => setTimeout(r, 30));
+    await startAndSync(vts1);
 
     assert.equal(vts1.getStatus().authenticated, true);
     assert.equal((await readFile(tokenPath, "utf8")).trim(), savedToken);
@@ -214,8 +228,7 @@ test("VtsAdapter 完成首次取 Token、重連免授權、PCM 嘴型驅動與�
       socketFactory: makeSocket,
       onLog: () => undefined,
     });
-    vts2.start();
-    await new Promise((r) => setTimeout(r, 30));
+    await startAndSync(vts2);
     assert.equal(vts2.getStatus().authenticated, true);
     assert.ok(!sockets[1]!.sent.some((m) => m.messageType === "AuthenticationTokenRequest"));
     vts2.close();
@@ -403,8 +416,7 @@ test("VtsAdapter 30 FPS 虛擬鏡頭迴圈輸出完整追蹤軸，且白名單�
       socketFactory: makeSocket,
       onLog: () => undefined,
     });
-    vts.start();
-    await new Promise((r) => setTimeout(r, 60));
+    await startAndSync(vts);
 
     // 白名單模式仍應將 6 種內建肢體動作、reset 與目前表情納入系統提示詞
     const prompt = vts.getPromptCapabilitySection();
@@ -422,7 +434,11 @@ test("VtsAdapter 30 FPS 虛擬鏡頭迴圈輸出完整追蹤軸，且白名單�
     assert.ok(!stableSection.includes("目前表情"));
     assert.equal(stableSection, prompt.replace(/\n- 目前表情：預設$/, ""));
     assert.equal(vts.getPromptStateSection(), "## Live2D 目前狀態\n- 目前表情：臉紅");
-    await new Promise((r) => setTimeout(r, 90));
+    await until(
+      () => sockets[0]!.sent.some((m) => m.messageType === "InjectParameterDataRequest"
+        && JSON.stringify(m.data).includes("FaceAngleX")),
+      "30 FPS 影格",
+    );
 
     const paramIds = new Set(
       sockets[0]!.sent
@@ -502,8 +518,7 @@ test("resetExpressions 會清除 VTS 重啟殘留的白名單表情，但不動�
       socketFactory: makeSocket,
       onLog: () => undefined,
     });
-    vts.start();
-    await new Promise((r) => setTimeout(r, 40));
+    await startAndSync(vts);
 
     // 連線完成時應自動清除 VTS 上前次異常殘留的白名單表情「脸红」，但保留非白名單配件「帽子」
     const deactivated = sockets[0]!.sent
@@ -585,8 +600,7 @@ test("VtsAdapter 自動同步表情與快捷鍵動作、支援繁簡對應、白
       onLog: () => undefined,
     });
     assert.equal(autoVts.getPromptCapabilitySection(), undefined, "未連線時不應注入提示詞");
-    autoVts.start();
-    await new Promise((r) => setTimeout(r, 40));
+    await startAndSync(autoVts);
 
     const promptSection = autoVts.getPromptCapabilitySection();
     assert.ok(promptSection);
@@ -603,7 +617,10 @@ test("VtsAdapter 自動同步表情與快捷鍵動作、支援繁簡對應、白
           m.data?.active === true,
       ),
     );
-    await new Promise((r) => setTimeout(r, 70));
+    await until(
+      () => sockets[0]!.sent.some((m) => m.messageType === "ExpressionActivationRequest" && m.data?.active === false),
+      "表情自動恢復",
+    );
     assert.ok(
       sockets[0]!.sent.some(
         (m) =>
@@ -641,8 +658,7 @@ test("VtsAdapter 自動同步表情與快捷鍵動作、支援繁簡對應、白
       socketFactory: makeSocket,
       onLog: () => undefined,
     });
-    wlVts.start();
-    await new Promise((r) => setTimeout(r, 40));
+    await startAndSync(wlVts);
     const wlSection = wlVts.getPromptCapabilitySection();
     assert.ok(wlSection);
     assert.match(wlSection, /可用表情與道具：害羞/);
@@ -668,8 +684,7 @@ test("VtsAdapter 自動同步表情與快捷鍵動作、支援繁簡對應、白
       socketFactory: makeSocket,
       onLog: () => undefined,
     });
-    mergeVts.start();
-    await new Promise((r) => setTimeout(r, 40));
+    await startAndSync(mergeVts);
     const mergedSection = mergeVts.getPromptCapabilitySection();
     assert.ok(mergedSection);
     assert.match(mergedSection, /可用表情與道具：害羞、reset/);
@@ -790,8 +805,7 @@ test("VtsAdapter 動態讀取 VTS InputParameterListRequest 上下限並以模�
       socketFactory: makeSocket,
       onLog: () => undefined,
     });
-    vts.start();
-    await new Promise((r) => setTimeout(r, 40));
+    await startAndSync(vts);
 
     // 1. 提示詞範例應完全從實際模型項目動態生成，不寫死特定模型名詞
     const section = vts.getPromptCapabilitySection();
@@ -803,7 +817,10 @@ test("VtsAdapter 動態讀取 VTS InputParameterListRequest 上下限並以模�
 
     // 2. 觸發大幅度搖頭並錄下送出的參數，驗證嚴格遵守 VTS 動態回報的上下限且不送未支援參數
     vts.triggerGesture("搖頭");
-    await new Promise((r) => setTimeout(r, 120));
+    await until(
+      () => sockets[0]!.sent.filter((m) => m.messageType === "InjectParameterDataRequest").length > 2,
+      "搖頭動作影格",
+    );
     const injectedAfterSync = sockets[0]!.sent
       .filter((m) => m.messageType === "InjectParameterDataRequest")
       .slice(2);
@@ -866,8 +883,7 @@ test("VTS 換模後以同一個打招呼行為解析新快捷鍵，禁用切換�
     beta: { 打招呼: "wave-beta" } } });
   assert.deepEqual(selectActions(lib, ["脸红", "nod", "亂填"]), ["點頭", "臉紅"]);
   assert.deepEqual(selectActions(lib, ["打招呼", "重設"]), ["reset"]);
-  vts.start();
-  for (let i = 0; i < 50 && !vts.getStatus().authenticated; i++) await new Promise(r => setTimeout(r, 10));
+  await startAndSync(vts);
   await vts.refreshCapabilities();
   assert.ok(await vts.perform("打招呼", lib, "臉紅"));
   assert.ok(socket!.sent.some(m => m.messageType === "ExpressionActivationRequest" && m.data?.active));
@@ -916,9 +932,7 @@ async function switchingVts(t: TestContext) {
     onLog() {},
   });
   t.after(async () => { vts.close(); await rm(dir, { recursive: true, force: true }); });
-  vts.start();
-  for (let i = 0; i < 50 && !vts.getStatus().authenticated; i++) await new Promise(r => setTimeout(r, 10));
-  assert.ok(vts.getStatus().authenticated);
+  await startAndSync(vts);
   return {
     vts, socket,
     delayNext(type: string) { delay = type; },

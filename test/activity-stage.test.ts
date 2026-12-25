@@ -367,7 +367,10 @@ test("ActivityStageHub 嚴格依 guildId 隔離不同語音房狀態、嘴型包
     assert.ok(silent.length > 0 && silent.every((v) => v === 0));
 
     // 自動恢復計時後表情歸零
-    await new Promise((r) => setTimeout(r, 70));
+    // 輪詢而非固定等待：機器忙碌時重設計時器會晚於固定的睡眠時間才跑
+    for (let i = 0; i < 1000 && hub.getSnapshot("guild-A").activeExpressions.length > 0; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
     assert.deepEqual(hub.getSnapshot("guild-A").activeExpressions, []);
 
     // B 房獨立更新與清除 A 房不影響 B 房

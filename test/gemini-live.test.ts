@@ -45,7 +45,8 @@ test("Gemini 串流只合併定稿，設定階段 1011 只重試一次，失敗�
       }
     });
   });
-  const open = () => createLiveSpeech("test", [], 3000, () => false, undefined, "ws://127.0.0.1:" + address.port);
+  // 這個逾時只防卡死，沒有案例靠它結束；3 秒在機器忙碌時連啟動 ffmpeg 轉檔都不夠
+  const open = () => createLiveSpeech("test", [], 15_000, () => false, undefined, "ws://127.0.0.1:" + address.port);
   const speech = open();
   speech.write(pcm);
   assert.equal(await speech.finish(pcm), "大肥魚、Jett はどこ？");

@@ -232,6 +232,7 @@ test("FishRvcTtsProvider 重用常駐 worker、依語系帶入 B 版音高並正
   const rvcCalls: Array<Record<string, unknown>> = [];
   let releaseHold: (() => void) | undefined;
   let holdFirstFish = false;
+  const heldStarted = Promise.withResolvers<void>();
 
   const makeProvider = (maxPending: number = 4): FishRvcTtsProvider =>
     new FishRvcTtsProvider({
@@ -252,6 +253,7 @@ test("FishRvcTtsProvider 重用常駐 worker、依語系帶入 B 版音高並正
               holdFirstFish = false;
               await new Promise<void>((resolve, reject) => {
                 releaseHold = resolve;
+                heldStarted.resolve();
                 signal?.addEventListener(
                   "abort",
                   () => reject(new DOMException("aborted", "AbortError")),
@@ -309,7 +311,7 @@ test("FishRvcTtsProvider 重用常駐 worker、依語系帶入 B 版音高並正
   const ac1 = new AbortController();
   const ac2 = new AbortController();
   const p1 = provider.synthesizeToPcm48k("第一句卡住中", { signal: ac1.signal });
-  await new Promise((r) => setTimeout(r, 15));
+  await heldStarted.promise;
   const p2 = provider.synthesizeToPcm48k("第二句排隊中", { signal: ac2.signal });
 
   // 超過 maxPending=2 時拒絕
@@ -334,6 +336,9 @@ test("VoiceChatPipeline 搭配 FishRvcTtsProvider 時，插話立即中止舊合
   let synthIdx = 0;
   const oldPcm = generateTestTonePcm(80, 0.2);
   const newPcm = generateTestTonePcm(140, 0.2);
+  // 插話必須等舊合成真的卡在 Fish Speech 裡才發生；固定等幾毫秒在 CPU 忙碌時會太早，
+  // 變成第二輪卡在沒人放行的合成上，整個測試檔就永遠不結束
+  const slowSynthStarted = Promise.withResolvers<void>();
 
   const provider = new FishRvcTtsProvider({
     config: SAMPLE_FISH_RVC_CONFIG,
@@ -350,6 +355,7 @@ test("VoiceChatPipeline 搭配 FishRvcTtsProvider 時，插話立即中止舊合
           if (synthIdx === 1) {
             await new Promise<void>((resolve, reject) => {
               releaseSlowSynth = resolve;
+              slowSynthStarted.resolve();
               signal?.addEventListener(
                 "abort",
                 () => reject(new DOMException("aborted", "AbortError")),
@@ -431,7 +437,7 @@ test("VoiceChatPipeline 搭配 FishRvcTtsProvider 時，插話立即中止舊合
   });
 
   const p1 = pipeline.handleSpeechSegment(makeSeg(100));
-  await new Promise((r) => setTimeout(r, 25));
+  await slowSynthStarted.promise;
 
   // 在第一輪 Fish Speech 合成中插話第二輪
   const p2 = pipeline.handleSpeechSegment(makeSeg(500));
