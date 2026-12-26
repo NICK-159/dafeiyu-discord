@@ -132,7 +132,7 @@ def _resume(job, pipeline, model):
         lead = sf.read(job / "lead.wav", dtype="float32")[0]
         backing = sf.read(job / "backing.wav", dtype="float32")[0]
         # 已被第二組主唱接管的段落不重複分軌
-        split_mask = detect_dual_conflict(primary, current, lead, backing, choir) & ~choice
+        split_mask = detect_dual_conflict(primary, current, lead, backing, choir) & ~(choice > 0)
         if split_mask.any():
             from scipy.ndimage import gaussian_filter1d
 
