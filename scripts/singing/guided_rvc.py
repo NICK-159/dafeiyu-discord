@@ -11,8 +11,9 @@ import torch
 
 from lead_pitch import analyze_pitch
 import duet_response as duet
+from backing_split import detect_dual_conflict, follow_stereo_pan, runs as split_runs, smooth_backing_f0, soften_backing
 from phrase_register import recover_short_dips
-from voice_range import pitch_bins
+from voice_range import pitch_bins, plan_register
 
 
 def _audio(path):
@@ -73,6 +74,22 @@ def _guide(job, pipeline, model, check_duet=False):
                  primary=primary, choir=choir)
         return None
     core[:] = recover_short_dips(core, primary, choir)
+    split_mask = detect_dual_conflict(primary, core, lead, backing, choir)
+    if split_mask.any():
+        # 雙聲部衝突段把和聲從主 RVC 輸入抽離，主 RVC 僅吃乾淨主唱與主唱音高。
+        from scipy.ndimage import gaussian_filter1d
+
+        w = gaussian_filter1d(split_mask.astype("f"), 3.0)
+        core[:] = np.where(split_mask & (primary > 0), primary, core)
+        src_audio = sf.read(path, dtype="float32", always_2d=True)[0]
+        lead_raw = sf.read(job / "lead.wav", dtype="float32", always_2d=True)[0]
+        for i in range(0, len(src_audio), 441000):
+            part = slice(i, min(i + 441000, len(src_audio)))
+            weight = np.interp(np.arange(part.start, part.stop) / 441, np.arange(n), w)
+            src_audio[part] += weight[:, None] * (lead_raw[part] - src_audio[part])
+        path = job / "split-lead.wav"
+        sf.write(path, src_audio, 44100, subtype="FLOAT")
+        np.save(job / "split-mask.npy", split_mask)
     return path, frames, f0
 
 
@@ -110,7 +127,101 @@ def _resume(job, pipeline, model):
     current[:] = recover_short_dips(pitch, primary, choir) if primary is not None else pitch
     if not np.isfinite(f0).all():
         raise ValueError("invalid second lead pitch")
+    split_mask = np.zeros(n, dtype=bool)
+    if primary is not None and (job / "lead.wav").is_file() and (job / "backing.wav").is_file():
+        lead = sf.read(job / "lead.wav", dtype="float32")[0]
+        backing = sf.read(job / "backing.wav", dtype="float32")[0]
+        # 已被第二組主唱接管的段落不重複分軌
+        split_mask = detect_dual_conflict(primary, current, lead, backing, choir) & ~choice
+        if split_mask.any():
+            from scipy.ndimage import gaussian_filter1d
+
+            w = gaussian_filter1d(split_mask.astype("f"), 3.0)
+            current[:] = np.where(split_mask & (primary > 0), primary, current)
+            src_audio = sf.read(path, dtype="float32", always_2d=True)[0]
+            lead_raw = sf.read(job / "lead.wav", dtype="float32", always_2d=True)[0]
+            for i in range(0, len(src_audio), 441000):
+                part = slice(i, min(i + 441000, len(src_audio)))
+                weight = np.interp(np.arange(part.start, part.stop) / 441, np.arange(n), w)
+                src_audio[part] += weight[:, None] * (lead_raw[part] - src_audio[part])
+            path = job / "split-lead.wav"
+            sf.write(path, src_audio, 44100, subtype="FLOAT")
+            np.save(job / "split-mask.npy", split_mask)
     return path, frames, f0
+
+
+def _render_split_backing(cfg, job, vc, model, split_mask, raise_low):
+    """僅針對雙聲部衝突區段將 backing.wav 獨立進 RVC、柔化並還原原左右聲道擺位。"""
+    import soxr
+    from scipy.ndimage import gaussian_filter1d
+
+    total_frames = int((job / "frames").read_text())
+    n48 = max(total_frames, base.RATE)
+    backing, sr_in = sf.read(job / "backing.wav", dtype="float32", always_2d=True)
+    extra = np.zeros((n48, 2), dtype="f")
+    w_mask = gaussian_filter1d(split_mask.astype("f"), 3.0)
+
+    for a, b in split_runs(split_mask):
+        pad_f = 50  # 前後各留 0.5 秒上下文避免切邊
+        sa = max(0, a - pad_f)
+        sb = min(len(split_mask), b + pad_f)
+        i0, i1 = sa * 441, min(len(backing), sb * 441)
+        if i1 - i0 < 4410:
+            continue
+        seg = backing[i0:i1]
+        seg_wav = job / f"split-back-{sa}.wav"
+        sf.write(seg_wav, seg, sr_in, subtype="FLOAT")
+
+        def back_pitch(audio, p_len, key, method):
+            f0 = model.infer_from_audio(audio.copy(), thred=.03)
+            if not np.isfinite(f0).all():
+                raise ValueError("invalid backing pitch")
+            pad = vc.pipeline.t_pad // vc.pipeline.window
+            end = len(f0) - pad if pad else len(f0)
+            core = smooth_backing_f0(f0[pad:end])
+            planned, _ = plan_register(core, raise_low)
+            core[:] = planned
+            f0[pad:end] = core
+            if pad:
+                mirrored = np.pad(core, pad, mode="reflect")
+                f0[:pad] = mirrored[:pad]
+                f0[end:] = mirrored[end:]
+            return pitch_bins(f0), f0
+
+        orig_get_f0 = vc.pipeline.get_f0
+        try:
+            vc.pipeline.get_f0 = back_pitch
+            _, (out_sr, samples) = vc.vc_single(0, str(seg_wav), 0, "rmvpe", cfg["rvcIndex"], 0.0, 3, 0.5, 0.5)
+        finally:
+            vc.pipeline.get_f0 = orig_get_f0
+        if samples is None or len(samples) == 0:
+            continue
+
+        o0 = int(round(sa * base.RATE / 100))
+        o1 = min(n48, int(round(sb * base.RATE / 100)))
+        seg_n48 = o1 - o0
+        if seg_n48 <= 0:
+            continue
+        y = soxr.resample(samples.astype("f") / 32768.0, out_sr, base.RATE)
+        if len(y) < seg_n48:
+            y = np.pad(y, (0, seg_n48 - len(y)))
+        y = y[:seg_n48]
+        ref48 = soxr.resample(seg, sr_in, base.RATE)
+        if len(ref48) < seg_n48:
+            ref48 = np.pad(ref48, ((0, seg_n48 - len(ref48)), (0, 0)))
+        ref48 = ref48[:seg_n48]
+
+        src_rms = base.rms(ref48.mean(1), 480)
+        ref_std = max(1e-7, float(np.std(ref48.mean(1))))
+        gate = gaussian_filter1d(np.clip((src_rms / (0.015 * ref_std) - 0.5) / 1.5, 0.0, 1.0), 1.5)
+        y *= np.interp(np.arange(seg_n48) / 480.0, np.arange(len(gate)), gate).astype("f")
+        y *= min(10.0, ref_std / max(1e-7, float(np.std(y))))
+        y = soften_backing(y, base.RATE)
+        stereo = follow_stereo_pan(y, ref48, base.RATE) * np.float32(0.62)
+
+        env = np.interp(np.arange(o0, o1) / 480.0, np.arange(len(w_mask)), w_mask).astype("f")
+        extra[o0:o1] += stereo * env[:, None]
+    return extra
 
 
 class GuidedVoice:
@@ -144,6 +255,8 @@ class GuidedVoice:
 
 
 def convert(cfg, job, vc, model, check_duet=False):
+    split_file = job / "split-mask.npy"
+    split_file.unlink(missing_ok=True)
     with torch.no_grad():
         if check_duet and (job / "duet-plan.npz").is_file():
             guide = _resume(job, vc.pipeline, model)
@@ -151,7 +264,15 @@ def convert(cfg, job, vc, model, check_duet=False):
             guide = _guide(job, vc.pipeline, model, check_duet)
     if guide is None:
         return
-    base.convert(cfg, job, GuidedVoice(vc, *guide, cfg.get("raiseLowPhrases", True)), model)
+    path, frames, f0 = guide
+    raise_low = cfg.get("raiseLowPhrases", True)
+    extra_backing = None
+    if split_file.is_file():
+        split_mask = np.load(split_file, allow_pickle=False)
+        if split_mask.any():
+            with torch.no_grad():
+                extra_backing = _render_split_backing(cfg, job, vc, model, split_mask, raise_low)
+    base.convert(cfg, job, GuidedVoice(vc, path, frames, f0, raise_low), model, extra_backing=extra_backing)
 
 
 def main():
