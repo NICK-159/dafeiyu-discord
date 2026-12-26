@@ -107,6 +107,12 @@ test("TTS_PROVIDER=gpt-sovits 設定解析：必要項、預設值、路徑解�
   assert.equal(gsv.device, "cuda");
   assert.equal(gsv.seed, 42);
   assert.equal(gsv.speed, 1);
+  assert.equal(gsv.topK, 15);
+  assert.equal(gsv.topP, 1);
+  assert.equal(gsv.temperature, 1);
+  assert.equal(gsv.repetitionPenalty, 1.35);
+  assert.equal(gsv.clarityEq, 0);
+  assert.equal(gsv.clarityEqProfile, "v1");
   assert.equal(gsv.targetRms, 0.1);
   assert.equal(gsv.maxPending, 6);
   assert.equal(gsv.startupTimeoutMs, 120000);
@@ -121,6 +127,12 @@ test("TTS_PROVIDER=gpt-sovits 設定解析：必要項、預設值、路徑解�
     TTS_GSV_DEVICE: "cpu",
     TTS_GSV_SEED: "7",
     TTS_GSV_SPEED: "1.15",
+    TTS_GSV_TOP_K: "8",
+    TTS_GSV_TOP_P: "0.8",
+    TTS_GSV_TEMPERATURE: "0.7",
+    TTS_GSV_REPETITION_PENALTY: "1.2",
+    TTS_GSV_CLARITY_EQ: "0.75",
+    TTS_GSV_CLARITY_EQ_PROFILE: "claude",
     TTS_GSV_TARGET_RMS: "0",
     TTS_GSV_MAX_PENDING: "3",
     TTS_GSV_STARTUP_TIMEOUT_MS: "200000",
@@ -141,6 +153,12 @@ test("TTS_PROVIDER=gpt-sovits 設定解析：必要項、預設值、路徑解�
       device: "cpu",
       seed: 7,
       speed: 1.15,
+      topK: 8,
+      topP: 0.8,
+      temperature: 0.7,
+      repetitionPenalty: 1.2,
+      clarityEq: 0.75,
+      clarityEqProfile: "claude",
       emotions: [],
       mixedLang: "single",
       pauseRepair: true,
@@ -159,6 +177,17 @@ test("TTS_PROVIDER=gpt-sovits 設定解析：必要項、預設值、路徑解�
     { TTS_GSV_DEVICE: "gpu" },
     { TTS_GSV_SPEED: "3" },
     { TTS_GSV_SPEED: "fast" },
+    { TTS_GSV_TOP_K: "0" },
+    { TTS_GSV_TOP_K: "101" },
+    { TTS_GSV_TOP_P: "0.01" },
+    { TTS_GSV_TOP_P: "1.5" },
+    { TTS_GSV_TEMPERATURE: "0" },
+    { TTS_GSV_TEMPERATURE: "2.5" },
+    { TTS_GSV_REPETITION_PENALTY: "0.9" },
+    { TTS_GSV_REPETITION_PENALTY: "2.5" },
+    { TTS_GSV_CLARITY_EQ: "1.2" },
+    { TTS_GSV_CLARITY_EQ: "high" },
+    { TTS_GSV_CLARITY_EQ_PROFILE: "unknown" },
     { TTS_GSV_TARGET_RMS: "0.9" },
     { TTS_GSV_MAX_PENDING: "0" },
     { TTS_GSV_WARMUP: "yes" },
@@ -486,6 +515,30 @@ test("GptSovitsTtsProvider 逾時：單段推論逾時拋 TimeoutError 並重設
 
 test("buildGptSovitsWorkerArgs 與 parseReadyInfo：參數完整且保留顯存尖峰欄位", () => {
   assert.ok(buildGptSovitsWorkerArgs({ ...SAMPLE_GSV_CONFIG, pauseRepair: false }, "r", "w").includes("--no-pause-repair"));
+  const tunedArgs = buildGptSovitsWorkerArgs(
+    {
+      ...SAMPLE_GSV_CONFIG,
+      topK: 8,
+      topP: 0.8,
+      temperature: 0.7,
+      repetitionPenalty: 1.25,
+      clarityEq: 0.8,
+      clarityEqProfile: "claude",
+    },
+    "r",
+    "w",
+  );
+  for (const pair of [
+    ["--top-k", "8"],
+    ["--top-p", "0.8"],
+    ["--temperature", "0.7"],
+    ["--repetition-penalty", "1.25"],
+    ["--clarity-eq", "0.8"],
+    ["--clarity-eq-profile", "claude"],
+  ]) {
+    const idx = tunedArgs.indexOf(pair[0]!);
+    assert.ok(idx >= 0 && tunedArgs[idx + 1] === pair[1], `應帶入 ${pair.join(" ")}`);
+  }
   const args = buildGptSovitsWorkerArgs(
     { ...SAMPLE_GSV_CONFIG, speed: 1.2, targetRms: 0.08, refLang: "ja", device: "cpu", seed: 9 },
     "readings.json",

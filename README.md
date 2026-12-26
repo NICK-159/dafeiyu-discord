@@ -122,6 +122,8 @@ cp .env.example .env
 | `TTS_GSV_REF_AUDIO` / `TTS_GSV_REF_TEXT` / `TTS_GSV_REF_LANG` | `TTS_PROVIDER=gpt-sovits` 時必填的參考音訊（3～10 秒）與 UTF-8 逐字稿，以及逐字稿語言（`zh`、`ja`、`en`） | 留空 / 留空 / `zh` |
 | `TTS_GSV_READINGS` | 選填的自訂中文讀音表（JSON）；留空使用內建的 `scripts/tts/gsv-readings.zh-tw.json` | 留空 |
 | `TTS_GSV_DEVICE` / `TTS_GSV_SEED` / `TTS_GSV_SPEED` | 推論裝置（`cuda`、`cpu`）、隨機種子與語速倍率（0.5～2） | `cuda` / `42` / `1.0` |
+| `TTS_GSV_TOP_K` / `TTS_GSV_TOP_P` / `TTS_GSV_TEMPERATURE` / `TTS_GSV_REPETITION_PENALTY` | 語意取樣參數（1～100、0.05～1、0.05～2、1～2）；調低可減少吞音與發音模糊 | `15` / `1` / `1` / `1.35` |
+| `TTS_GSV_CLARITY_EQ` / `TTS_GSV_CLARITY_EQ_PROFILE` | 語音清晰度等化強度（0～1，0 為關閉）與曲線（`v1`、`claude`、`claude-noshelf`、`natural`、`natural-noshelf`）；在音量正規化前衰減悶濁並微提子音清晰頻段 | `0` / `v1` |
 | `TTS_GSV_EMOTIONS` / `TTS_GSV_EMOTION_MODE` | 選填：依情緒切換的參考音清單（`名稱=參考音路徑[,text=…][,mode=…][,speed=…]`，以分號分隔），以及預設的音色來源（`self`、`anchor`、`blend`）；詳見下方「依情緒切換參考音」 | 留空 / `self` |
 | `TTS_GSV_MIXED_LANG` | 一句話裡有多種語言時的合成方式：`single`（整句一次念完，失敗時該句自動改用分段）或 `segments`（各段分開合成，修掉接縫的空白）；單一語言的句子不受影響 | `single` |
 | `TTS_GSV_PAUSE_REPAIR` | v2ProPlus 中文輕聲「的」後疑似多餘的句內停頓修正；依模型對齊訊號刪除候選語音代碼再解碼，最多三次，不跨標點與已知語言邊界。可設 `false` 保留原始節奏；自然度需自行試聽 | `true` |
