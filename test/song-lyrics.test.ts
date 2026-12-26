@@ -1,3 +1,4 @@
+import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -350,7 +351,7 @@ test("查詢失敗不留紀錄、本次執行不再試；限流期間不發請�
   assert.equal(calls, 2);
 });
 
-test("剛轉唱完會稍等查詢讓第一次播放就有歌詞，太慢就不等", async t => {
+test("剛轉唱完會等查詢讓第一次播放就有歌詞，超過安全上限才不等", async t => {
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   let slow = false;
@@ -371,4 +372,35 @@ test("剛轉唱完會稍等查詢讓第一次播放就有歌詞，太慢就不�
   slow = true;
   assert.equal(await load("dQw4w9WgXcQ", 20), undefined);
   release();
+});
+
+test("查詢超過 10 秒仍會等到歌詞，等待時回報進度", async t => {
+  let release!: () => void, asked!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const requested = new Promise<void>(resolve => { asked = resolve; });
+  const { renderer, cached } = await fixture(t, { lyrics: true }, async () => {
+    asked();
+    await gate;
+    return Response.json(hit());
+  });
+  const { song, output } = await cached("UsjsYMo3O1Q");
+  const pcm = Buffer.alloc(200 * SECOND);
+  const { attachVocalEnvelope } = await import("../src/voice/vocal-envelope.js");
+  attachVocalEnvelope(pcm, await readFile(output + ".rms"));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // renderer 用具名匯入的 sleep，要同步內建模組的匯出才會吃到假時鐘。
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.timers.reset(); syncBuiltinESMExports(); });
+  const stages: string[] = [];
+  let returned = false;
+  const waiting = renderer["firstLyrics"](output, song, pcm, signal(), undefined, undefined,
+    stage => { stages.push(stage); }).then(() => { returned = true; });
+  await requested;
+  t.mock.timers.tick(60000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(returned, false);
+  assert.deepEqual(stages, ["⑦ 查詢歌詞"]);
+  release();
+  await waiting;
+  assert.equal(lyricsAt(pcm, 0)?.length, vocals(7).starts.length);
 });
