@@ -124,11 +124,16 @@ export function lyricReel(lines: { t: number; text: string; d?: number }[], ms: 
   return { texts, active: active >= 0 ? active : 0, singing: active >= 0, nextIdx, starts };
 }
 
+/** 滾動軌位移：聚焦句永遠停在距裁切框頂端一列（rowH）處，第一句也一樣。 */
+export function lyricTrackOffset(scrollIdx: number, rowH: number) {
+  return (1 - scrollIdx) * rowH;
+}
+
 // 只嵌入不依賴模組閉包的純函式，模型資料一律由驗證後的 JSON 回應提供。
 // 以 tsx 執行時，函式內具名的箭頭函式會被包上 __name 輔助函式，頁面沒有它，故補一個原樣回傳的版本。
 export function avatarScript() {
   return "const __name = fn => fn;\n" + [bindRig, applyPose, computeGesturePose, mixPose, sampleCurve, syncTimeline, buildPhrases, sampleCue,
     cheerPose, bowWeight, bowPose, stageTarget, easeStage, particleBudget, coverTone, allowCheer, curtainDue,
-    chorusSections, chorusAge,    planScenes, sceneAt, stepHeld, heldSample, joyCheer, lyricView, lyricReel]
+    chorusSections, chorusAge,    planScenes, sceneAt, stepHeld, heldSample, joyCheer, lyricView, lyricReel, lyricTrackOffset]
     .map(fn => "const " + fn.name + " = " + fn.toString() + ";").join("\n");
 }

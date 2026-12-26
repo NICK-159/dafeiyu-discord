@@ -55,7 +55,8 @@ export const playerStyle = `
 #song-player #song-title {
   font-family:"Noto Serif TC","Songti TC","PMingLiU",Georgia,serif;
   font-size:17px; font-weight:600; color:var(--ivory); letter-spacing:0.03em;
-  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  line-height:1.25; margin-block:0.11em; white-space:normal; overflow-wrap:anywhere; overflow:hidden;
+  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2;
   user-select:text; -webkit-user-select:text; cursor:text;
 }
 #song-player .deck-center {
@@ -178,6 +179,7 @@ body.with-song .avatar-orb {width:min(36vw, 30vh, 202px); height:min(36vw, 30vh,
   #song-player .sleeve-disc {display:none}
   #song-player .cover {width:44px; height:44px}
   #song-player .cover.wide {width:68px; height:38px}
+  #song-player #song-title {font-size:15px}
   #song-player .d-vol-box {grid-row:1; grid-column:2; width:156px; height:48px; padding:0 10px}
   #song-player .deck-center {grid-row:2; grid-column:1 / -1; height:72px; padding:6px 12px 9px}
   #song-player .d-listener-tag span {max-width:132px}
@@ -196,6 +198,7 @@ body.with-song .avatar-orb {width:min(36vw, 30vh, 202px); height:min(36vw, 30vh,
 @media (max-height:460px) {
   #song-player {padding-bottom:max(6px, env(safe-area-inset-bottom))}
   #song-player .deck-center, #song-player .d-vol-box {height:56px}
+  #song-player #song-title {font-size:14px}
   body.with-song .topbar {top:6px; left:10px; right:10px}
   body.with-song .subtitle-card {padding:6px 12px}
   body.with-song .fallback-hint {display:none}

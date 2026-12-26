@@ -342,12 +342,11 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
   /* Spotify 式向上滾動明體歌詞軌，開放反白選取與複製 */
   .lyrics {
     position: relative;
-    width: min(580px, 100%);
+    width: 100%;
     padding-left: 18px;
     border-left: 1px solid rgba(217, 182, 117, 0.44);
     user-select: text;
     -webkit-user-select: text;
-    pointer-events: auto;
   }
   .lyrics::before {
     content: "";
@@ -376,9 +375,14 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
   }
   .lyric-row {
     flex: none;
-    display: flex;
-    align-items: center;
+    /* 面板拉滿寬，只讓文字本身接收指標，空白處的點擊要能落到舞台 */
+    align-self: flex-start;
+    max-width: 100%;
+    pointer-events: auto;
+    /* 非當前句固定單行：block 才能讓省略號生效，高度須等於 lyricTrackOffset 用的 rowH */
+    display: block;
     height: 34px;
+    line-height: 34px;
     font-family: "Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif;
     font-size: 16px;
     letter-spacing: 0.05em;
@@ -394,8 +398,16 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     transition: opacity 380ms ease, color 380ms ease, font-size 280ms ease;
   }
   .lyric-row.is-past { opacity: 0.28; }
+  /* 當前句換行完整顯示；上方列高固定，多出的行只往下推 */
   .lyric-row.is-now {
-    height: 44px;
+    display: flex;
+    align-items: center;
+    height: auto;
+    min-height: 44px;
+    line-height: 1.3;
+    white-space: normal;
+    overflow: visible;
+    overflow-wrap: anywhere;
     font-size: clamp(20px, 2.3vw, 29px);
     font-weight: 600;
     color: #fffaf0;
@@ -412,22 +424,21 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     body.with-song .opera-frame, body.with-song .opera-corner, body.with-song .opera-credit { display: none; }
     .topbar { top: 12px; left: 12px; right: 12px; }
     .subtitle-dock { left: 14px; right: 14px; }
-    .lyrics { width: 100%; padding-left: 14px; }
+    .lyrics { padding-left: 14px; }
     .lyric-clip { height: 124px; }
-    .lyric-row { height: 28px; font-size: 14px; }
-    .lyric-row.is-now { height: 38px; font-size: clamp(18px, 4.6vw, 24px); }
+    .lyric-row { height: 28px; line-height: 28px; font-size: 14px; }
+    .lyric-row.is-now { height: auto; min-height: 38px; line-height: 1.3; font-size: clamp(18px, 4.6vw, 24px); }
     .lyrics::before { top: 44px; }
-    .subtitle-card { width: 100%; padding: 10px 14px 12px 16px; }
+    .subtitle-card { padding: 10px 14px 12px 16px; }
   }
   /* 沒有對話時字幕卡不佔位，歌詞才能貼著底部 */
   .subtitle-dock.has-lyrics .subtitle-card:not(.visible) { display: none; }
   .subtitle-card {
     position: relative;
-    width: min(680px, 100%);
+    width: 100%;
     padding: 12px 18px 14px 20px;
     border-radius: 2px;
-    background: linear-gradient(90deg, rgba(7, 15, 29, 0.84) 0%, rgba(7, 15, 29, 0.64) 72%, rgba(7, 15, 29, 0.28) 100%);
-    border: 1px solid rgba(217, 182, 117, 0.15);
+    background: linear-gradient(90deg, rgba(7, 15, 29, 0.84) 0%, rgba(7, 15, 29, 0.6) 45%, rgba(7, 15, 29, 0.18) 78%, rgba(7, 15, 29, 0) 100%);
     border-left: 1.5px solid rgba(217, 182, 117, 0.56);
     opacity: 0;
     transform: translateY(8px);
@@ -942,7 +953,7 @@ ${playerStyle}
 
     const lyricMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
     let lyricSource = null;
-    let lyricActiveIdx = -1;
+    let lyricActiveIdx = null; // null 代表這首歌還沒排版過（-1 是尚未開唱）
 
     // 每幀呼叫，只在內容或當前句改變時寫 DOM。歌詞是外部文字，只用 textContent。
     function renderLyrics(nowMs) {
@@ -955,7 +966,7 @@ ${playerStyle}
       if (!on) {
         if (lyricSource !== null) {
           lyricSource = null;
-          lyricActiveIdx = -1;
+          lyricActiveIdx = null;
           els.lyricTrack.textContent = "";
         }
         return;
@@ -964,7 +975,7 @@ ${playerStyle}
       if (!reel.texts.length) return;
       if (lyricSource !== lines) {
         lyricSource = lines;
-        lyricActiveIdx = -1;
+        lyricActiveIdx = null;
         els.lyricTrack.textContent = "";
         for (const text of reel.texts) {
           const row = document.createElement("div");
@@ -975,6 +986,7 @@ ${playerStyle}
       }
       const focusIdx = reel.singing ? reel.active : -1;
       if (focusIdx === lyricActiveIdx) return;
+      const firstLayout = lyricActiveIdx === null;
       lyricActiveIdx = focusIdx;
       const children = els.lyricTrack.children;
       const narrow = window.innerWidth <= 860;
@@ -984,8 +996,9 @@ ${playerStyle}
         const d = reel.singing ? i - reel.active : i - scrollIdx + 1;
         children[i].className = "lyric-row " + (reel.singing && d === 0 ? "is-now" : d < 0 ? "is-past" : d === 1 ? "is-next" : "is-far");
       }
-      const ty = -Math.max(0, (scrollIdx - 1) * rowH);
-      els.lyricTrack.style.transition = lyricMotion?.matches ? "none" : "";
+      const ty = lyricTrackOffset(scrollIdx, rowH);
+      // 新歌第一次排版直接就位，不從上一首的位置滑過來
+      els.lyricTrack.style.transition = firstLayout || lyricMotion?.matches ? "none" : "";
       els.lyricTrack.style.transform = "translateY(" + ty + "px)";
     }
 

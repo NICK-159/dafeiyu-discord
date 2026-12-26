@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { renderActivityHtml } from "../src/activity/activity-page.js";
-import { avatarScript, lyricReel, lyricView } from "../src/activity/avatar-runtime.js";
+import { avatarScript, lyricReel, lyricTrackOffset, lyricView } from "../src/activity/avatar-runtime.js";
 import { demoSong } from "../src/live2d/performance.js";
 
 const lines = [{ t: 1000, text: "第一句" }, { t: 4000, text: "第二句" }, { t: 30000, text: "第三句" }];
@@ -70,4 +70,35 @@ test("歌詞：函式可嵌入頁面，且只以 textContent 寫入", () => {
   for (const [, body] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) assert.doesNotThrow(() => new Function(body!));
   const render = html.slice(html.indexOf("function renderLyrics"), html.indexOf("function computeBlinkValue"));
   assert.ok(render.includes("textContent") && !render.includes("innerHTML"));
+});
+
+test("滾動軌：聚焦句固定在第二列", () => {
+  assert.equal(lyricTrackOffset(0, 34), 34);
+  assert.equal(lyricTrackOffset(1, 34), 0);
+  assert.equal(lyricTrackOffset(3, 34), -68);
+  assert.equal(runInNewContext(avatarScript() + "\nlyricTrackOffset(0, 28)"), 28);
+});
+
+test("滾動軌：尚未開唱就排到固定列，開唱第一句時位置不動", () => {
+  const html = renderActivityHtml({ clientId: "1", fadeMs: 4000, hasOfficialSdkVendor: false,
+    hasLive2dVendor: true, hasModel: true, allowDevPreview: true });
+  const code = html.slice(html.indexOf("const lyricMotion"), html.indexOf("function computeBlinkValue"));
+  const track = { children: [] as { className: string }[], style: { transform: "", transition: "" },
+    set textContent(_: string) { this.children.length = 0; },
+    appendChild(row: { className: string }) { this.children.push(row); } };
+  const context = {
+    window: { innerWidth: 1280 },
+    document: { createElement: () => ({ className: "", textContent: "" }) },
+    els: { lyrics: { hidden: true }, subtitleDock: { classList: { toggle() {} } }, lyricTrack: track },
+    stageState: { singing: true, lyricsOff: false, lipSync: { lyrics: lines }, lipSyncLocalStart: 0 },
+  };
+  const render = runInNewContext(avatarScript() + "\n" + code + "\nrenderLyrics", context) as (ms: number) => void;
+  render(0);
+  assert.equal(track.style.transform, "translateY(34px)");
+  assert.equal(track.children[0]!.className, "lyric-row is-next");
+  render(1500);
+  assert.equal(track.style.transform, "translateY(34px)");
+  assert.equal(track.children[0]!.className, "lyric-row is-now");
+  render(4500);
+  assert.equal(track.style.transform, "translateY(0px)");
 });
