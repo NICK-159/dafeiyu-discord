@@ -454,3 +454,23 @@ test("私人 /sing 與 /player 依同一個重試期限倒數，取消後不再�
   assert.equal(s.messages.get("A")!.length, edits);
   assert.equal(calls, 2);
 });
+
+test("舞台跳過僅限原點歌者與正確歌曲 ID，並前進至下一首", async t => {
+  const s = fixture();
+  t.after(() => s.pipeline.cancelGuild("g"));
+  const act = s.pipeline.activityPlayer.bind(s.pipeline);
+  const a = s.slash("u", "A");
+  const b = s.slash("v", "B");
+  await setImmediate();
+  const idA = s.last("A").id;
+  const idB = s.last("B").id;
+  assert.ok(act("g", "v", "vc", { songId: idA, action: "skip" })?.error);
+  assert.ok(act("g", "u", "vc", { songId: idB, action: "skip" })?.error);
+  assert.equal(act("g", "u", "vc", { songId: idA, action: "skip" }), undefined);
+  await a;
+  await setImmediate();
+  assert.match(s.last("A").status, /跳過/);
+  assert.equal(act("g", "v", "vc")?.title, "B");
+  s.plays[1]!.finish(true);
+  await b;
+});

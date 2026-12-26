@@ -31,11 +31,11 @@ test("播放器僅接受指定操作及有效數值，不能由客戶端選擇�
   for (const input of [
     { action: "seek", value: "20" }, { action: "seek", value: -1 },
     { action: "volume", value: 101 }, { action: "volume", value: -1 },
-    { action: "pause", userId: "another" }, { action: "skip" }, { action: "queue" },
+    { action: "pause", userId: "another" }, { action: "skip", value: 1 }, { action: "queue" },
   ]) assert.equal(playbackCommand(JSON.stringify({ ...input, songId: room.songId })), undefined);
   for (const input of [
     { action: "seek", value: 0 }, { action: "seek", value: 361.5 },
-    { action: "volume", value: 100 }, { action: "pause" },
+    { action: "volume", value: 100 }, { action: "pause" }, { action: "restart" }, { action: "skip" },
   ]) {
     assert.equal(playbackCommand(JSON.stringify(input)), undefined);
     const command = { ...input, songId: room.songId };

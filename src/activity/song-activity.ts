@@ -11,7 +11,7 @@ export function playbackCommand(raw: string): StageCommand | undefined {
       Object.keys(data).some(k => k !== "action" && k !== "value" && k !== "songId")) return;
   const { action, songId, value } = data;
   switch (action) {
-    case "back": case "forward": case "restart": case "pause": case "resume":
+    case "back": case "forward": case "restart": case "pause": case "resume": case "skip":
       if (value === undefined) return { action, songId };
       return;
     case "seek": case "volume":
