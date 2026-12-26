@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { ActivityStageHub, type ActivityStageMessage } from "../src/activity/stage-hub.js";
 import {
-  LYRICS_RETRY_MS, alignLyrics, attachLyrics, findLyrics, lyricsAt, lyricsCandidates, lyricsQueries, lyricsRecord,
+  LYRICS_RETRY_MS, alignLyrics, alignPhrases, attachLyrics, findLyrics, lyricsAt, lyricsCandidates, lyricsQueries, lyricsRecord,
   parseLrc, readLyricsRecord, songMeta, type LyricLine,
 } from "../src/voice/song-lyrics.js";
 import { GiantRvcRenderer } from "../src/voice/song-renderer.js";
@@ -116,6 +116,63 @@ function vocals(seed: number) {
   }
   return { levels, starts };
 }
+
+/**
+ * 連續唱的合成人聲：句與句之間只換氣 200 ms（音量掉下去但 alignLyrics 認不出起點），
+ * 每五句才停一次，中段有一段間奏。
+ */
+function continuous(seed: number) {
+  let state = seed;
+  const random = () => (state = (state * 48271) % 2147483647) / 2147483647;
+  const levels = new Float32Array(60 * 200);
+  const lines: LyricLine[] = [];
+  let frame = 300;
+  for (let i = 0; frame < levels.length - 1500; i++) {
+    const length = 40 + Math.floor(random() * 60);
+    lines.push({ t: frame * 50, text: "啦".repeat(Math.ceil(length / 7)) });
+    levels.fill(0.2, frame, frame + length);
+    frame += length + (i === 11 ? 300 : i % 5 === 4 ? 12 : 4);
+  }
+  return { levels, lines };
+}
+
+const moved = (lines: LyricLine[], ms: number) => lines.map(line => ({ ...line, t: line.t + ms }));
+
+test("連續唱：樂句起點對不上時改用換氣與顯示時段，只修正小幅位移", () => {
+  const { levels, lines } = continuous(7);
+  assert.equal(alignLyrics(lines.map(line => line.t), levels), undefined);
+  for (const shift of [0, 2000, -2500]) {
+    assert.equal(alignPhrases(moved(lines, -shift), levels)?.offsetMs, shift, "shift " + shift);
+  }
+  // 找得到但位移太大、別首歌、後半段版本不同、句數太少、沒有人聲。
+  for (const shift of [8000, -15000]) assert.equal(alignPhrases(moved(lines, -shift), levels), undefined);
+  for (const seed of [11, 23, 99, 1234]) assert.equal(alignPhrases(continuous(seed).lines, levels), undefined, "seed " + seed);
+  const half = lines.length >> 1;
+  for (const shift of [3000, 8000, 15000]) {
+    assert.equal(alignPhrases([...lines.slice(0, half), ...moved(lines.slice(half), shift)], levels), undefined);
+  }
+  assert.equal(alignPhrases(lines.slice(0, 15), levels), undefined);
+  assert.equal(alignPhrases(lines, new Float32Array(levels.length)), undefined);
+});
+
+test("查詢：備援對時只在沒有任何版本的樂句起點對得上時使用", async () => {
+  const { levels, lines } = continuous(7);
+  const body = (starts: LyricLine[]) => starts.map(line => stamp(line.t) + line.text).join("\n");
+  const version = (id: number, syncedLyrics: string) =>
+    ({ id, trackName: "歌名", artistName: "歌手", duration: 300, syncedLyrics });
+  const calls: { url: URL; agent: string }[] = [];
+  const found = await findLyrics("歌手 - 歌名", 300, levels, signal(),
+    fakeFetch(() => [version(1, body(moved(lines, -2000)))], calls));
+  assert.deepEqual([found?.id, found?.offsetMs], [1, 2000]);
+  // 所有查詢都跑完才退回備援。
+  assert.equal(calls.length, lyricsQueries("歌手 - 歌名").length);
+  // 後面的查詢有版本通過原本的對時（只收停頓後起唱的句子），就用它。
+  const clear = lines.filter((_, i) => i % 5 === 0 || i === 12);
+  let asked = 0;
+  const preferred = await findLyrics("歌手 - 歌名", 300, levels, signal(), fakeFetch(() =>
+    [asked++ ? version(2, body(clear)) : version(1, body(moved(lines, -2000)))]));
+  assert.equal(preferred?.id, 2);
+});
 
 test("對齊找回整體位移，含純音樂段落", () => {
   const { levels, starts } = vocals(7);

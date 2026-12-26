@@ -381,6 +381,114 @@ export function alignLyrics(times: number[], levels: Float32Array, limitMs?: num
   return { offsetMs: offset * VOCAL_FRAME_MS, confidence: Math.round(confidence * 1000) / 1000 };
 }
 
+/**
+ * 顯示區間相對人聲整體平移各種格數時的相關係數（索引 SEARCH_FRAMES 為原位）。
+ * spans 是依起點排序的 [起格, 訖格)，重疊者併成一段。
+ */
+export function overlapScores(spans: [number, number][], levels: Float32Array) {
+  const length = levels.length;
+  const sung = new Float64Array(length + 1);
+  voicedFrames(levels).forEach((voiced, i) => { sung[i + 1] = sung[i]! + Number(voiced); });
+  const merged: [number, number][] = [];
+  for (const [from, to] of spans) {
+    const last = merged.at(-1);
+    if (last && from <= last[1]) last[1] = Math.max(last[1], to);
+    else merged.push([from, to]);
+  }
+  const voiced = sung[length]!;
+  const clamp = (i: number) => Math.min(length, Math.max(0, i));
+  const scores = new Float64Array(SEARCH_FRAMES * 2 + 1);
+  for (let shift = -SEARCH_FRAMES; shift <= SEARCH_FRAMES; shift++) {
+    let shown = 0, both = 0;
+    for (const [from, to] of merged) {
+      const a = clamp(from + shift), b = clamp(to + shift);
+      shown += b - a;
+      both += sung[b]! - sung[a]!;
+    }
+    const spread = Math.sqrt(voiced * (length - voiced) * shown * (length - shown));
+    scores[shift + SEARCH_FRAMES] = spread ? (both * length - voiced * shown) / spread : 0;
+  }
+  return scores;
+}
+
+/** 每格附近（±200 ms）最明顯的音量躍升：前後各 400 ms 的對數音量差。連續唱時句子交界的換氣只看得出這個。 */
+function loudnessRises(levels: Float32Array) {
+  const length = levels.length;
+  const loud = Float32Array.from(levels).sort()[Math.floor(length * 0.95)] ?? 0;
+  if (!(loud > 0)) return;
+  const sum = new Float64Array(length + 1);
+  for (let i = 0; i < length; i++) sum[i + 1] = sum[i]! + Math.log((levels[i]! + loud * 0.03) / loud);
+  const mean = (from: number, to: number) => {
+    const a = Math.max(0, from), b = Math.min(length, to);
+    return b > a ? (sum[b]! - sum[a]!) / (b - a) : 0;
+  };
+  const rise = Float32Array.from({ length }, (_, i) => mean(i, i + 8) - mean(i - 8, i));
+  // 離得越遠扣一點分，峰值才會落在實際的交界上。
+  return rise.map((_, i) => {
+    let best = -Infinity;
+    for (let d = -4; d <= 4; d++) {
+      if (i + d >= 0 && i + d < length) best = Math.max(best, rise[i + d]! - Math.abs(d) * 0.03);
+    }
+    return best;
+  });
+}
+
+function highest(scores: Float64Array) {
+  let best = 0;
+  for (let i = 1; i < scores.length; i++) if (scores[i]! > scores[best]!) best = i;
+  return best;
+}
+
+// 沒有樂句起點可靠時的備援門檻。句數下限讓前後兩半各自仍有 MIN_LINES 句。
+const PHRASE_MIN_LINES = MIN_LINES * 2, PHRASE_MIN_MARGIN = 1, PHRASE_MIN_RISE = 0.9, PHRASE_MIN_ONSET = 0.42, PHRASE_TOLERANCE = 600 / VOCAL_FRAME_MS;
+// 同一版錄音的時間差多半在幾秒內；證據較弱時不接受更大的位移。
+const PHRASE_MAX_SHIFT = 3000 / VOCAL_FRAME_MS;
+/** 歌詞庫沒有句尾時間，依字數估一句唱多久，但不超過下一句。 */
+const PHRASE_CHAR_MS = 350, PHRASE_MIN_MS = 1500, PHRASE_MAX_MS = 8000;
+
+/**
+ * 連續唱、饒舌的歌靜不下來，alignLyrics 找不到樂句起點。這裡改看三種證據：句首的音量躍升、
+ * 估計的顯示時段與人聲是否吻合、樂句起點。全部加總找位移，採用條件比 alignLyrics 嚴：
+ * 峰值明顯勝過其他位置且在原位附近、躍升本身與另一項證據指向同一處、前後兩半各自找到的也是同一處。
+ */
+export function alignPhrases(lines: LyricLine[], levels: Float32Array): Alignment | undefined {
+  if (lines.length < PHRASE_MIN_LINES || !levels.length) return;
+  const rises = loudnessRises(levels);
+  if (!rises) return;
+  const spans = lines.map((line, i): [number, number] => {
+    const shown = Math.min(PHRASE_MAX_MS,
+      Math.max(PHRASE_MIN_MS, [...line.text.replace(/\s/g, "")].length * PHRASE_CHAR_MS));
+    const end = Math.min(lines[i + 1]?.t ?? Infinity, line.t + shown);
+    return [Math.round(line.t / VOCAL_FRAME_MS), Math.round(end / VOCAL_FRAME_MS)];
+  });
+  const score = (from: number, to: number) => {
+    const part = spans.slice(from, to);
+    const onset = scoreOffsets(lines.slice(from, to).map(line => line.t), levels)?.scores;
+    if (!onset) return;
+    const overlap = overlapScores(part, levels);
+    const rise = overlap.map((_, i) =>
+      part.reduce((total, [start]) => total + (rises[start + i - SEARCH_FRAMES] ?? 0), 0) / part.length);
+    return { onset, overlap, rise, total: overlap.map((value, i) => value + 0.4 * rise[i]! + 0.5 * onset[i]!) };
+  };
+  const whole = score(0, lines.length);
+  if (!whole) return;
+  const { total, rise } = whole;
+  const best = highest(total);
+  const agrees = (scores: Float64Array) => Math.abs(highest(scores) - best) <= PHRASE_TOLERANCE;
+  const mean = total.reduce((a, b) => a + b, 0) / total.length;
+  const deviation = Math.sqrt(total.reduce((a, b) => a + (b - mean) ** 2, 0) / total.length);
+  const rival = total.reduce((max, value, i) => Math.abs(i - best) > 30 && value > max ? value : max, -Infinity);
+  const margin = (total[best]! - rival) / deviation;
+  // 仍在整個搜尋範圍內找最高峰：只看原位附近的話，別處更吻合也不會知道。
+  if (Math.abs(best - SEARCH_FRAMES) > PHRASE_MAX_SHIFT || !(margin >= PHRASE_MIN_MARGIN) || rise[best]! < PHRASE_MIN_RISE ||
+      whole.onset[best]! < PHRASE_MIN_ONSET || !agrees(rise) ||
+      !(agrees(whole.overlap) || agrees(whole.onset))) return;
+  const half = Math.floor(lines.length / 2);
+  if (![score(0, half), score(half, lines.length)].every(part => part && agrees(part.total))) return;
+  // 可信度只用來在多個版本間取捨與事後檢視，與 alignLyrics 的數值不能互比。
+  return { offsetMs: (best - SEARCH_FRAMES) * VOCAL_FRAME_MS, confidence: Math.round(Math.min(1, margin / 5) * 1000) / 1000 };
+}
+
 /** 位移多半來自多出的前奏，不該遠超過兩個版本的長度差；超出多半是錯開了一整句。 */
 export function plausibleOffset(offsetMs: number, longerSeconds: number) {
   return offsetMs >= (Math.min(0, longerSeconds) - 6) * 1000 && offsetMs <= (Math.max(0, longerSeconds) + 6) * 1000;
@@ -403,6 +511,8 @@ const USER_AGENT = "SongLyricsClient/1.0";
 export async function findLyrics(title: string, seconds: number, levels: Float32Array | undefined,
   signal: AbortSignal, request: typeof fetch = fetch, meta?: SongMeta): Promise<FoundLyrics | undefined> {
   const tried = new Set<string>();
+  // alignPhrases 的證據較弱，所有查詢都沒有版本通過 alignLyrics 時才用。
+  let fallback: FoundLyrics | undefined;
   for (const [i, query] of lyricsQueries(title, meta).entries()) {
     // 文件要求請求循序並稍微間隔。
     if (i) await sleep(300, undefined, { signal });
@@ -426,16 +536,27 @@ export async function findLyrics(title: string, seconds: number, levels: Float32
       // 開頭常有一行「歌手 - 歌名」，不是唱出來的字。
       const parsed = parseLrc(candidate.synced).filter(line => !(line.t < 5000 &&
         fold(line.text).includes(fold(candidate.track)) && fold(line.text).includes(fold(candidate.artist))));
+      const fits = (alignment: Alignment) =>
+        !levels || plausibleOffset(alignment.offsetMs, seconds - candidate.duration);
+      const place = (alignment: Alignment): FoundLyrics | undefined => {
+        const lines = parsed.map(({ t, text }) => ({ t: t + alignment.offsetMs, text }))
+          .filter(line => line.t >= 0 && line.t < seconds * 1000);
+        if (validLyrics(lines)) return { id: candidate.id, ...alignment, lines };
+      };
       const alignment = levels ? alignLyrics(parsed.map(line => line.t), levels)
         : parsed.length >= MIN_LINES ? { offsetMs: 0, confidence: 0 } : undefined;
-      if (!alignment || (found && alignment.confidence <= found.confidence) ||
-          (levels && !plausibleOffset(alignment.offsetMs, seconds - candidate.duration))) continue;
-      const lines = parsed.map(({ t, text }) => ({ t: t + alignment.offsetMs, text }))
-        .filter(line => line.t >= 0 && line.t < seconds * 1000);
-      if (validLyrics(lines)) found = { id: candidate.id, ...alignment, lines };
+      if (alignment && fits(alignment)) {
+        if (!found || alignment.confidence > found.confidence) found = place(alignment) ?? found;
+        continue;
+      }
+      const phrased = levels && alignPhrases(parsed, levels);
+      if (phrased && fits(phrased) && (!fallback || phrased.confidence > fallback.confidence)) {
+        fallback = place(phrased) ?? fallback;
+      }
     }
     if (found) return found;
   }
+  return fallback;
 }
 
 /** 查不到的紀錄在這段期間內不重查。 */

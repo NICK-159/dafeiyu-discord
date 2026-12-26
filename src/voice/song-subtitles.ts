@@ -1,6 +1,6 @@
 /** YouTube 上傳者提供的字幕轉成逐句歌詞。LRCLIB 查不到時的備援。 */
 import {
-  CREDIT, KANA, MIN_LINES, alignLyrics, cleanText, localize, validLyrics, voicedFrames, type LyricLine,
+  CREDIT, KANA, MIN_LINES, alignLyrics, cleanText, localize, overlapScores, validLyrics, type LyricLine,
 } from "./song-lyrics.js";
 import { VOCAL_FRAME_MS } from "./vocal-envelope.js";
 
@@ -130,39 +130,17 @@ const MAX_SHIFT_MS = 1500;
  * 配到別首歌或整體錯開 3 秒以上的幾乎都過不了。
  */
 const MIN_OVERLAP = 0.35, OVERLAP_SLACK = 0.03;
-const SEARCH = 20000 / VOCAL_FRAME_MS;
 
 /**
  * 字幕顯示的時段是否就是有人唱的時段。連續唱、饒舌的歌沒有清楚的樂句起點，句首對齊認不出正確的字幕，
  * 但字幕另有結束時間，可以整段比對；整體平移後反而更吻合，代表時間不屬於這份音訊。
  */
 function followsVocals(lines: LyricLine[], levels: Float32Array) {
-  const length = levels.length;
-  const sung = new Float64Array(length + 1);
-  voicedFrames(levels).forEach((voiced, i) => { sung[i + 1] = sung[i]! + Number(voiced); });
-  const spans: [number, number][] = [];
-  for (const { t, d } of lines) {
-    const from = Math.round(t / VOCAL_FRAME_MS), to = Math.round((t + d!) / VOCAL_FRAME_MS);
-    const last = spans.at(-1);
-    if (last && from <= last[1]) last[1] = Math.max(last[1], to);
-    else spans.push([from, to]);
-  }
-  const voiced = sung[length]!;
-  const clamp = (i: number) => Math.min(length, Math.max(0, i));
-  let near = -1, top = -1;
-  for (let shift = -SEARCH; shift <= SEARCH; shift++) {
-    let shown = 0, both = 0;
-    for (const [from, to] of spans) {
-      const a = clamp(from + shift), b = clamp(to + shift);
-      shown += b - a;
-      both += sung[b]! - sung[a]!;
-    }
-    const spread = Math.sqrt(voiced * (length - voiced) * shown * (length - shown));
-    const overlap = spread ? (both * length - voiced * shown) / spread : 0;
-    top = Math.max(top, overlap);
-    if (Math.abs(shift) <= MAX_SHIFT_MS / VOCAL_FRAME_MS) near = Math.max(near, overlap);
-  }
-  return near >= MIN_OVERLAP && near >= top - OVERLAP_SLACK;
+  const scores = overlapScores(lines.map(({ t, d }) =>
+    [Math.round(t / VOCAL_FRAME_MS), Math.round((t + d!) / VOCAL_FRAME_MS)]), levels);
+  const zero = (scores.length - 1) / 2, reach = MAX_SHIFT_MS / VOCAL_FRAME_MS;
+  const near = Math.max(...scores.subarray(zero - reach, zero + reach + 1));
+  return near >= MIN_OVERLAP && near >= Math.max(...scores) - OVERLAP_SLACK;
 }
 
 export interface SubtitleLyrics { offsetMs: number; confidence: number; lines: LyricLine[] }
