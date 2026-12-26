@@ -7,7 +7,7 @@ import path from "node:path";
 import { ActivityStageHub, type ActivityStageMessage } from "../src/activity/stage-hub.js";
 import {
   LYRICS_RETRY_MS, alignLyrics, attachLyrics, findLyrics, lyricsAt, lyricsCandidates, lyricsQueries, lyricsRecord,
-  parseLrc, readLyricsRecord, type LyricLine,
+  parseLrc, readLyricsRecord, songMeta, type LyricLine,
 } from "../src/voice/song-lyrics.js";
 import { GiantRvcRenderer } from "../src/voice/song-renderer.js";
 
@@ -40,7 +40,51 @@ test("影片標題清成查詢", () => {
     [{ track: "米津玄師", artist: "Lemon" }, { track: "Lemon", artist: "米津玄師" }]);
   assert.deepEqual(lyricsQueries("Addiction / 角巻わため(Cover)").at(-1), { track: "Addiction" });
   assert.deepEqual(lyricsQueries("raindance (feat. KanataN)"), [{ q: "raindance" }]);
-  assert.ok(lyricsQueries("a - b - c【d】「e」").length <= 4);
+  assert.ok(lyricsQueries("a - b - c【d】「e」").length <= 8);
+});
+
+test("引號裡的摘句與作品名稱不當歌名", () => {
+  const tracks = (title: string) => lyricsQueries(title).map(query => query.track);
+  assert.deepEqual(lyricsQueries("十年 - 陳奕迅『懷抱既然不能逗留』【動態歌詞Lyrics】")[0], { track: "陳奕迅", artist: "十年" });
+  assert.ok(!tracks("十年 - 陳奕迅『懷抱既然不能逗留』").includes("懷抱既然不能逗留"));
+  assert.ok(!tracks("MC HotDog - MC來了「臺北下了雪你說那是保麗龍，耶誕夜的配色也不配黃綠紅」").some(t => t?.includes("保麗龍")));
+  assert.deepEqual(lyricsQueries("アニメ『怪獣８号』ノンクレジットOP｜YUNGBLUD「Abyss」｜毎週土曜23時～放送")[0],
+    { track: "Abyss", artist: "YUNGBLUD" });
+  assert.deepEqual(lyricsQueries("【章魚哥】怪物")[0], { track: "怪物", artist: "章魚哥" });
+  assert.deepEqual(lyricsQueries("任賢齊【對面的女孩看過來 Look over here, girl】")[0], { track: "對面的女孩看過來", artist: "任賢齊" });
+});
+
+test("清掉標題雜訊並換字形再查，請求數有上限", () => {
+  assert.deepEqual(lyricsQueries("好樂團 GoodBand－他們說我是沒有用的年輕人 Live in Zepp New Taipei 2023")[0],
+    { track: "他們說我是沒有用的年輕人", artist: "好樂團" });
+  assert.deepEqual(lyricsQueries("MV Reol - '1LDK' Music Video")[0], { track: "1LDK", artist: "Reol" });
+  assert.deepEqual(lyricsQueries("告五人 Accusefive  醜人多作怪 Mischief  Official Music Video")[0],
+    { track: "醜人多作怪", artist: "告五人" });
+  assert.deepEqual(lyricsQueries("🍄因為你別急哭🍄#mario #歌"), [{ q: "因為你別急哭" }, { q: "因为你别急哭" }]);
+  assert.deepEqual(lyricsQueries("周杰倫 擱淺 歌詞（繁體中文）").filter(q => q.track), [
+    { track: "擱淺", artist: "周杰倫" }, { track: "搁浅", artist: "周杰伦" },
+  ]);
+  assert.ok(lyricsQueries("揽佬 SKAI ISYOURGOD—八方来财·因果").some(q => q.track === "八方来财"));
+  assert.ok(lyricsQueries("美秀集團 Amazing Show－愛情的大壞蛋 Bastards of Love").length <= 8);
+});
+
+test("影片資訊的歌名與歌手優先，沒有時用頻道名稱當歌手線索", () => {
+  const meta = songMeta({ track: "Syrup", artist: "Reol, X", artists: ["Reol", "X"], channel: "Reol Official" });
+  assert.deepEqual(meta, { track: "Syrup", artist: "Reol", channel: "Reol Official" });
+  assert.deepEqual(lyricsQueries("Syrup", meta)[0], { track: "Syrup", artist: "Reol" });
+  assert.deepEqual(lyricsQueries("サーチライト", songMeta({ channel: "CLAN QUEEN - Topic" }))[0],
+    { track: "サーチライト", artist: "CLAN QUEEN" });
+  assert.equal(songMeta({ title: "x", track: null }), undefined);
+});
+
+test("比對歌名：繁簡相同、英文要整個詞、頻道名稱不算歌名", () => {
+  const ids = (title: string, trackName: string, channel?: string) =>
+    lyricsCandidates([record({ trackName })], title, 200, 2, { channel }).length;
+  assert.equal(ids("周杰倫 擱淺", "搁浅"), 1);
+  assert.equal(ids("【ED】じょしらく", "Ed"), 0);
+  assert.equal(ids("Bedtime", "Time"), 0);
+  assert.equal(ids("Bling-Bang-Bang-Born", "Bling Bang Bang Born"), 1);
+  assert.equal(ids("Syrup", "Reol", "Reol"), 0);
 });
 
 const record = (over: Record<string, unknown>) =>
@@ -137,7 +181,8 @@ test("快取紀錄：查不到的期限內不重查，損壞的重查", () => {
   assert.deepEqual(readLyricsRecord(miss, 1000 + LYRICS_RETRY_MS - 1), { checkedAt: 1000, subtitlesChecked: false });
   assert.equal(readLyricsRecord(miss, 1000 + LYRICS_RETRY_MS), undefined);
   const lines = [{ t: 0, text: "a" }];
-  assert.deepEqual(readLyricsRecord(lyricsRecord({ id: 1, offsetMs: 0, confidence: 1, lines }, 0), 1e15), { lines });
+  assert.deepEqual(readLyricsRecord(lyricsRecord({ id: 1, offsetMs: 0, confidence: 1, lines }, 0), 1e15),
+    { lines, checkedAt: 0, subtitlesChecked: false });
   for (const bad of ["", "{", "null", "{}", '{"version":1,"checkedAt":0,"lines":[]}']) {
     assert.equal(readLyricsRecord(bad, 1), undefined, bad);
   }
@@ -186,6 +231,9 @@ test("舞台嘴型包帶歌詞副本，一般狀態更新不重送，講話時�
   hub.dispose();
 });
 
+/** 字幕先於歌詞庫，只等歌詞庫的佇列會太早。 */
+const settled = async (renderer: GiantRvcRenderer) => { await Promise.all(renderer["lyricsJobs"].values()); };
+
 async function fixture(t: { after(fn: () => Promise<void>): void }, settings: Record<string, unknown>, request: typeof fetch) {
   const dir = await mkdtemp(path.join(tmpdir(), "song-lyrics-"));
   const config = path.join(dir, "config.json");
@@ -198,10 +246,15 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, settings: Re
     giantPython: dir, giantYaml: config, giantWeights: config, giantImports: [], rvcPython: dir,
     rvcRoot: dir, rvcIndex: config, songs: [], secondLeadDir: false, ...settings,
   }));
-  const renderer = new GiantRvcRenderer(config, undefined, undefined, async () => undefined, request);
+  // 影片一律沒有字幕，也不會呼叫到真的 yt-dlp。
+  const ytDlp = async (args: string[]) => {
+    await writeFile(args[args.indexOf("-o") + 1]! + ".info.json", "{}");
+    return "";
+  };
+  const renderer = new GiantRvcRenderer(config, ytDlp, undefined, async () => undefined, request);
   t.after(async () => {
     renderer.close();
-    await renderer["lyricsTail"];
+    await settled(renderer);
     await rm(dir, { recursive: true, force: true, maxRetries: 4 });
   });
   const cached = async (videoId: string, title = "歌手 - 歌名") => {
@@ -244,11 +297,21 @@ test("快取缺歌詞時不擋開唱，背景查到後下次播放才有", async
   assert.equal(lyricsAt(await renderer.render(song, signal()), 0), undefined);
   assert.equal(lyricsAt(await renderer.render(song, signal()), 0), undefined);
   release();
-  await renderer["lyricsTail"];
+  await settled(renderer);
   assert.equal(calls, 1, "同一首不重複查");
   assert.equal(JSON.parse(await readFile(output + ".lyrics.json", "utf8")).source, "lrclib");
   assert.equal(lyricsAt(await renderer.render(song, signal()), 0)?.length, vocals(7).starts.length);
   assert.equal(calls, 1);
+});
+
+test("保存的影片欄位會用在查詢上", async t => {
+  const calls: { url: URL; agent: string }[] = [];
+  const { renderer, cached } = await fixture(t, { lyrics: true }, fakeFetch(() => [], calls));
+  const { song } = await cached("UsjsYMo3O1Q", "歌名");
+  renderer["youtube"].describe("UsjsYMo3O1Q", { track: "歌名", artist: "歌手" });
+  await renderer.render(song, signal());
+  await settled(renderer);
+  assert.deepEqual([...calls[0]!.url.searchParams], [["track_name", "歌名"], ["artist_name", "歌手"]]);
 });
 
 test("開關：未填沿用 youtube；查不到會記下且不重查", async t => {
@@ -257,9 +320,9 @@ test("開關：未填沿用 youtube；查不到會記下且不重查", async t =
     const { renderer, cached } = await fixture(t, settings, async () => { calls++; return Response.json([]); });
     const { song, output } = await cached("UsjsYMo3O1Q", "歌名");
     await renderer.render(song, signal());
-    await renderer["lyricsTail"];
+    await settled(renderer);
     await renderer.render(song, signal());
-    await renderer["lyricsTail"];
+    await settled(renderer);
     assert.equal(calls, expected, JSON.stringify(settings));
     assert.equal(existsSync(output + ".lyrics.json"), expected > 0);
   }
@@ -275,15 +338,15 @@ test("查詢失敗不留紀錄、本次執行不再試；限流期間不發請�
   const first = await cached("UsjsYMo3O1Q"), second = await cached("dQw4w9WgXcQ");
   for (let i = 0; i < 2; i++) {
     await renderer.render(first.song, signal());
-    await renderer["lyricsTail"];
+    await settled(renderer);
   }
   assert.equal(calls, 1);
   assert.equal(existsSync(first.output + ".lyrics.json"), false);
   status = 429;
   await renderer.render(second.song, signal());
-  await renderer["lyricsTail"];
+  await settled(renderer);
   await renderer.render(second.song, signal());
-  await renderer["lyricsTail"];
+  await settled(renderer);
   assert.equal(calls, 2);
 });
 

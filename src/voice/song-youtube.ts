@@ -6,6 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { SongError } from "./song-error.js";
 import type { SongProgress } from "./song-eta.js";
 import { SongQueue } from "./song-jobs.js";
+import type { SongMeta } from "./song-lyrics.js";
 
 const minute = 60000;
 const hour = 60 * minute;
@@ -36,6 +37,7 @@ export class SongYouTube {
     const db = new sqlite.DatabaseSync(this.file);
     try {
       db.exec("CREATE TABLE IF NOT EXISTS videos(id TEXT PRIMARY KEY, title TEXT NOT NULL, checked INTEGER NOT NULL);" +
+        "CREATE TABLE IF NOT EXISTS details(id TEXT PRIMARY KEY, meta TEXT NOT NULL);" +
         "CREATE TABLE IF NOT EXISTS searches(hash TEXT PRIMARY KEY, id TEXT NOT NULL, checked INTEGER NOT NULL);" +
         "CREATE TABLE IF NOT EXISTS limits(singleton INTEGER PRIMARY KEY, resume INTEGER, minutes INTEGER, nextDownload INTEGER);" +
         "CREATE TABLE IF NOT EXISTS failures(at INTEGER, phase TEXT, kind TEXT, attempt INTEGER);" +
@@ -89,6 +91,17 @@ export class SongYouTube {
     const alias = db.prepare("INSERT OR REPLACE INTO searches VALUES(?,?,?)");
     alias.run(queryKey(song.title), song.videoId, now);
     if (query) alias.run(queryKey(query), song.videoId, now);
+  }
+
+  /** 影片的歌曲欄位，查歌詞用。來自原本就要發的請求，不為此另外解析影片。 */
+  describe(id: string, meta: SongMeta) {
+    this.open().prepare("INSERT OR REPLACE INTO details VALUES(?,?)").run(id, JSON.stringify(meta));
+  }
+
+  details(id: string): SongMeta | undefined {
+    if (!this.db && !existsSync(this.file)) return;
+    const row = this.open().prepare("SELECT meta FROM details WHERE id=?").get(id);
+    return row && JSON.parse(String(row.meta));
   }
 
   /** 冷卻中。不重要的請求先看這個，就不必進佇列。 */

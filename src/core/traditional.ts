@@ -1,4 +1,5 @@
 import { Converter, type ConverterFunction } from "opencc-js/cn2t";
+import { Converter as SimplifiedConverter } from "opencc-js/t2cn";
 import { hasSpeechLanguageTags, parseSpeechLanguageTags } from "./text.js";
 
 let cachedConverter: ConverterFunction | null = null;
@@ -8,6 +9,14 @@ function getConverter(): ConverterFunction {
     cachedConverter = Converter({ from: "cn", to: "twp" });
   }
   return cachedConverter;
+}
+
+let cachedSimplifier: ConverterFunction | null = null;
+
+/** 繁轉簡，只用於查詢與比對外部資料庫，不用在要顯示的文字上。 */
+export function toSimplifiedChinese(text: string): string {
+  cachedSimplifier ??= SimplifiedConverter({ from: "tw", to: "cn" });
+  return cachedSimplifier(text);
 }
 
 function findFenceEnd(text: string, start: number): number {

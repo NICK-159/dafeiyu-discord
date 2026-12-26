@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { lyricView } from "../src/activity/avatar-runtime.js";
 import { SongError } from "../src/voice/song-error.js";
-import { LYRICS_RETRY_MS, attachLyrics, lyricsAt, readLyricsRecord } from "../src/voice/song-lyrics.js";
+import { LYRICS_RETRY_MS, attachLyrics, lyricsAt, lyricsRecord, readLyricsRecord } from "../src/voice/song-lyrics.js";
 import { GiantRvcRenderer } from "../src/voice/song-renderer.js";
 import { lyricsLanguage, parseVtt, pickSubtitle, subtitleLyrics } from "../src/voice/song-subtitles.js";
 import { SongYouTube } from "../src/voice/song-youtube.js";
@@ -44,6 +44,17 @@ test("選原文字幕：假名、影片標示的語言、歌名文字依序判�
   const pick = (title: string, language: string | undefined, ...langs: string[]) =>
     pickSubtitle({ language, subtitles: subtitles(...langs) }, title);
   assert.equal(pick("晴天", undefined, "en", "zh-Hans", "zh-TW", "ja", "live_chat"), "zh-TW");
+  // 機器聽出的語言常錯；漢字歌名附中文字幕時不被它帶偏。
+  assert.equal(pick("晴天", "vi", "zh-TW"), "zh-TW");
+  assert.equal(pick("晴天", "en", "zh-TW"), "zh-TW");
+  assert.equal(pick("晴天", "en", "zh-TW", "en"), undefined);
+  // 說明欄是日文的影片：漢字或英文歌名也是日文歌，不拿中英翻譯代替。
+  const japanese = (title: string, ...langs: string[]) =>
+    pickSubtitle({ description: "歌詞とミュージックビデオを公開しました。".repeat(3), subtitles: subtitles(...langs) }, title);
+  assert.equal(japanese("最低界隈", "zh-Hant", "ja"), "ja");
+  assert.equal(japanese("Amore", "ja"), "ja");
+  assert.equal(japanese("No title", "en", "ja"), undefined);
+  assert.equal(pickSubtitle({ channel: "なとり", subtitles: subtitles("en") }, "Serenade"), undefined);
   assert.equal(pick("晴天", "zh-Hant", "zh-CN", "zh-Hant"), "zh-Hant");
   assert.equal(pick("Never Gonna", "en", "de-DE", "en-GB", "en"), "en");
   assert.equal(pick("アイドル", "ja", "en", "zh-TW"), undefined, "只有翻譯");
@@ -84,6 +95,21 @@ test("字幕要和人聲對得上，只容許約 1.5 秒修正", () => {
   assert.equal(subtitleLyrics(vttOf(starts, "translated line "), "zh-TW", 200, levels), undefined, "語言標籤不符");
   assert.equal(subtitleLyrics(vttOf(starts.slice(0, 7)), "zh-TW", 200, levels), undefined);
   assert.equal(subtitleLyrics(vttOf(starts), "zh-TW", 200)?.offsetMs, 0, "沒有音量軌時原樣採用");
+  assert.equal(subtitleLyrics(vttOf(starts, "謝謝大家。第"), "zh-TW", 200), undefined, "帶句號的旁白");
+});
+
+test("沒有清楚樂句起點的連續唱，整段時間吻合仍採用字幕", () => {
+  // 每段連唱 12 秒、段間休息長短不一；段內換句沒有停頓，句首對齊認不出來。
+  const levels = new Float32Array(20 * 200);
+  const starts: number[] = [];
+  for (const [from, length] of [[10, 24], [44, 36], [96, 24], [126, 48]] as const) {
+    levels.fill(0.2, from * 20, (from + length) * 20);
+    for (let second = from; second < from + length; second += 2) starts.push(second * 1000);
+  }
+  const cues = (times: number[]) => "WEBVTT\n\n" +
+    times.map((ms, i) => `${clock(ms)} --> ${clock(ms + 2000)}\n第幾句歌詞${i}`).join("\n\n");
+  assert.equal(subtitleLyrics(cues(starts), "zh-TW", 200, levels)?.offsetMs, 0);
+  assert.equal(subtitleLyrics(cues(starts.map(ms => ms + 8000)), "zh-TW", 200, levels), undefined, "整體錯開");
 });
 
 test("顯示長度隨切片帶著走，舞台有 d 用 d、沒有照字數估計", () => {
@@ -171,32 +197,49 @@ async function fixture(t: TestContext, settings: Record<string, unknown> = { you
   return { dir, renderer, calls, behavior, cached, play, record };
 }
 
-test("歌詞庫沒有結果才抓字幕，紀錄來源，之後直接用快取", async t => {
+test("先看字幕，合用就不查歌詞庫，之後直接用快取", async t => {
   const { calls, cached, play, record } = await fixture(t);
   const { song, output } = await cached();
   assert.equal(await play(song), undefined, "不拖慢開唱");
-  assert.deepEqual(calls, ["lrclib", "info", "subtitle"]);
+  assert.deepEqual(calls, ["info", "subtitle"]);
   const saved = await record(output);
   assert.equal(saved.source, "youtube");
   assert.equal((await play(song))?.[0]?.d, 1200);
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 2);
 });
 
-test("歌詞庫有結果、歌詞關閉或不准連 YouTube 時不抓字幕", async t => {
-  const found = () => [{ id: 1, trackName: "歌名", artistName: "歌手", duration: 200,
-    syncedLyrics: vocals(7).starts.map((ms, i) => `[${clock(ms)}]line ${i}`).join("\n") }];
-  const hit = await fixture(t, { youtube: true }, found);
-  const first = await hit.cached();
-  await hit.play(first.song);
-  assert.deepEqual(hit.calls, ["lrclib"]);
-  assert.equal((await hit.record(first.output)).source, "lrclib");
-  assert.equal((await hit.play(first.song))![0]!.d, undefined);
-  const offline = await fixture(t, { youtube: false, lyrics: true });
-  await offline.play((await offline.cached()).song);
+const found = () => [{ id: 1, trackName: "歌名", artistName: "歌手", duration: 200,
+  syncedLyrics: vocals(7).starts.map((ms, i) => `[${clock(ms)}]line ${i}`).join("\n") }];
+
+test("歌詞關閉或不准連 YouTube 時不抓字幕", async t => {
+  const offline = await fixture(t, { youtube: false, lyrics: true }, found);
+  const first = await offline.cached();
+  await offline.play(first.song);
+  await offline.play(first.song);
   assert.deepEqual(offline.calls, ["lrclib"]);
+  assert.equal((await offline.record(first.output)).source, "lrclib");
   const off = await fixture(t, { youtube: true, lyrics: false });
   await off.play((await off.cached()).song);
   assert.deepEqual(off.calls, []);
+});
+
+test("舊的歌詞庫紀錄補看一次字幕：有就換掉，沒有就保留且不再問", async t => {
+  const offset = async (manual: boolean) => {
+    const { calls, behavior, cached, play, record } = await fixture(t, { youtube: true }, found);
+    behavior.manual = manual;
+    const { song, output } = await cached();
+    const lines = [{ t: 1000, text: "舊歌詞" }];
+    await writeFile(output + ".lyrics.json", lyricsRecord({ offsetMs: 0, confidence: 1, lines }));
+    assert.equal((await play(song))?.[0]?.text, "舊歌詞", "查詢期間照常顯示");
+    await play(song);
+    return { calls, saved: await record(output) };
+  };
+  const replaced = await offset(true);
+  assert.deepEqual(replaced.calls, ["info", "subtitle"]);
+  assert.equal(replaced.saved.source, "youtube");
+  const kept = await offset(false);
+  assert.deepEqual(kept.calls, ["info"]);
+  assert.deepEqual([kept.saved.source, kept.saved.subtitlesChecked, kept.saved.lines[0].text], ["lrclib", true, "舊歌詞"]);
 });
 
 test("沒有人工字幕記下後期限內不重查", async t => {
@@ -205,7 +248,7 @@ test("沒有人工字幕記下後期限內不重查", async t => {
   const { song, output } = await cached();
   await play(song);
   await play(song);
-  assert.deepEqual(calls, ["lrclib", "info"]);
+  assert.deepEqual(calls, ["info", "lrclib"]);
   const saved = await record(output);
   assert.equal(saved.subtitlesChecked, true);
   assert.equal(readLyricsRecord(JSON.stringify(saved), saved.checkedAt + LYRICS_RETRY_MS), undefined);
@@ -237,6 +280,6 @@ test("字幕請求失敗不重試，本次執行不再請求", async t => {
   const { song, output } = await cached();
   await play(song);
   await play(song);
-  assert.deepEqual(calls, ["lrclib", "info"]);
+  assert.deepEqual(calls, ["info", "lrclib"]);
   assert.equal((await record(output)).subtitlesChecked, undefined);
 });
