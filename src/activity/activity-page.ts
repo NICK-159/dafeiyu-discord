@@ -63,6 +63,7 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
   .canvas-layer {
     position: fixed;
     inset: 0;
+    z-index: 2;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -106,6 +107,7 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
   .fallback-stage {
     position: fixed;
     inset: 0;
+    z-index: 3;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -164,18 +166,129 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     transition: transform 45ms linear;
   }
   .fallback-hint {
-    font-size: 13px;
-    color: rgba(186, 230, 253, 0.75);
-    background: rgba(15, 23, 42, 0.55);
-    padding: 6px 14px;
-    border-radius: 999px;
-    border: 1px solid rgba(125, 211, 252, 0.25);
+    font-size: 12px;
+    letter-spacing: 0.14em;
+    color: rgba(246, 242, 232, 0.78);
+    background: rgba(7, 13, 25, 0.62);
+    padding: 5px 14px;
+    border-radius: 2px;
+    border: 1px solid rgba(217, 182, 117, 0.26);
   }
+  /* 舞台最底層：極淡柔焦微動封面氛圍（預留日後擴充影片底圖） */
+  #stage-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    overflow: hidden;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 1.1s ease;
+  }
+  #stage-backdrop.active { opacity: 1; }
+  #stage-backdrop::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(to bottom, rgba(6, 15, 29, 0.54) 0%, rgba(6, 15, 29, 0.24) 48%, rgba(6, 15, 29, 0.66) 100%);
+  }
+  #stage-backdrop img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    opacity: 0.26;
+    filter: blur(7px) saturate(0.88) brightness(0.8);
+    transform: scale(1.06);
+    animation: backdrop-drift 28s ease-in-out infinite alternate;
+    will-change: transform;
+  }
+  #stage-backdrop.paused img { animation-play-state: paused; }
+  @keyframes backdrop-drift {
+    from { transform: scale(1.08) translate3d(0, 0, 0); }
+    to { transform: scale(1.15) translate3d(0, -1.2%, 0); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #stage-backdrop { transition: none; }
+    #stage-backdrop img { animation: none; }
+  }
+  /* 深海歌劇院：建築細線框、四角對位標記、巨型鏤空水印與直排題字（全皆不攔截點擊） */
+  #stage-watermark {
+    position: fixed;
+    left: 5%;
+    right: 5%;
+    top: 9%;
+    z-index: 1;
+    text-align: center;
+    font-family: "Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif;
+    font-size: clamp(76px, 18.5vw, 250px);
+    font-weight: 900;
+    line-height: 1;
+    letter-spacing: 0.14em;
+    color: transparent;
+    -webkit-text-stroke: 1.4px rgba(217, 182, 117, 0.34);
+    filter: drop-shadow(0 2px 10px rgba(4, 10, 22, 0.72));
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 66%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 66%, transparent 100%);
+    white-space: nowrap;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  #stage-watermark.multiline {
+    white-space: normal;
+    word-break: break-word;
+    text-wrap: balance;
+    line-height: 1.08;
+    letter-spacing: 0.06em;
+    -webkit-text-stroke-width: 1.2px;
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 76%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 76%, transparent 100%);
+  }
+  #stage-watermark:empty { display: none; }
+  .opera-frame {
+    position: fixed;
+    inset: 18px;
+    border: 1px solid rgba(217, 182, 117, 0.14);
+    pointer-events: none;
+    z-index: 16;
+    display: none;
+  }
+  .opera-corner {
+    position: fixed;
+    width: 12px;
+    height: 12px;
+    border: 0 solid rgba(217, 182, 117, 0.62);
+    pointer-events: none;
+    z-index: 16;
+    display: none;
+  }
+  body.with-song .opera-frame,
+  body.with-song .opera-corner { display: block; }
+  .opera-corner.tl { top: 17px; left: 17px; border-top-width: 1.5px; border-left-width: 1.5px; }
+  .opera-corner.tr { top: 17px; right: 17px; border-top-width: 1.5px; border-right-width: 1.5px; }
+  .opera-corner.bl { bottom: 17px; left: 17px; border-bottom-width: 1.5px; border-left-width: 1.5px; }
+  .opera-corner.br { bottom: 17px; right: 17px; border-bottom-width: 1.5px; border-right-width: 1.5px; }
+  .opera-credit {
+    position: fixed;
+    right: 36px;
+    top: 66px;
+    z-index: 16;
+    writing-mode: vertical-rl;
+    font-family: "Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif;
+    font-size: 12px;
+    letter-spacing: 0.3em;
+    color: rgba(246, 242, 232, 0.42);
+    pointer-events: none;
+    display: none;
+    align-items: center;
+    gap: 12px;
+  }
+  .opera-credit b { color: rgba(217, 182, 117, 0.78); font-weight: 500; }
+  body.with-song .opera-credit { display: flex; }
   .topbar {
     position: fixed;
-    top: 14px;
-    left: 16px;
-    right: 16px;
+    top: 26px;
+    left: 34px;
+    right: 34px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -187,127 +300,224 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 8px;
+    gap: 10px;
   }
   .pill {
-    font-size: 13px;
-    font-weight: 600;
-    padding: 5px 12px;
-    border-radius: 999px;
-    background: rgba(11, 24, 44, 0.78);
-    border: 1px solid rgba(125, 211, 252, 0.35);
-    color: var(--text-sub);
-    backdrop-filter: blur(8px);
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0.04em;
+    padding: 3px 9px;
+    border-radius: 3px;
+    background: rgba(7, 13, 25, 0.56);
+    border: 1px solid rgba(246, 242, 232, 0.14);
+    color: rgba(226, 232, 240, 0.76);
   }
   .pill-btn {
     pointer-events: auto;
     cursor: pointer;
     font-family: inherit;
-    transition: background 150ms ease, border-color 150ms ease;
+    transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
   }
   .pill-btn:hover {
-    background: rgba(30, 58, 108, 0.88);
-    border-color: rgba(125, 211, 252, 0.75);
-    color: #fff;
+    background: rgba(217, 182, 117, 0.16);
+    border-color: rgba(217, 182, 117, 0.55);
+    color: #f6f2e8;
   }
-  .pill.live { border-color: rgba(74, 222, 128, 0.65); color: #bbf7d0; }
-  .pill.warn { border-color: rgba(251, 191, 36, 0.65); color: #fde68a; }
-  .pill.err { border-color: rgba(248, 113, 113, 0.75); color: #fecaca; }
+  .pill.live { border-color: rgba(110, 231, 168, 0.45); color: #bbf7d0; }
+  .pill.warn { border-color: rgba(251, 191, 36, 0.5); color: #fde68a; }
+  .pill.err { border-color: rgba(248, 113, 113, 0.65); color: #fecaca; }
   .subtitle-dock {
     position: fixed;
-    left: 20px;
-    right: 20px;
-    bottom: 20px;
+    left: 44px;
+    right: 44px;
+    bottom: 24px;
     display: flex;
-    justify-content: center;
+    justify-content: flex-start;
     pointer-events: none;
     z-index: 20;
     flex-direction: column;
-    align-items: center;
-    gap: 8px;
+    align-items: flex-start;
+    gap: 10px;
   }
+  /* Spotify 式向上滾動明體歌詞軌，開放反白選取與複製 */
   .lyrics {
+    position: relative;
     width: 100%;
-    max-width: 960px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 4px;
-    text-align: center;
-    font-size: clamp(18px, calc(1.2vw + 1.8vh), 30px);
-    line-height: 1.35;
-    overflow-wrap: anywhere;
+    padding-left: 18px;
+    border-left: 1px solid rgba(217, 182, 117, 0.44);
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .lyrics::before {
+    content: "";
+    position: absolute;
+    left: -4px;
+    top: 56px;
+    width: 7px;
+    height: 7px;
+    background: #d9b675;
+    transform: rotate(45deg);
+    pointer-events: none;
+    /* 疊在 .lyric-clip 的底色之上，菱形才不會被蓋掉半邊 */
+    z-index: 1;
   }
   .lyrics[hidden] { display: none; }
-  .lyric {
-    max-width: 100%;
-    padding: 3px 14px;
-    border-radius: 12px;
-    background: rgba(5, 12, 28, 0.68);
-    opacity: 0;
-    text-shadow: 0 1px 3px #000, 0 0 8px rgba(0, 0, 0, 0.7);
-  }
-  .lyric span {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
+  .lyric-clip {
+    position: relative;
+    height: 146px;
     overflow: hidden;
-    min-height: 1.35em;
+    /* 往右淡出的襯底，貼齊左側金線；上下柔邊由下方 mask 一併處理 */
+    margin-left: -18px;
+    padding-left: 18px;
+    background: linear-gradient(90deg, rgba(7, 15, 29, 0.74) 0%, rgba(7, 15, 29, 0.56) 48%, rgba(7, 15, 29, 0.24) 80%, rgba(7, 15, 29, 0) 100%);
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 18%, #000 84%, transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 18%, #000 84%, transparent 100%);
   }
-  .lyric-now { font-weight: 700; color: #fff; }
-  .lyric-next { font-size: 0.7em; color: #cfe8fb; }
-  .lyric-next span { -webkit-line-clamp: 1; }
+  .lyric-track {
+    display: flex;
+    flex-direction: column;
+    /* 讓各列的 offsetTop 以滾動軌為原點 */
+    position: relative;
+    transition: transform 520ms cubic-bezier(.22, .85, .32, 1);
+    will-change: transform;
+  }
+  .lyric-row {
+    flex: none;
+    /* 面板拉滿寬，只讓文字本身接收指標，空白處的點擊要能落到舞台 */
+    align-self: flex-start;
+    max-width: 100%;
+    pointer-events: auto;
+    /* 每一句都換行完整顯示；單行時在最小列高內垂直置中 */
+    display: flex;
+    align-items: center;
+    min-height: 34px;
+    padding: 6px 0;
+    line-height: 22px;
+    font-family: "Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif;
+    font-size: 15px;
+    letter-spacing: 0.05em;
+    color: rgba(226, 232, 240, 0.88);
+    text-shadow: 0 2px 10px rgba(3, 8, 18, 0.94), 0 1px 2px rgba(0, 0, 0, 0.92);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    opacity: 0.34;
+    cursor: text;
+    user-select: text;
+    -webkit-user-select: text;
+    /* 字級不可做過渡：換句後要立刻量到最終的列高 */
+    transition: opacity 380ms ease, color 380ms ease;
+  }
+  .lyric-row.is-past { opacity: 0.28; }
+  .lyric-row.is-now {
+    min-height: 44px;
+    padding: 0;
+    line-height: 1.3;
+    font-size: clamp(18px, 2vw, 25px);
+    font-weight: 600;
+    color: #fffaf0;
+    opacity: 1;
+  }
+  .lyric-row.is-next { opacity: 0.56; }
+  .lyric-row.is-far { opacity: 0.28; }
+  @media (prefers-reduced-motion: reduce) {
+    .lyric-track, .lyric-row { transition: none; }
+  }
+  @media (max-width: 860px) {
+    #stage-watermark { left: 4%; right: 4%; top: 8%; }
+    .opera-frame, .opera-corner, .opera-credit,
+    body.with-song .opera-frame, body.with-song .opera-corner, body.with-song .opera-credit { display: none; }
+    .topbar { top: 12px; left: 12px; right: 12px; }
+    .subtitle-dock { left: 14px; right: 14px; }
+    .lyrics { padding-left: 14px; }
+    .lyric-clip { height: 124px; margin-left: -14px; padding-left: 14px; }
+    .lyric-row { min-height: 28px; padding: 5px 0; line-height: 18px; font-size: 13px; }
+    .lyric-row.is-now { min-height: 38px; padding: 0; line-height: 1.3; font-size: clamp(16px, 4.2vw, 21px); }
+    .lyrics::before { top: 44px; }
+    .subtitle-card { padding: 10px 14px 12px 16px; }
+  }
   /* 沒有對話時字幕卡不佔位，歌詞才能貼著底部 */
   .subtitle-dock.has-lyrics .subtitle-card:not(.visible) { display: none; }
   .subtitle-card {
+    position: relative;
     width: 100%;
-    max-width: 960px;
-    padding: 16px 22px;
-    border-radius: 18px;
-    background: var(--card-bg);
-    border: 1.5px solid var(--card-border);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
-    backdrop-filter: blur(10px);
+    padding: 12px 18px 14px 20px;
+    border-radius: 2px;
+    background: linear-gradient(90deg, rgba(7, 15, 29, 0.84) 0%, rgba(7, 15, 29, 0.6) 45%, rgba(7, 15, 29, 0.18) 78%, rgba(7, 15, 29, 0) 100%);
+    border-left: 1.5px solid rgba(217, 182, 117, 0.56);
     opacity: 0;
-    transform: translateY(10px);
+    transform: translateY(8px);
+    pointer-events: none;
+    user-select: text;
+    -webkit-user-select: text;
     transition: opacity 220ms ease, transform 220ms ease;
   }
   .subtitle-card.visible {
     opacity: 1;
     transform: translateY(0);
+    pointer-events: auto;
   }
   .sub-header {
     display: flex;
     align-items: center;
     gap: 10px;
     margin-bottom: 6px;
-    font-size: 16px;
-    font-weight: 700;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    color: rgba(217, 182, 117, 0.92);
   }
   .state-badge {
-    font-size: 13px;
-    padding: 2px 10px;
-    border-radius: 999px;
-    background: #38bdf8;
-    color: #082f49;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    padding: 2px 8px;
+    border-radius: 2px;
+    background: rgba(7, 13, 25, 0.68);
+    border: 1px solid rgba(217, 182, 117, 0.34);
+    color: rgba(246, 242, 232, 0.86);
   }
-  .state-badge[data-state="thinking"] { background: #fbbf24; color: #451a03; }
-  .state-badge[data-state="listening"] { background: #4ade80; color: #052e16; }
-  .state-badge[data-state="idle"] { background: #94a3b8; color: #0f172a; }
+  .state-badge::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #e8c98a;
+    flex: none;
+  }
+  .state-badge[data-state="thinking"] { border-color: rgba(246, 196, 83, 0.42); color: #fde68a; }
+  .state-badge[data-state="thinking"]::before { background: #f6c453; animation: badge-pulse 1.2s ease-in-out infinite; }
+  .state-badge[data-state="listening"] { border-color: rgba(110, 231, 168, 0.42); color: #bbf7d0; }
+  .state-badge[data-state="listening"]::before { background: #6ee7a8; }
+  .state-badge[data-state="idle"] { border-color: rgba(246, 242, 232, 0.16); color: rgba(206, 217, 232, 0.68); }
+  .state-badge[data-state="idle"]::before { background: #94a3b8; }
+  @keyframes badge-pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) {
+    .state-badge[data-state="thinking"]::before { animation: none; }
+  }
   .heard-line {
-    font-size: 15px;
-    color: var(--text-sub);
-    margin-bottom: 6px;
-    line-height: 1.4;
+    font-size: 13.5px;
+    color: rgba(206, 217, 232, 0.74);
+    letter-spacing: 0.03em;
+    margin-bottom: 7px;
+    padding-left: 10px;
+    border-left: 1px solid rgba(206, 217, 232, 0.24);
+    line-height: 1.45;
     white-space: pre-line;
+    cursor: text;
   }
   .reply-line {
-    font-size: clamp(20px, 2.8vw, 30px);
-    font-weight: 700;
-    line-height: 1.45;
-    color: #ffffff;
-    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+    font-family: "Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif;
+    font-size: clamp(19px, 2.3vw, 27px);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    line-height: 1.48;
+    color: #fffaf0;
+    text-shadow: 0 2px 10px rgba(3, 8, 18, 0.92), 0 1px 2px rgba(0, 0, 0, 0.9);
     word-break: break-word;
+    cursor: text;
   }
   .error-banner {
     position: fixed;
@@ -316,20 +526,29 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     align-items: center;
     justify-content: center;
     padding: 24px;
-    background: rgba(7, 20, 38, 0.88);
+    background: rgba(5, 12, 24, 0.88);
     z-index: 40;
   }
   .error-banner.visible { display: flex; }
   .error-box {
     max-width: 520px;
     padding: 22px 26px;
-    border-radius: 16px;
-    background: #0f172a;
-    border: 1.5px solid rgba(248, 113, 113, 0.6);
+    border-radius: 2px;
+    background: rgba(7, 15, 29, 0.94);
+    border: 1px solid rgba(248, 113, 113, 0.36);
+    border-top: 2px solid rgba(248, 113, 113, 0.78);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
     line-height: 1.6;
   }
-  .error-title { font-size: 18px; font-weight: 700; margin-bottom: 8px; color: #fecaca; }
-  .error-detail { font-size: 14px; color: #e2e8f0; }
+  .error-title {
+    font-family: "Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif;
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    margin-bottom: 8px;
+    color: #fecaca;
+  }
+  .error-detail { font-size: 13.5px; color: rgba(226, 232, 240, 0.86); }
 ${microphoneStyle}
 ${playerStyle}
   ${options.allowDevPreview ? previewStyle : ""}
@@ -338,6 +557,14 @@ ${playerStyle}
 <body>
   ${playerMarkup}
   ${microphoneMarkup}
+  <div id="stage-backdrop" aria-hidden="true"><img id="stage-backdrop-img" alt="" /></div>
+  <div id="stage-watermark" aria-hidden="true"></div>
+  <div class="opera-frame" aria-hidden="true"></div>
+  <i class="opera-corner tl" aria-hidden="true"></i>
+  <i class="opera-corner tr" aria-hidden="true"></i>
+  <i class="opera-corner bl" aria-hidden="true"></i>
+  <i class="opera-corner br" aria-hidden="true"></i>
+  <div class="opera-credit" aria-hidden="true"><b>大肥魚</b><span>深海歌劇院・實況翻唱</span></div>
   <div class="canvas-layer">
     <canvas id="stage-fx" aria-hidden="true"></canvas>
     <canvas id="live2d-canvas" hidden></canvas>
@@ -366,8 +593,9 @@ ${playerStyle}
 
   <div id="subtitle-dock" class="subtitle-dock">
     <div id="lyrics" class="lyrics" hidden>
-      <div id="lyric-now" class="lyric lyric-now"><span></span></div>
-      <div id="lyric-next" class="lyric lyric-next"><span></span></div>
+      <div class="lyric-clip">
+        <div id="lyric-track" class="lyric-track"></div>
+      </div>
     </div>
     <div id="subtitle-card" class="subtitle-card">
       <div class="sub-header">
@@ -411,8 +639,7 @@ ${playerStyle}
       subtitleDock: document.getElementById("subtitle-dock"),
       subtitleCard: document.getElementById("subtitle-card"),
       lyrics: document.getElementById("lyrics"),
-      lyricNow: document.getElementById("lyric-now"),
-      lyricNext: document.getElementById("lyric-next"),
+      lyricTrack: document.getElementById("lyric-track"),
       stateBadge: document.getElementById("state-badge"),
       heardLine: document.getElementById("heard-line"),
       replyLine: document.getElementById("reply-line"),
@@ -628,7 +855,9 @@ ${playerStyle}
         els.replyLine.textContent = "";
       }
 
-      const hasContent = Boolean(room.replyText || room.userText || st !== "idle");
+      const isIdleSongTitle = st === "idle" && !room.userText &&
+        typeof room.replyText === "string" && room.replyText.startsWith("♪ ");
+      const hasContent = Boolean(!isIdleSongTitle && (room.replyText || room.userText || st !== "idle"));
       if (hasContent) {
         els.subtitleCard.classList.add("visible");
         if (st === "idle") {
@@ -727,8 +956,12 @@ ${playerStyle}
     }
 
     const lyricMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    let lyricSource = null;
+    let lyricActiveIdx = null; // null 代表這首歌還沒排版過（-1 是尚未開唱）
+    // 寬度改變會讓換行數改變：下一幀當成第一次排版重量，直接就位不滑動。只用系統字型，不必等字型載入。
+    window.addEventListener("resize", () => { lyricActiveIdx = null; });
 
-    // 每幀呼叫，只在內容改變時寫 DOM。歌詞是外部文字，只用 textContent。
+    // 每幀呼叫，只在內容或當前句改變時寫 DOM。歌詞是外部文字，只用 textContent。
     function renderLyrics(nowMs) {
       const lines = stageState.singing && !stageState.lyricsOff ? stageState.lipSync?.lyrics : null;
       const on = Boolean(lines?.length);
@@ -736,13 +969,44 @@ ${playerStyle}
         els.lyrics.hidden = !on;
         els.subtitleDock.classList.toggle("has-lyrics", on);
       }
-      if (!on) return;
-      const view = lyricView(lines, nowMs - stageState.lipSyncLocalStart, lyricMotion?.matches ? 0 : 200);
-      for (const [box, text, alpha] of [[els.lyricNow, view.now, view.nowAlpha], [els.lyricNext, view.next, view.nextAlpha]]) {
-        if (box.firstElementChild.textContent !== text) box.firstElementChild.textContent = text;
-        const opacity = alpha.toFixed(2);
-        if (box.style.opacity !== opacity) box.style.opacity = opacity;
+      if (!on) {
+        if (lyricSource !== null) {
+          lyricSource = null;
+          lyricActiveIdx = null;
+          els.lyricTrack.textContent = "";
+        }
+        return;
       }
+      const reel = lyricReel(lines, nowMs - stageState.lipSyncLocalStart);
+      if (!reel.texts.length) return;
+      if (lyricSource !== lines) {
+        lyricSource = lines;
+        lyricActiveIdx = null;
+        els.lyricTrack.textContent = "";
+        for (const text of reel.texts) {
+          const row = document.createElement("div");
+          row.className = "lyric-row";
+          row.textContent = text;
+          els.lyricTrack.appendChild(row);
+        }
+      }
+      const focusIdx = reel.singing ? reel.active : -1;
+      if (focusIdx === lyricActiveIdx) return;
+      const firstLayout = lyricActiveIdx === null;
+      lyricActiveIdx = focusIdx;
+      const children = els.lyricTrack.children;
+      const narrow = window.innerWidth <= 860;
+      const rowH = narrow ? 28 : 34;
+      const scrollIdx = reel.singing ? reel.active : Math.max(0, reel.nextIdx);
+      for (let i = 0; i < children.length; i++) {
+        const d = reel.singing ? i - reel.active : i - scrollIdx + 1;
+        children[i].className = "lyric-row " + (reel.singing && d === 0 ? "is-now" : d < 0 ? "is-past" : d === 1 ? "is-next" : "is-far");
+      }
+      // 各列高度隨換行數而定，class 全部更新完才能量聚焦列的位置
+      const ty = lyricTrackOffset(rowH, children[scrollIdx].offsetTop);
+      // 新歌第一次排版直接就位，不從上一首的位置滑過來
+      els.lyricTrack.style.transition = firstLayout || lyricMotion?.matches ? "none" : "";
+      els.lyricTrack.style.transform = "translateY(" + ty + "px)";
     }
 
     function computeBlinkValue(nowMs) {

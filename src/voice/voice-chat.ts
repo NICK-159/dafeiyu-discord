@@ -5,7 +5,7 @@ import { voicePreferences, type WorkingMemory } from "../memory/working.js";
 import type { AsrProvider } from "./asr.js";
 import type { SongRenderer } from "./song-renderer.js";
 import { SingingSession } from "./singing.js";
-import { progressTime } from "./song-eta.js";
+import { preparingText, songRequest } from "./song-eta.js";
 import { sanitizeSpeaker, type Replier } from "../core/chat.js";
 import { stripLeadingMoodTags, type VoiceTextBridgeContext } from "../discord/liveness.js";
 import type { OverlayUpdate } from "../live2d/overlay.js";
@@ -365,6 +365,8 @@ export interface VoiceChatPipelineOptions {
   interruptWords?: readonly string[];
   now?: () => number;
   onOverlayEvent?: (event: OverlayUpdate) => void;
+  /** 選填：從本機快取解析點歌者顯示名稱，供舞台播放器呈現。 */
+  resolveMemberName?: (guildId: string, userId: string) => string | undefined;
   getGuildPersonaSection?: (guildId: string) => string | undefined;
   getActivityContext?: (guildId: string, channelId: string) => string | undefined;
   /** 取得同伺服器剛才文字頻道的近期對話與暫存貼圖脈絡（選填）。 */
@@ -527,6 +529,7 @@ export class VoiceChatPipeline {
   /** 立即中止該伺服器進行中的生成、TTS 合成、語音播放與待聚合佇列（供 /stop 或插話呼叫）。 */
   cancelGuild(guildId: string): void {
     const state = this.getState(guildId);
+    const singing = state.activeTurn?.singing;
     for (const request of state.textRequests) request.abort();
     state.textRequests.clear();
     state.queue?.stop();
@@ -540,7 +543,7 @@ export class VoiceChatPipeline {
       state.abortController = null;
     }
     this.options.voice.stopPlayback(guildId);
-    this.options.onOverlayEvent?.({ state: "idle", guildId });
+    this.options.onOverlayEvent?.({ state: "idle", ...(singing ? { speaker: "", userText: "" } : {}), guildId });
   }
 
   /** 徹底清除該伺服器的語音狀態與旁聽暫存（供 /reset、/leave 或斷線時呼叫）。 */
@@ -582,12 +585,15 @@ export class VoiceChatPipeline {
       const { gen, turn } = this.startNewGeneration(guildId, new Set([owner]));
       turn.singing = true;
       return () => {
-        onOverlayEvent?.({ state: "idle", guildId });
+        onOverlayEvent?.({ state: "idle", speaker: "", userText: "", guildId });
         this.finishTurnAndContinue(guildId, state, gen);
       };
-    }, (channelId, phase, replyText) => {
+    }, (channelId, phase, replyText, request) => {
       if (phase === "thinking") this.log("唱歌 " + replyText);
-      onOverlayEvent?.({ state: phase, replyText, guildId, channelId });
+      const heard = request
+        ? songRequest(request.title, this.options.resolveMemberName?.(guildId, request.owner))
+        : { speaker: "", userText: "" };
+      onOverlayEvent?.({ state: phase, replyText, ...heard, guildId, channelId });
     });
   }
 
@@ -604,11 +610,19 @@ export class VoiceChatPipeline {
 
   activityPlayer(guildId: string, viewer: string, channel: string, command?: StageCommand) {
     const state = this.guildStates.get(guildId);
-    const track = state?.activeTurn?.voiceSong ?? state?.queue?.currentTrack();
+    const voiceSong = state?.activeTurn?.voiceSong;
+    const track = voiceSong ?? state?.queue?.currentTrack();
     if (!track || track.channel !== channel) return;
     const bot = this.options.voice.getStatus(guildId);
     if (!bot?.connected || bot.channelId !== channel) return;
-    return stagePlayback(track, viewer, command);
+    if (command?.action === "skip") {
+      if (track.owner !== viewer || command.songId !== track.id) return { error: "只有目前這首歌的點歌者可以操作。" };
+      if (voiceSong) state!.abortController?.abort();
+      else state?.queue?.skipCurrent(viewer, channel, command.songId);
+      return;
+    }
+    const requester = this.options.resolveMemberName?.(guildId, track.owner);
+    return stagePlayback(track, viewer, command, requester);
   }
 
   async controlSong(guildId: string, userId: string, command: PlayerCommand) {
@@ -771,12 +785,11 @@ export class VoiceChatPipeline {
       ? songs?.action(owner, batch.combinedText) : undefined;
     if (songs && action && tts) {
       turn.singing = true;
-      const show = (replyText: string, mode: "speaking" | "thinking") => {
-        this.options.onOverlayEvent?.({
-          state: mode, speaker: batch.overlaySpeaker, userText: batch.overlayUserText,
-          replyText, guildId, channelId: batch.channelId,
-        });
+      const show = (replyText: string, mode: "speaking" | "thinking",
+        heard = { speaker: batch.overlaySpeaker, userText: batch.overlayUserText }) => {
+        this.options.onOverlayEvent?.({ state: mode, ...heard, replyText, guildId, channelId: batch.channelId });
       };
+      const request = action.kind === "sing" ? songRequest(action.song.title, batch.overlaySpeaker) : undefined;
       const say = async (text: string, taggedText = text) => {
         const pcm = await tts.synthesizeToPcm48k(tts.speechLangTags ? taggedText : text, { signal });
         if (signal.aborted) return false;
@@ -788,14 +801,14 @@ export class VoiceChatPipeline {
         const announce = async (text: string, taggedText?: string) => {
           const ok = await say(text, taggedText);
           if (ok && !signal.aborted && action.kind === "sing") {
-            show("正在準備伴奏和歌聲…", "thinking");
+            show("正在準備伴奏和歌聲…", "thinking", request);
             renderStart = Date.now();
           }
           return ok;
         };
         await songs.perform(action, owner, signal, announce, async (title, pcm) => {
           this.log("Giant + RVC C 歌曲準備耗時 " + (Date.now() - renderStart) + " ms");
-          show("♪ " + title, "speaking");
+          show("♪ " + title, "speaking", { speaker: "", userText: "" });
           try {
             await voice.playPcmAndWait(guildId, pcm, signal, this.options.stagePlayerEnabled ? playback => {
               turn.voiceSong = {
@@ -808,9 +821,9 @@ export class VoiceChatPipeline {
           }
         }, (stage, eta, retryAt) => {
           if (signal.aborted) return;
-          const status = stage + "｜" + progressTime(eta, retryAt);
+          const status = preparingText(stage, eta, retryAt);
           this.log("唱歌 " + status);
-          show(status, "thinking");
+          show(status, "thinking", request);
         });
       } catch (error) {
         if (!signal.aborted) {

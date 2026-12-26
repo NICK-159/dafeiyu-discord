@@ -292,6 +292,15 @@ export function parseGsvEmotions(
 export const GSV_MIXED_LANG_MODES = ["single", "segments"] as const;
 export type GsvMixedLangMode = (typeof GSV_MIXED_LANG_MODES)[number];
 
+export const GSV_CLARITY_EQ_PROFILES = [
+  "v1",
+  "claude",
+  "claude-noshelf",
+  "natural",
+  "natural-noshelf",
+] as const;
+export type GsvClarityEqProfile = (typeof GSV_CLARITY_EQ_PROFILES)[number];
+
 export interface GptSovitsTtsConfig {
   /** GPT-SoVITS 專用 Python 直譯器。 */
   python: string;
@@ -308,6 +317,14 @@ export interface GptSovitsTtsConfig {
   seed: number;
   /** 語速倍率（1.0 為原速）。 */
   speed: number;
+  /** 語意取樣參數（調低可降低吞音與字音飄移，預設沿用官方 15 / 1 / 1 / 1.35）。 */
+  topK?: number;
+  topP?: number;
+  temperature?: number;
+  repetitionPenalty?: number;
+  /** 語音清晰度等化（EQ）強度（0～1；0 表示關閉）與曲線。 */
+  clarityEq?: number;
+  clarityEqProfile?: GsvClarityEqProfile;
   /** 可切換的情緒參考音（TTS_GSV_EMOTIONS）；空陣列表示只用預設參考音，行為與未支援情緒前相同。 */
   emotions: GsvEmotionConfig[];
   /** 多語句子的合成方式（TTS_GSV_MIXED_LANG）；單一語言的句子不受影響。 */
@@ -761,6 +778,19 @@ function loadVoiceConfig(env: Env): VoiceConfig {
     }
 
     if (pythonRaw && repoRaw && refAudioRaw && refTextRaw) {
+      const topK = readInt(env, "TTS_GSV_TOP_K", 15, 1, 100);
+      const topP = readFloat(env, "TTS_GSV_TOP_P", 1, 0.05, 1);
+      const temperature = readFloat(env, "TTS_GSV_TEMPERATURE", 1, 0.05, 2);
+      const repetitionPenalty = readFloat(env, "TTS_GSV_REPETITION_PENALTY", 1.35, 1, 2);
+      const clarityEq = readFloat(env, "TTS_GSV_CLARITY_EQ", 0, 0, 1);
+      const clarityEqProfileRaw = env.TTS_GSV_CLARITY_EQ_PROFILE?.trim().toLowerCase() || "v1";
+      const clarityEqProfile = GSV_CLARITY_EQ_PROFILES.find((p) => p === clarityEqProfileRaw);
+      if (!clarityEqProfile) {
+        throw new ConfigError(
+          `TTS_GSV_CLARITY_EQ_PROFILE 只支援 ${GSV_CLARITY_EQ_PROFILES.join("、")}`,
+        );
+      }
+
       gptSovits = {
         python: resolvePersonaPath(pythonRaw),
         repo: resolvePersonaPath(repoRaw),
@@ -772,6 +802,12 @@ function loadVoiceConfig(env: Env): VoiceConfig {
         device: gsvDeviceRaw,
         seed: readInt(env, "TTS_GSV_SEED", 42, 0, 2147483647),
         speed: readFloat(env, "TTS_GSV_SPEED", 1.0, 0.5, 2),
+        topK,
+        topP,
+        temperature,
+        repetitionPenalty,
+        clarityEq,
+        clarityEqProfile,
         emotions,
         mixedLang,
         pauseRepair: readBool(env, "TTS_GSV_PAUSE_REPAIR", true),

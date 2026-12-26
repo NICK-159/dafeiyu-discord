@@ -225,7 +225,7 @@ def load_rvc(cfg):
     return vc, model
 
 
-def convert(cfg, job, vc, model):
+def convert(cfg, job, vc, model, extra_backing=None):
     from concurrent.futures import ThreadPoolExecutor
 
     import soxr
@@ -289,7 +289,10 @@ def convert(cfg, job, vc, model):
     y *= vocal_scale
     # 伴奏加入前只留下 20 Hz 人聲強度，讓舞台在間奏時閉嘴。
     levels = rms(y[:frames, None], RATE // 20)
-    mix = (fit(music) * .75 + .85 * y[:, None])[:frames]
+    if extra_backing is not None:
+        mix = (fit(music) * .75 + .85 * (y[:, None] + extra_backing[:n]))[:frames]
+    else:
+        mix = (fit(music) * .75 + .85 * y[:, None])[:frames]
     # 母帶還要配置整首長度的增益曲線，先放掉用不到的分軌與人聲。
     del music, samples, y
     fade_frames = min(1200, frames // 2)

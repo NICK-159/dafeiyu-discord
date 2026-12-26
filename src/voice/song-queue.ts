@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Song, SongRenderer } from "./song-renderer.js";
 import type { SongPlayback, VoiceController } from "./voice.js";
-import { progressTime } from "./song-eta.js";
+import { preparingText, progressTime, songStep } from "./song-eta.js";
 import { songMessage } from "./song-error.js";
 
 export interface SongView {
@@ -39,7 +39,7 @@ export type PlaybackCommand = {
   value?: number;
 };
 
-export type StageCommand = PlaybackCommand & { songId: string };
+export type StageCommand = (PlaybackCommand | { action: "skip" }) & { songId: string };
 
 export interface PlayerCommand {
   action: PlayerAction;
@@ -89,16 +89,21 @@ export interface StageTrack {
 }
 
 // 文字與語音點歌共用權限檢查。每次操作核對歌曲 ID，避免舊的滑桿影響下一首。
-export function stagePlayback(track: StageTrack, viewer: string, command?: StageCommand) {
+export function stagePlayback(track: StageTrack, viewer: string, command?: StageCommand, requester?: string) {
   const canControl = track.owner === viewer;
   const duration = track.bytes / pcmBytesPerSecond;
   if (command) {
     if (!canControl || command.songId !== track.id) return { error: "只有目前這首歌的點歌者可以操作。" };
+    if (command.action === "skip") return { error: "目前無法跳過這首歌。" };
     const error = adjust(track.playback, duration, command);
     if (error) return { error };
   }
   const { position, volume, paused } = track.playback;
-  const info = { title: track.title, duration, position, paused, ...(track.videoId ? { videoId: track.videoId } : {}) };
+  const info = {
+    title: track.title, duration, position, paused,
+    ...(track.videoId ? { videoId: track.videoId } : {}),
+    ...(requester ? { requester } : {}),
+  };
   return canControl ? { ...info, canControl, songId: track.id, volume } : { ...info, canControl };
 }
 
@@ -130,7 +135,9 @@ export class GuildSongQueue {
 
   constructor(private readonly guild: string, private readonly voice: VoiceController, private readonly renderer: SongRenderer,
     private readonly occupy: (user: string) => (() => void) | undefined,
-    private readonly show: (channel: string, state: "thinking" | "speaking", text: string) => void) {}
+    // request 只在準備階段帶入；沒帶時舞台要清掉「誰點了什麼」。
+    private readonly show: (channel: string, state: "thinking" | "speaking", text: string,
+      request?: { owner: string; title: string }) => void) {}
 
   private waitSeconds(ahead: number) {
     const head = this.items[0];
@@ -242,12 +249,14 @@ export class GuildSongQueue {
       const pcm = await this.renderer.render(item.song, signal, (step, eta, retryAt) => {
         if (signal.aborted) return;
         const retryChanged = item.retryAt !== retryAt;
-        item.status = step;
+        item.status = songStep(step);
         item.eta = eta;
         item.retryAt = retryAt;
         // 等待開始、結束時立即更新私人訊息，其餘倒數沿用三秒更新。
         if (retryChanged && item.panels.length) this.publish(item);
-        if (item === this.items[0]) this.show(item.channel, "thinking", step + "｜" + progressTime(eta, retryAt));
+        if (item === this.items[0]) {
+          this.show(item.channel, "thinking", preparingText(step, eta, retryAt), { owner: item.owner, title: item.song.title });
+        }
       });
       if (signal.aborted) return;
       clearInterval(item.timer);
@@ -323,6 +332,16 @@ export class GuildSongQueue {
     const first = this.items[0];
     if (!first) return false;
     if (first.owner === user) this.finish(first, "已停止這次點歌。");
+    return true;
+  }
+
+  /** 舞台「跳過」按鈕：只允許本人跳過正在播放中的這一首。 */
+  skipCurrent(owner: string, channel: string, songId: string) {
+    const first = this.items[0];
+    if (!first || first.id !== songId || first.owner !== owner || first.channel !== channel || first.phase !== "playing") {
+      return false;
+    }
+    this.finish(first, "已跳過這首歌。");
     return true;
   }
 

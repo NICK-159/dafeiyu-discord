@@ -1,114 +1,212 @@
-// 播放列留在同一個舞台，字幕與角色依實際高度挪出空間。
+// 播放列留在同一個舞台（深海歌劇院版型），字幕與角色依實際高度挪出空間。
+// 點歌者與聽眾共用完全相同的三欄網格與高度，切換身分時零位移。
 export const playerStyle = `
-#song-player[hidden], #song-player [hidden] {display:none}
+#song-player[hidden], #song-player [hidden], #song-player input[hidden] {display:none}
 #song-player {
-  --mint:#69f1d9; --dim:#bad3e9;
+  --gold:#d9b675; --ivory:#f6f2e8; --dim:#ced9e899;
+  --panel-bg:rgba(7,13,25,0.78); --panel-line:rgba(217,182,117,0.24);
   position:fixed; inset:auto 0 0; z-index:25;
-  padding:0 16px max(12px, env(safe-area-inset-bottom));
+  padding:0 36px max(26px, env(safe-area-inset-bottom));
   pointer-events:none;
 }
 #song-player .deck {
-  display:grid; grid-template-columns:auto minmax(0,1fr); column-gap:16px; align-items:center;
-  grid-template-areas:"art title" "art tools" "feedback feedback";
-  pointer-events:auto; max-width:960px; margin:auto; padding:12px 20px 9px;
-  border:1px solid #6ed9f052; border-radius:18px;
-  background:linear-gradient(110deg,#0d303ff5,#0a1932f5 60%);
-  box-shadow:0 8px 24px #020a1970;
+  pointer-events:auto; max-width:1280px; width:100%; min-width:0; margin:0 auto;
+  display:grid; grid-template-columns:minmax(0,1fr) minmax(380px,1.8fr) 168px;
+  column-gap:22px; align-items:center;
 }
+#song-player .sleeve-group {display:flex; align-items:center; gap:30px; min-width:0}
+#song-player .sleeve {position:relative; width:56px; height:56px; flex:none}
+#song-player .sleeve.wide {width:84px; height:48px}
+#song-player .sleeve-disc {
+  position:absolute; left:22px; top:3px; width:50px; height:50px; border-radius:50%;
+  background:radial-gradient(circle at 50% 50%, #d9b675 0 11%, #1a2232 11.5% 13.5%, #070a10 14% 100%);
+  box-shadow:inset 0 0 0 1px #ffffff14, 0 4px 12px #000000a6;
+  animation:song-spin 11s linear infinite;
+}
+#song-player .sleeve.wide .sleeve-disc {left:54px; top:2px; width:44px; height:44px}
+#song-player .sleeve-disc::before {
+  content:""; position:absolute; inset:0; border-radius:50%;
+  background:
+    repeating-radial-gradient(circle at 50% 50%, #ffffff0a 0 1px, transparent 1px 3px),
+    conic-gradient(from 25deg, transparent 0 38deg, #ffffff28 56deg, transparent 74deg 215deg, #ffffff1c 236deg, transparent 254deg);
+}
+#song-player .sleeve-disc::after {
+  content:""; position:absolute; left:50%; top:50%; width:5px; height:5px;
+  transform:translate(-50%,-50%); border-radius:50%; background:#070b12;
+}
+#song-player .deck.paused .sleeve-disc,
+#song-player .deck.paused .d-eq i {animation-play-state:paused}
+@keyframes song-spin {from{transform:rotate(0deg)} to{transform:rotate(360deg)}}
+@keyframes song-eq {0%,100%{transform:scaleY(0.28)} 50%{transform:scaleY(1)}}
 #song-player .cover {
-  grid-area:art; height:64px; aspect-ratio:1; position:relative; overflow:hidden;
-  border-radius:10px; background:#112940; box-shadow:0 0 0 1px #9be5ff2e;
+  position:relative; z-index:2; width:56px; height:56px; overflow:hidden;
+  border:1px solid rgba(217,182,117,0.44); background:#0c1c34;
+  box-shadow:0 8px 20px #00000090;
 }
-#song-player .cover.wide {aspect-ratio:16/9; background:linear-gradient(160deg,#22b6bb,#16436b 70%)}
-#song-player .cover svg,#song-player .cover img {display:block; width:100%; height:100%; object-fit:cover}
-#song-player .cover img {position:absolute;inset:0}
-#song-player .deck.listener .cover {height:44px}
-#song-player .headline {grid-area:title; min-width:0}
-#song-player .tools, #song-player progress {grid-area:tools; min-width:0}
-#song-player .feedback {grid-area:feedback}
-#song-player .headline, #song-player .transport, #song-player .volume-row {
-  display:flex; align-items:center; gap:10px;
+#song-player .cover.wide {width:84px; height:48px}
+#song-player .cover svg, #song-player .cover img {display:block; width:100%; height:100%; object-fit:cover}
+#song-player .cover img {position:absolute; inset:0}
+#song-player .s-meta {min-width:0; display:flex; flex-direction:column; gap:3px}
+#song-player .s-eyebrow {
+  font-size:11px; letter-spacing:0.06em; color:var(--gold);
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  user-select:text; -webkit-user-select:text; cursor:text;
 }
-#song-player .state {display:flex; align-items:center; gap:6px; color:var(--mint); font-size:13px; white-space:nowrap}
-#song-player .state svg {width:18px;height:18px}
-#song-player #song-title {font-weight:600; flex:1; font-size:16px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis}
-#song-player .time {color:var(--dim); font:13px ui-monospace,monospace;white-space:nowrap}
-#song-player #song-time {color:var(--mint)}
-#song-player .volume-row svg {width:19px; flex:none}
-#song-player .volume-row output {min-width:4ch;text-align:right; font:13px ui-monospace,monospace}
-#song-player .transport {gap:6px}
-#song-player button {display:grid; place-items:center; width:40px; height:40px; border:0; cursor:pointer;
-  background:transparent; color:#e2f1fa; border-radius:50%; padding:0}
-#song-player button:hover {background:#ffffff1a}
-#song-player button:active {transform:scale(.95)}
-#song-player button svg {width:27px;height:27px}
-#song-player #song-toggle {color:#082338;background:var(--mint)}
-#song-player #song-toggle svg {width:24px;height:24px}
-#song-player .feedback {color:#fed48c; font-size:13px; margin:4px 0 0}
+#song-player #song-title {
+  font-family:"Noto Serif TC","Songti TC","PMingLiU",Georgia,serif;
+  font-size:17px; font-weight:600; color:var(--ivory); letter-spacing:0.03em;
+  line-height:1.25; margin-block:0.11em; white-space:normal; overflow-wrap:anywhere; overflow:hidden;
+  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2;
+  user-select:text; -webkit-user-select:text; cursor:text;
+}
+#song-player .deck-center {
+  display:flex; flex-direction:column; align-items:center; justify-content:flex-end; gap:6px;
+  width:100%; min-width:0; height:78px; padding:8px 18px 10px;
+  background:var(--panel-bg); border:1px solid var(--panel-line);
+}
+#song-player .transport {display:flex; align-items:center; justify-content:center; gap:6px; height:36px}
+#song-player .d-listener-status {
+  display:none; align-items:center; justify-content:center; gap:10px; height:36px;
+  font-size:12px; letter-spacing:0.12em; color:rgba(246,242,232,0.8);
+}
+#song-player .d-eq {display:inline-flex; align-items:flex-end; gap:2.5px; height:11px}
+#song-player .d-eq i {
+  display:block; width:2px; height:100%; background:var(--gold); border-radius:1px;
+  transform-origin:bottom; animation:song-eq 1.05s ease-in-out infinite;
+}
+#song-player .d-eq i:nth-child(2){animation-duration:.82s; animation-delay:-.2s}
+#song-player .d-eq i:nth-child(3){animation-duration:1.18s; animation-delay:-.45s}
+#song-player .d-eq i:nth-child(4){animation-duration:.9s; animation-delay:-.12s}
+#song-player .deck.listener .transport {display:none}
+#song-player .deck.listener .d-listener-status {display:flex}
+#song-player button {
+  display:grid; place-items:center; width:34px; height:34px; border:0; padding:0;
+  cursor:pointer; background:transparent; color:rgba(246,242,232,0.82); border-radius:50%;
+  transition:background 140ms, color 140ms, transform 100ms;
+}
+#song-player button:hover {background:rgba(217,182,117,0.12); color:var(--ivory)}
+#song-player button:active {transform:scale(.94)}
+#song-player button svg {width:20px; height:20px}
+#song-player button[data-jump] svg {width:24px; height:24px}
+#song-player #song-toggle {
+  width:36px; height:36px; margin:0 4px; background:var(--gold); color:#091220;
+}
+#song-player #song-toggle:hover {background:#e8c98a; color:#091220}
+#song-player #song-toggle svg {width:15px; height:15px}
+#song-player .d-bar-row {
+  width:100%; display:flex; align-items:center; gap:12px; height:16px;
+}
+#song-player .time {
+  color:var(--dim); font:11px "Cascadia Mono","Consolas",ui-monospace,monospace;
+  font-variant-numeric:tabular-nums; white-space:nowrap;
+}
+#song-player #song-time {color:var(--ivory); font-weight:500}
+#song-player .bar-slot {position:relative; flex:1; display:flex; align-items:center; min-width:0; height:16px}
+#song-player progress {
+  display:block; width:100%; height:3px; margin:0; border:0; border-radius:2px;
+  overflow:hidden; background:rgba(217,182,117,0.22); accent-color:var(--gold);
+}
+#song-player progress::-webkit-progress-bar {background:rgba(217,182,117,0.22)}
+#song-player progress::-webkit-progress-value {background:var(--gold)}
+#song-player progress::-moz-progress-bar {background:var(--gold)}
+#song-player input[type="range"] {
+  appearance:none; -webkit-appearance:none; width:100%; min-width:0; margin:0; background:none;
+  display:block; height:24px; cursor:pointer; touch-action:none; --fill:0%; accent-color:var(--gold);
+}
+#song-player input[type="range"]::-webkit-slider-runnable-track {
+  height:3px; border-radius:2px;
+  background:linear-gradient(to right, var(--gold) var(--fill), rgba(217,182,117,0.22) var(--fill));
+}
+#song-player input[type="range"]::-webkit-slider-thumb {
+  appearance:none; -webkit-appearance:none; width:9px; height:9px; border-radius:1px;
+  background:var(--ivory); border:1.5px solid var(--gold);
+  margin-top:-3px; transform:rotate(45deg);
+}
+#song-player input[type="range"]::-moz-range-track {height:3px; border-radius:2px; background:rgba(217,182,117,0.22)}
+#song-player input[type="range"]::-moz-range-progress {height:3px; border-radius:2px; background:var(--gold)}
+#song-player input[type="range"]::-moz-range-thumb {
+  width:9px; height:9px; border-radius:1px; background:var(--ivory); border:1.5px solid var(--gold);
+  transform:rotate(45deg);
+}
+#song-player .d-vol-box {
+  display:flex; align-items:center; justify-content:center; min-width:0; height:78px; padding:0 14px;
+  background:var(--panel-bg); border:1px solid var(--panel-line);
+}
+#song-player .volume-row {display:flex; align-items:center; gap:8px; width:100%; min-width:0; color:rgba(246,242,232,0.75)}
+#song-player .volume-row input[type="range"] {flex:1; width:auto; min-width:0}
+#song-player .volume-row svg {width:15px; height:15px; flex:none}
+#song-player .volume-row output {
+  min-width:3.5ch; text-align:right; color:rgba(206,217,232,0.68);
+  font:10.5px "Cascadia Mono","Consolas",ui-monospace,monospace; font-variant-numeric:tabular-nums;
+}
+#song-player .d-listener-tag {
+  display:none; flex-direction:column; align-items:center; justify-content:center; gap:3px;
+  text-align:center; font-size:11px; letter-spacing:0.12em; color:rgba(217,182,117,0.88);
+  min-width:0;
+}
+#song-player .d-listener-tag span {
+  font-size:10px; letter-spacing:0.04em; color:rgba(206,217,232,0.62);
+  max-width:140px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+#song-player .deck.listener .volume-row {display:none}
+#song-player .deck.listener .d-listener-tag {display:flex}
+#song-player .feedback {
+  pointer-events:auto; max-width:1280px; margin:5px auto 0; min-height:0;
+  color:#fed48c; font-size:12px; text-align:center;
+}
 #song-player .feedback:empty {display:none}
-#song-player progress {display:block; width:100%; height:5px; margin:10px 0 3px; border:0;
-  border-radius:8px; overflow:hidden; background:#34485f; accent-color:var(--mint)}
-#song-player progress::-webkit-progress-bar {background:#34485f}
-#song-player progress::-webkit-progress-value {background:var(--mint)}
-#song-player progress::-moz-progress-bar {background:var(--mint)}
-#song-player input {appearance:none;-webkit-appearance:none;width:100%;min-width:0; margin:0;background:none;
-  display:block;height:38px;cursor:pointer;touch-action:none; --fill:0%; accent-color:var(--mint)}
-#song-player input::-webkit-slider-runnable-track {
-  height:6px;border-radius:10px;background:linear-gradient(to right,var(--mint) var(--fill),#34485f var(--fill))}
-#song-player input::-webkit-slider-thumb {
-  appearance:none;-webkit-appearance:none;width:18px;height:18px;border-radius:50%;background:#fff;
-  margin-top:-6px;box-shadow:0 0 0 4px #63f1d426,0 2px 6px #0006}
-#song-player input:active::-webkit-slider-thumb {box-shadow:0 0 0 8px #63f1d438}
-#song-player input::-moz-range-track {height:6px;border-radius:8px;background:#34485f}
-#song-player input::-moz-range-progress {height:6px;border-radius:8px;background:var(--mint)}
-#song-player input::-moz-range-thumb {width:18px;height:18px;border:0;border-radius:50%;background:white}
-#song-player :focus-visible {outline:2px solid var(--mint);outline-offset:3px;border-radius:8px}
-#song-player .tools {display:grid; align-items:center; gap:18px; grid-template-columns:auto minmax(0,1fr) minmax(140px,24%); margin-top:6px}
-#song-player .volume-row {width:100%}
+#song-player :focus-visible {outline:1.5px solid var(--gold); outline-offset:2px}
 body.with-song .subtitle-card.song-only {display:none}
-body.with-song .subtitle-dock {bottom:calc(var(--song-space) + 8px);left:16px;right:16px}
-body.with-song .subtitle-card {padding:10px 16px;max-height:calc((100vh - var(--song-space)) * .44);overflow-y:auto;pointer-events:auto}
+body.with-song .subtitle-dock {bottom:calc(var(--song-space) + 12px); left:44px; right:44px}
+body.with-song .subtitle-card {padding:10px 16px; max-height:calc((100vh - var(--song-space)) * .44); overflow-y:auto; pointer-events:auto}
 body.with-song .subtitle-card:not(.visible) {pointer-events:none}
 body.with-song .reply-line {font-size:clamp(16px,2.2vw,24px)}
-/* 唱歌中有人對話時，字幕卡讓出高度給歌詞，兩者疊起來才不會蓋到臉 */
 body.with-song .has-lyrics .subtitle-card {max-height:calc((100vh - var(--song-space)) * .28)}
-body.with-song .fallback-stage {bottom:var(--song-space);padding-bottom:min(14vh,100px)}
-body.with-song .avatar-orb {width:min(36vw, 30vh, 202px);height:min(36vw, 30vh, 202px); flex:none}
-@media (max-width:600px) {
-  #song-player {padding:0 8px max(8px, env(safe-area-inset-bottom))}
-  #song-player .deck {padding:10px 12px 8px; column-gap:10px;
-    grid-template-areas:"art title" "tools tools" "feedback feedback"}
-  #song-player .cover, #song-player .deck.listener .cover {height:42px}
-  #song-player .headline {display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 6px}
-  #song-player .time {grid-column:2}
-  #song-player .state span {position:absolute;clip-path:inset(50%)}
-  #song-player .state.paused svg {display:none}
-  #song-player .state.paused span {position:static;clip-path:none}
-  #song-player #song-title {font-size:14px}
-  #song-player .time {font-size:12px}
-  #song-player .tools {margin:0; grid-template-columns:auto minmax(0,1fr); gap:0 16px}
-  #song-player .transport {gap:2px}
-  #song-player #song-seek {grid-row:1; grid-column:1/-1; height:32px}
-  #song-player .volume-row {gap:6px; max-width:190px; justify-self:end}
-  body.with-song .subtitle-dock {left:8px; right:8px}
+body.with-song .fallback-stage {bottom:var(--song-space); padding-bottom:min(14vh,100px)}
+body.with-song .avatar-orb {width:min(36vw, 30vh, 202px); height:min(36vw, 30vh, 202px); flex:none}
+@media (prefers-reduced-motion:reduce) {
+  #song-player .sleeve-disc, #song-player .d-eq i {animation:none}
+}
+@media (max-width:860px) {
+  #song-player {padding:0 12px max(12px, env(safe-area-inset-bottom))}
+  #song-player .deck {
+    grid-template-columns:minmax(0,1fr) 156px;
+    row-gap:8px; column-gap:10px;
+  }
+  #song-player .sleeve-group {grid-row:1; grid-column:1; gap:14px}
+  #song-player .sleeve {width:44px; height:44px}
+  #song-player .sleeve.wide {width:68px; height:38px}
+  #song-player .sleeve-disc {display:none}
+  #song-player .cover {width:44px; height:44px}
+  #song-player .cover.wide {width:68px; height:38px}
+  #song-player #song-title {font-size:15px}
+  #song-player .d-vol-box {grid-row:1; grid-column:2; width:156px; height:48px; padding:0 10px}
+  #song-player .deck-center {grid-row:2; grid-column:1 / -1; height:72px; padding:6px 12px 9px}
+  #song-player .d-listener-tag span {max-width:132px}
+  body.with-song .subtitle-dock {left:16px; right:16px}
+}
+@media (max-width:480px) {
+  #song-player {padding:0 10px max(10px, env(safe-area-inset-bottom))}
+  #song-player .deck {grid-template-columns:minmax(0,1fr) 118px; column-gap:8px; row-gap:7px}
+  #song-player .sleeve-group {gap:10px}
+  #song-player .d-vol-box {width:118px; padding:0 8px}
+  #song-player .deck-center {padding:6px 10px 8px}
+  #song-player .volume-row {gap:5px}
+  #song-player .volume-row output {min-width:0; font-size:10px}
+  #song-player .d-listener-tag span {max-width:100px}
 }
 @media (max-height:460px) {
-  #song-player {padding-bottom:max(5px, env(safe-area-inset-bottom))}
-  #song-player .deck {padding:5px 12px}
-  #song-player .cover {height:52px}
-  #song-player .tools {margin-top:0}
-  body.with-song .topbar {top:5px; left:8px; right:8px}
-  body.with-song .pill {font-size:11px; padding:3px 8px}
+  #song-player {padding-bottom:max(6px, env(safe-area-inset-bottom))}
+  #song-player .deck-center, #song-player .d-vol-box {height:56px}
+  #song-player #song-title {font-size:14px}
+  body.with-song .topbar {top:6px; left:10px; right:10px}
   body.with-song .subtitle-card {padding:6px 12px}
-  body.with-song .sub-header {font-size:13px;margin-bottom:1px}
-  body.with-song .state-badge {font-size:11px}
-  body.with-song .heard-line,body.with-song .reply-line {font-size:14px}
   body.with-song .fallback-hint {display:none}
 }
 `;
 
 const jump = (forward: boolean) => `
-  <button type="button" data-jump="${forward ? "forward" : "back"}" aria-label="${forward ? "快轉" : "倒退"} 10 秒">
+  <button type="button" data-jump="${forward ? "forward" : "back"}" title="${forward ? "快轉" : "倒退"} 10 秒" aria-label="${forward ? "快轉" : "倒退"} 10 秒">
     <svg viewBox="0 0 32 32" aria-hidden="true">
       <path d="M8 8a12 12 0 1 1-4 9 M8 2v7h7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
         transform="${forward ? "translate(32 0) scale(-1 1)" : ""}"/>
@@ -120,65 +218,69 @@ export const playerMarkup = `
 <section id="song-player" hidden aria-label="舞台播放器"></section>
 <template id="song-template">
   <div class="deck">
-    <div class="cover" id="song-cover" aria-hidden="true">
-      <svg class="art" viewBox="0 0 300 300" aria-hidden="true">
-        <defs>
-          <linearGradient id="ocean" x2=".35" y2="1"><stop stop-color="#32daca"/><stop offset=".56" stop-color="#17618f"/><stop offset="1" stop-color="#122950"/></linearGradient>
-          <linearGradient id="fin" x2=".35" y2="1"><stop stop-color="#ffeaaf"/><stop offset=".8" stop-color="#ff815b"/><stop offset="1" stop-color="#e94c5a"/></linearGradient>
-          <pattern id="dots" width="63" height="58" patternUnits="userSpaceOnUse">
-            <circle cx="9" cy="13" r="1.4" fill="#bffff5"/><circle cx="33" cy="46" r=".9" fill="#bffff5"/>
-          </pattern>
-        </defs>
-        <path fill="url(#ocean)" d="M0 0h300v300H0z"/>
-        <path d="M-20 0Q50 28 146 10T330 28V0Z M0 48Q60 28 110 41L0 63Z" fill="#90ffdf" opacity=".38"/>
-        <path d="M53 0L1 230L104 0M126 0L70 176L145 0" fill="#ecfff1" opacity=".1"/>
-        <path fill="url(#dots)" opacity=".55" d="M0 0h300v300H0z"/>
-        <g fill="none" stroke="#99f2e9" stroke-width="1.1" opacity=".47">
-          <circle cx="154" cy="147" r="105"/><circle cx="154" cy="147" r="96"/>
-          <circle cx="154" cy="147" r="87"/><circle cx="226" cy="77" r="6"/><circle cx="236" cy="59" r="3"/>
-        </g>
-        <g transform="rotate(-16 150 150)">
-          <path fill="#ec6b59" d="M125 105Q138 68 175 76L189 105M120 187Q128 226 165 222L178 189"/>
-          <path fill="url(#fin)" d="M111 142C76 102 53 105 26 77Q26 131 68 152Q28 164 18 209Q67 196 112 169Z"/>
-          <path fill="url(#fin)" d="M85 154C149 43 243 92 258 151C248 219 141 233 85 154"/>
-          <path fill="#fff0cb" d="M101 171Q184 215 253 161C231 217 152 224 101 171"/>
-          <path fill="#ed6155" d="M167 142Q130 124 114 159Q140 174 167 142"/>
-          <circle cx="218" cy="134" r="9" fill="#092f4a"/><circle cx="220" cy="131" r="3" fill="white"/>
-          <path d="M228 154q7 9 15 0" fill="none" stroke="#773746" stroke-width="3" stroke-linecap="round"/>
-        </g>
-        <path fill="#75ebda" opacity=".4" d="M-1 262C72 200 136 297 301 207V301H0Z"/>
-        <path fill="#0b2945" opacity=".78" d="M-1 244C62 287 168 218 303 263V301H0Z"/>
-        <path fill="none" stroke="#9df6de" stroke-width="2" d="M0 277Q89 298 170 266T325 260"/>
-      </svg>
-    </div>
-    <div class="headline">
-      <div class="state">
-        <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2.4">
-          <path d="M2 8v4M6 4v12M10 7v6M14 2v16M18 8v4"/>
-        </svg>
-        <span id="song-state"></span>
+    <div class="sleeve-group">
+      <div class="sleeve" aria-hidden="true">
+        <div class="sleeve-disc"></div>
+        <div class="cover" id="song-cover">
+          <svg viewBox="0 0 120 120" aria-hidden="true">
+            <defs>
+              <linearGradient id="cv-bg" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0%" stop-color="#1e3c68"/><stop offset="52%" stop-color="#0e2240"/><stop offset="100%" stop-color="#071122"/></linearGradient>
+              <radialGradient id="cv-glow" cx="0.68" cy="0.3" r="0.46"><stop offset="0%" stop-color="#fff0cd" stop-opacity="0.95"/><stop offset="32%" stop-color="#d9b675" stop-opacity="0.38"/><stop offset="100%" stop-color="#0e2240" stop-opacity="0"/></radialGradient>
+            </defs>
+            <rect width="120" height="120" fill="url(#cv-bg)"/>
+            <circle cx="82" cy="36" r="42" fill="url(#cv-glow)"/>
+            <circle cx="83" cy="34" r="10.5" fill="#faf0d8"/>
+            <path d="M0 78 Q34 62 66 77 T120 71 L120 120 L0 120 Z" fill="#0d2546"/>
+            <path d="M0 91 Q42 78 78 93 T120 88 L120 120 L0 120 Z" fill="#071428"/>
+            <path d="M12 96 Q54 84 108 98" fill="none" stroke="#d9b675" stroke-opacity="0.52" stroke-width="1"/>
+          </svg>
+        </div>
       </div>
-      <div id="song-title"></div>
-      <div class="time"><span id="song-time"></span> / <span id="song-length"></span></div>
+      <div class="s-meta">
+        <div class="s-eyebrow" id="song-state"></div>
+        <div id="song-title"></div>
+      </div>
     </div>
-    <progress id="song-progress" aria-label="播放進度"></progress>
-    <div class="tools" id="song-controls" hidden>
-      <div class="transport">
+    <div class="deck-center">
+      <div class="transport" id="song-controls">
+        <button type="button" data-action="restart" title="從頭播放" aria-label="從頭播放">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="2.2" height="14" rx=".4"/><path d="M18.5 5.5L9.5 12L18.5 18.5Z"/></svg>
+        </button>
         ${jump(false)}
-        <button type="button" id="song-toggle" aria-label="暫停">
-          <svg viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path id="song-symbol" d="M8 6h6v20H8zM18 6h6v20h-6z"/></svg>
+        <button type="button" id="song-toggle" title="暫停" aria-label="暫停">
+          <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path id="song-symbol" d="M4.5 3.5h3.8v13H4.5zM11.7 3.5h3.8v13h-3.8z"/></svg>
         </button>
         ${jump(true)}
+        <button type="button" data-action="skip" title="跳過這首" aria-label="跳過這首">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M5.5 5.5L14.5 12L5.5 18.5Z"/><rect x="16.8" y="5" width="2.2" height="14" rx=".4"/></svg>
+        </button>
       </div>
-      <input id="song-seek" type="range" min="0" max="1" value="0" step="0.1" aria-label="播放位置" />
-      <div class="volume-row">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M2 9h4l6-5v16l-6-5H2Z"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M15 8q4 4 0 8M18 5q7 7 0 14"/></svg>
+      <div class="d-listener-status" aria-live="polite">
+        <span class="d-eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span id="song-listener-text">正在聆聽 · 同步播放中</span>
+      </div>
+      <div class="d-bar-row">
+        <span class="time" id="song-time">00:00</span>
+        <div class="bar-slot">
+          <progress id="song-progress" aria-label="播放進度"></progress>
+          <input id="song-seek" type="range" min="0" max="1" value="0" step="0.1" aria-label="播放位置" />
+        </div>
+        <span class="time" id="song-length">00:00</span>
+      </div>
+    </div>
+    <div class="d-vol-box">
+      <div class="volume-row" id="song-volume-row">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M11 5L6 9H3v6h3l5 4V5zM15.5 8.5a5 5 0 0 1 0 7"/></svg>
         <input id="song-volume" type="range" min="0" max="100" step="1" value="100" aria-label="全頻道歌曲音量" title="調整所有聽眾的歌曲音量" />
         <output id="song-percent" for="song-volume">100%</output>
       </div>
+      <div class="d-listener-tag">
+        <strong>聽眾模式</strong>
+        <span id="song-listener-owner">由點歌者控制</span>
+      </div>
     </div>
-    <p class="feedback" id="song-feedback" role="status"></p>
   </div>
+  <p class="feedback" id="song-feedback" role="status"></p>
 </template>
 `;
 
@@ -186,8 +288,40 @@ export const playerScript = `
     function createStagePlayer() {
       const dock = document.getElementById("song-player");
       const template = document.getElementById("song-template");
+      const watermark = document.getElementById("stage-watermark");
+      const backdrop = document.getElementById("stage-backdrop");
+      const backdropImg = document.getElementById("stage-backdrop-img");
       const clock = t => [Math.floor(t / 60), Math.floor(t % 60)].map(n => String(n).padStart(2, "0")).join(":");
       let current = null;
+      function fitWatermark() {
+        if (!watermark || !watermark.textContent) return;
+        const vw = window.innerWidth || 1280;
+        const maxPx = Math.min(250, Math.max(64, vw * 0.185));
+        const minSinglePx = Math.max(40, vw * 0.052);
+        watermark.classList.remove("multiline");
+        watermark.style.fontSize = maxPx + "px";
+        const avail = watermark.clientWidth || vw * 0.9;
+        if (watermark.scrollWidth <= avail) return;
+        const fitted = maxPx * (avail / watermark.scrollWidth) * 0.96;
+        if (fitted >= minSinglePx) {
+          watermark.style.fontSize = fitted.toFixed(1) + "px";
+          return;
+        }
+        watermark.classList.add("multiline");
+        let size = Math.min(maxPx * 0.65, Math.max(30, minSinglePx * 1.15));
+        watermark.style.fontSize = size.toFixed(1) + "px";
+        const maxHeight = Math.min(window.innerHeight * 0.34, size * 2.55);
+        for (let i = 0; i < 10 && size > 24 && (watermark.scrollHeight > maxHeight || watermark.scrollWidth > avail); i++) {
+          size *= 0.86;
+          watermark.style.fontSize = size.toFixed(1) + "px";
+        }
+      }
+      window.addEventListener("resize", fitWatermark);
+      function clearBackdrop() {
+        if (!backdrop) return;
+        backdrop.classList.remove("active", "paused");
+        if (backdropImg) backdropImg.removeAttribute("src");
+      }
       function resize() {
         const height = dock.offsetHeight;
         if (height === stageState.songHeight) return;
@@ -201,9 +335,22 @@ export const playerScript = `
         if (!current) return;
         clearInterval(current.timer);
         current = null;
+        if (els.subtitleCard.classList.contains("song-only")) {
+          els.subtitleCard.classList.remove("visible");
+          if (stageState.fadeTimer) {
+            clearTimeout(stageState.fadeTimer);
+            stageState.fadeTimer = null;
+          }
+        }
         els.subtitleCard.classList.remove("song-only");
         dock.hidden = true;
         dock.replaceChildren();
+        if (watermark) {
+          watermark.textContent = "";
+          watermark.classList.remove("multiline");
+          watermark.style.fontSize = "";
+        }
+        clearBackdrop();
         microphone.hide();
         document.body.classList.remove("with-song");
         resize();
@@ -211,18 +358,26 @@ export const playerScript = `
 
       // 每首歌使用自己的 DOM 及歌曲 ID。上一首拖曳到一半時換歌，放開也不會改到新歌。
       function mount(songId, videoId) {
+        clearBackdrop();
         dock.replaceChildren(template.content.cloneNode(true));
         const byId = name => document.getElementById("song-" + name);
+        const deck = dock.querySelector(".deck");
         const controls = byId("controls"), seek = byId("seek"), volume = byId("volume");
         const progress = byId("progress"), toggle = byId("toggle"), feedback = byId("feedback");
+        const volumeRow = byId("volume-row");
         const cover = byId("cover");
         cover.classList.toggle("wide", !!videoId);
-        cover.parentElement.classList.toggle("listener", !songId);
+        cover.closest(".sleeve")?.classList.toggle("wide", !!videoId);
+        deck.classList.toggle("listener", !songId);
         const dragging = new Set();
         let state, sampledAt;
-        progress.hidden = !!songId;
-        if (songId) controls.hidden = false;
-        else controls.remove();
+        if (songId) {
+          progress.remove();
+        } else {
+          seek.remove();
+          controls.remove();
+          volumeRow.remove();
+        }
         dock.hidden = false;
         document.body.classList.add("with-song");
         function send(action, value) {
@@ -263,6 +418,7 @@ export const playerScript = `
           bind(volume, "volume");
           toggle.onclick = () => send(state.paused ? "resume" : "pause");
           for (const button of controls.querySelectorAll("[data-jump]")) button.onclick = () => send(button.dataset.jump);
+          for (const button of controls.querySelectorAll("[data-action]")) button.onclick = () => send(button.dataset.action);
         }
         function tick() {
           const elapsed = (performance.now() - sampledAt) / 1000;
@@ -282,17 +438,35 @@ export const playerScript = `
           error(text) { if (songId) feedback.textContent = text; },
           update(msg) {
             if (msg.cover && videoId) {
+              const src = "data:image/jpeg;base64," + msg.cover;
               const image = new Image();
               image.alt = "";
               image.onload = () => cover.appendChild(image);
-              image.src = "data:image/jpeg;base64," + msg.cover;
+              image.src = src;
+              if (backdrop && backdropImg) {
+                backdropImg.onload = () => backdrop.classList.add("active");
+                backdropImg.src = src;
+              }
             }
             state = msg;
             sampledAt = performance.now();
-            byId("state").parentElement.classList.toggle("paused", msg.paused);
-            byId("state").textContent = msg.paused ? "已暫停" : "播放中";
+            deck.classList.toggle("paused", msg.paused);
+            if (backdrop) backdrop.classList.toggle("paused", !!msg.paused);
+            const statusText = msg.paused ? "已暫停" : "播放中";
+            const requester = typeof msg.requester === "string" && msg.requester.trim() ? msg.requester.trim() : "";
+            byId("state").textContent = requester ? "點歌：" + requester + " · " + statusText : statusText;
+            byId("listener-text").textContent = msg.paused ? "演唱已暫停" : "正在聆聽 · 同步播放中";
+            byId("listener-owner").textContent = requester ? "由 " + requester + " 控制" : "由點歌者控制";
             byId("title").textContent = msg.title;
             byId("title").title = msg.title;
+            if (watermark) {
+              const rawTitle = String(msg.title || "").trim();
+              const mainTitle = rawTitle.split(/\\s*[—–|｜（(\\[【]|\\s+-\\s+/)[0].trim() || rawTitle;
+              if (watermark.textContent !== mainTitle) {
+                watermark.textContent = mainTitle;
+                fitWatermark();
+              }
+            }
             byId("length").textContent = clock(Math.round(msg.duration));
             if (songId) {
               seek.max = Math.max(0.1, (Math.ceil(msg.duration * 10) - 1) / 10);
@@ -300,8 +474,10 @@ export const playerScript = `
                 volume.value = msg.volume;
                 paint(volume);
               }
-              toggle.setAttribute("aria-label", msg.paused ? "繼續" : "暫停");
-              byId("symbol").setAttribute("d", msg.paused ? "M10 5L27 16 10 27Z" : "M8 6h6v20H8zM18 6h6v20h-6z");
+              const label = msg.paused ? "繼續" : "暫停";
+              toggle.setAttribute("aria-label", label);
+              toggle.title = label;
+              byId("symbol").setAttribute("d", msg.paused ? "M5.5 3.5L16.5 10L5.5 16.5Z" : "M4.5 3.5h3.8v13H4.5zM11.7 3.5h3.8v13h-3.8z");
             } else {
               progress.max = msg.duration;
             }

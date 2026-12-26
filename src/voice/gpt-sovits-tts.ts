@@ -235,6 +235,16 @@ export function buildGptSovitsWorkerArgs(
     String(cfg.seed),
     "--speed",
     String(cfg.speed),
+    ...(cfg.topK !== undefined && cfg.topK !== 15 ? ["--top-k", String(cfg.topK)] : []),
+    ...(cfg.topP !== undefined && cfg.topP !== 1 ? ["--top-p", String(cfg.topP)] : []),
+    ...(cfg.temperature !== undefined && cfg.temperature !== 1 ? ["--temperature", String(cfg.temperature)] : []),
+    ...(cfg.repetitionPenalty !== undefined && cfg.repetitionPenalty !== 1.35
+      ? ["--repetition-penalty", String(cfg.repetitionPenalty)]
+      : []),
+    ...(cfg.clarityEq !== undefined && cfg.clarityEq > 0 ? ["--clarity-eq", String(cfg.clarityEq)] : []),
+    ...(cfg.clarityEqProfile && cfg.clarityEqProfile !== "v1"
+      ? ["--clarity-eq-profile", cfg.clarityEqProfile]
+      : []),
     "--target-rms",
     String(cfg.targetRms),
     ...(cfg.pauseRepair === false ? ["--no-pause-repair"] : []),
@@ -484,6 +494,12 @@ export class GptSovitsTtsProvider implements TtsProvider {
         seed: cfg.seed,
         // 語速不會從參考音帶過來，所以每種情緒可以有自己的倍率
         speed: emotion?.speed ?? cfg.speed,
+        ...(cfg.topK !== undefined ? { topK: cfg.topK } : {}),
+        ...(cfg.topP !== undefined ? { topP: cfg.topP } : {}),
+        ...(cfg.temperature !== undefined ? { temperature: cfg.temperature } : {}),
+        ...(cfg.repetitionPenalty !== undefined ? { repetitionPenalty: cfg.repetitionPenalty } : {}),
+        ...(cfg.clarityEq !== undefined ? { clarityEq: cfg.clarityEq } : {}),
+        ...(cfg.clarityEqProfile ? { clarityEqProfile: cfg.clarityEqProfile } : {}),
         targetRms: cfg.targetRms,
         outputPcm: outPcm,
         // 預設語氣不帶 emotion 欄位（與未支援情緒前的請求相同）

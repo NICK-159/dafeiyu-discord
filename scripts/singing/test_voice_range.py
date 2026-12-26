@@ -195,6 +195,19 @@ class SongRegisterTests(unittest.TestCase):
                     plan_register(f0, enabled)
                 self.assertIsNone(voice_range.last_info)
 
+    def test_bimodal_duet_phrase_does_not_shift_high_vocals_over_ceiling(self):
+        # 男女對唱被合軌或和聲接成同一樂句（中位音仍偏低，但高音段 p85 升八度會破 740 Hz）。
+        # 整句必須維持原八度，避免高音副歌被推爆後觸發句內尖刺折回。
+        chorus = np.r_[np.full(40, 370.), np.zeros(2), np.full(12, 415.), np.zeros(2),
+                       np.full(12, 440.), np.zeros(2), np.full(40, 370.),
+                       np.full(12, 494.), np.full(40, 392.)]
+        felix = np.r_[np.full(65, 92.), np.full(65, 104.), np.full(65, 116.)]
+        duet = np.r_[*[np.r_[chorus, np.zeros(10), felix, np.zeros(30)] for _ in range(6)]]
+        new, info = plan_register(duet)
+        np.testing.assert_array_equal(new, duet)
+        self.assertEqual((info["spikes"], info["folded"], info["switches_abrupt"]), (0, 0, 0))
+        self.assertEqual(info["octaves"], {"0": 1.})
+
 
 class PhraseTests(unittest.TestCase):
     def test_short_fragment_follows_nearest_long_phrase(self):

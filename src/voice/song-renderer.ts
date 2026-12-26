@@ -142,6 +142,7 @@ const key = (name: string) => name.normalize("NFKC").toLowerCase().replace(/[\s\
 
 // 子程序的其他輸出可能含路徑或第三方訊息，僅接受這幾個固定的進度事件。
 export function workerProgress(line: string): string | undefined {
+  // 圈號是步驟編號；總步數在 song-eta.ts 的 songStepTotal。
   if (line === "DFY:octave") return "④ 依聲線音域調整八度，RVC C 換聲中";
   if (line === "DFY:single") return "② 顯存不足，本首改用單段分軌";
   if (line === "DFY:activity") return "③ 偵測人聲活動";
@@ -628,11 +629,16 @@ export class GiantRvcRenderer implements SongRenderer {
     await this.saveLyrics(output, JSON.stringify({ ...data, subtitlesChecked: true }));
   }
 
-  /** 剛轉唱完還沒開唱，稍等一下讓第一次播放就有歌詞；太慢就讓它在背景完成。 */
-  private async firstLyrics(output: string, song: Song, pcm: Buffer, signal: AbortSignal, waitMs = 10000,
-    subtitle?: Subtitle): Promise<void> {
+  /**
+   * 剛轉唱完還沒開唱，等歌詞查完再開唱：歌詞隨開唱的音訊送出，晚到就補不上。
+   * waitMs 只防異常卡住（例如 YouTube 佇列被其他下載重試占住），超過才讓查詢在背景完成。
+   * 正常最慢約是下載間隔 10 秒加兩次 yt-dlp 各 30 秒，再加歌詞庫查詢。
+   */
+  private async firstLyrics(output: string, song: Song, pcm: Buffer, signal: AbortSignal, waitMs = 120000,
+    subtitle?: Subtitle, progress?: SongProgress): Promise<void> {
     const { lookup } = await this.loadLyrics(output, song, pcm, signal, subtitle);
     if (!lookup) return;
+    progress?.("⑦ 查詢歌詞");
     const done = new AbortController();
     await Promise.race([lookup, sleep(waitMs, undefined, { signal: AbortSignal.any([signal, done.signal]) })
       .catch(() => undefined)]);
@@ -778,7 +784,7 @@ export class GiantRvcRenderer implements SongRenderer {
         else await rm(output + ".perf", { force: true }).catch(() => undefined);
         await rename(mix, output);
         await this.saveDiagnostics(job, output, song);
-        await this.firstLyrics(output, song, pcm, signal, undefined, subtitle);
+        await this.firstLyrics(output, song, pcm, signal, undefined, subtitle, progress);
       }
       estimate.finish();
       return pcm;

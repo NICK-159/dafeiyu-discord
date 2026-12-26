@@ -8,9 +8,12 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+import soundfile as sf
 
 import giant_rvc as base
+import guided_rvc
 import voice_range
+from backing_split import detect_dual_conflict
 from guided_rvc import GuidedVoice, _estimate_lead
 
 
@@ -162,6 +165,48 @@ class TestOutputLength(unittest.TestCase):
                     base.convert({"rvcIndex": ""}, Path(folder), voice, None)
                 write.assert_not_called()
             self.assertEqual(base.segment_short, [])
+
+
+class TestResumeSplit(unittest.TestCase):
+    def test_split_skips_frames_taken_over_by_second_lead(self):
+        # 第二組主唱的 choice 是 0～1 的 float32 漸變權重，不是布林遮罩。
+        n, pad = 800, 2
+        primary = np.full(n, 100., dtype="f")
+        current = primary.copy()
+        current[200:600] = 270.
+        tone = np.sin(2 * np.pi * 440 * np.arange(n * 441) / 44100).astype("f")
+        lead = np.repeat(tone[:, None] * .1, 2, axis=1)
+        backing = lead * .1
+        backing[200 * 441:600 * 441] = lead[200 * 441:600 * 441] * 1.5
+        ramp = np.zeros(n, dtype="f")
+        ramp[350:450] = 1.
+        ramp[345:350] = np.linspace(.01, .9, 5)
+        ramp[450:455] = np.linspace(.9, .01, 5)
+        conflict = detect_dual_conflict(primary, current, lead, backing)
+        self.assertTrue(conflict[220:580].all())
+        for choice in (ramp, ramp > 0):
+            with self.subTest(dtype=choice.dtype), TemporaryDirectory() as folder:
+                job = Path(folder)
+                np.savez(job / "duet-plan.npz", allowed=np.ones(n, bool), frames=n + 2 * pad,
+                         f0=np.pad(current, pad, mode="reflect"), primary=primary,
+                         choir=np.zeros(n, bool))
+                for name, wave in (("vocals", lead), ("duet-lead", lead), ("lead", lead), ("backing", backing)):
+                    sf.write(job / f"{name}.wav", wave, 44100, subtype="FLOAT")
+                with patch.object(guided_rvc, "_audio", return_value=np.zeros(n * 160, "f")), \
+                        patch.object(guided_rvc, "_estimate_lead", return_value=current.copy()), \
+                        patch.object(guided_rvc.duet, "select_voice",
+                                     side_effect=lambda pitch, *args: (pitch.copy(), choice)):
+                    path, _, _ = guided_rvc._resume(job, self.pipeline(), None)
+                self.assertEqual(path, job / "split-lead.wav")
+                mask = np.load(job / "split-mask.npy")
+                taken = choice > 0
+                self.assertFalse(mask[taken].any())
+                self.assertTrue(mask[220:345].all())
+                self.assertTrue(mask[455:580].all())
+                np.testing.assert_array_equal(mask, conflict & ~taken)
+
+    def pipeline(self):
+        return SimpleNamespace(t_pad=320, window=160)
 
 
 if __name__ == "__main__":

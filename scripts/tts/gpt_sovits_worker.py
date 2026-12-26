@@ -120,6 +120,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="cuda", help="cuda or cpu")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--speed", type=float, default=1.0, help="語速倍率")
+    parser.add_argument("--top-k", type=int, default=15, help="語意取樣 top_k（1～100，預設 15）")
+    parser.add_argument("--top-p", type=float, default=1.0, help="語意取樣 top_p（0.05～1，預設 1.0）")
+    parser.add_argument("--temperature", type=float, default=1.0, help="語意取樣溫度（0.05～2，預設 1.0）")
+    parser.add_argument(
+        "--repetition-penalty", type=float, default=1.35, help="重複懲罰（1～2，預設 1.35）"
+    )
+    parser.add_argument(
+        "--clarity-eq", type=float, default=0.0, help="語音清晰度等化強度（0～1；0 表示關閉）"
+    )
+    parser.add_argument(
+        "--clarity-eq-profile",
+        default="v1",
+        help="語音清晰度等化曲線：v1 / claude / claude-noshelf / natural / natural-noshelf",
+    )
     parser.add_argument("--target-rms", type=float, default=0.1, help="輸出音量目標（有聲音框 RMS；0 表示不調整）")
     parser.add_argument("--emotions-file", help="情緒清單 JSON（名稱、參考音、逐字稿、音色模式）；未指定時只用預設參考音")
     parser.add_argument("--no-warmup", action="store_true", help="略過 ready 前的預熱推論")
@@ -762,7 +776,19 @@ def main() -> int:
         specs = now.get("refer_spec") or []
         return len(specs) == len(saved["refer_spec"]) and all(a is b for a, b in zip(specs, saved["refer_spec"]))
 
-    def run_inference(text: str, lang: str, seed: int, speed: float, profile: dict | None = None, spans=None):
+    def run_inference(
+        text: str,
+        lang: str,
+        seed: int,
+        speed: float,
+        profile: dict | None = None,
+        spans=None,
+        *,
+        top_k: int | None = None,
+        top_p: float | None = None,
+        temperature: float | None = None,
+        repetition_penalty: float | None = None,
+    ):
         """回傳（取樣率, float32 單聲道波形）。profile 為 None 時走原本的單一參考音路徑。
         spans（[(文字, 語言)]）有給時整句一次推論，各段語言照 spans；此時 text／lang 應是各段串起來的文字與第一段的語言。"""
         pin_cudnn()
@@ -779,15 +805,17 @@ def main() -> int:
             "prompt_text": profile["promptText"] if profile is not None else ref_text,
             "prompt_lang": gsv_ref_lang,
             "aux_ref_audio_paths": list(profile["aux"]) if profile is not None else [],
-            "top_k": 15,
-            "top_p": 1,
-            "temperature": 1,
+            "top_k": int(args.top_k if top_k is None else top_k),
+            "top_p": float(args.top_p if top_p is None else top_p),
+            "temperature": float(args.temperature if temperature is None else temperature),
             "text_split_method": TEXT_SPLIT_METHOD,
             "batch_size": 1,
             "speed_factor": float(speed),
             "seed": int(seed),
             "parallel_infer": True,
-            "repetition_penalty": 1.35,
+            "repetition_penalty": float(
+                args.repetition_penalty if repetition_penalty is None else repetition_penalty
+            ),
         }
         chunks = []
         sample_rate = None
@@ -1098,9 +1126,26 @@ def main() -> int:
         try:
             seed = int(req.get("seed", args.seed))
             speed = float(req.get("speed", args.speed))
+            top_k = int(req.get("topK", args.top_k))
+            top_p = float(req.get("topP", args.top_p))
+            temperature = float(req.get("temperature", args.temperature))
+            repetition_penalty = float(req.get("repetitionPenalty", args.repetition_penalty))
+            clarity_eq = float(req.get("clarityEq", args.clarity_eq))
+            clarity_eq_profile = str(req.get("clarityEqProfile", args.clarity_eq_profile)).strip().lower()
             target_rms = float(req.get("targetRms", args.target_rms))
             reset_peak()
-            sample_rate, wav = run_inference(text, lang, seed, speed, profile, spans)
+            sample_rate, wav = run_inference(
+                text,
+                lang,
+                seed,
+                speed,
+                profile,
+                spans,
+                top_k=top_k,
+                top_p=top_p,
+                temperature=temperature,
+                repetition_penalty=repetition_penalty,
+            )
             mixed_sentences, mixed_phones = mixed_state["sentences"], mixed_state["phones"]
             switch_ms = round(last_run["switchMs"], 3)
             cache_hit = bool(last_run["cacheHit"])
@@ -1112,6 +1157,11 @@ def main() -> int:
 
             if not np.isfinite(wav).all() or float(np.max(np.abs(wav))) < 1e-4:
                 raise RuntimeError("GPT-SoVITS 產出無效或靜音音訊")
+
+            if clarity_eq > 0.0:
+                from gsv_clarity_eq import apply_clarity_eq
+
+                wav = apply_clarity_eq(wav, sample_rate, clarity_eq, clarity_eq_profile)
 
             wav, gain = normalize_volume(wav, sample_rate, target_rms)
             mono = wav
