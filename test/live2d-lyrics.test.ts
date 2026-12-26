@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { renderActivityHtml } from "../src/activity/activity-page.js";
-import { avatarScript, lyricView } from "../src/activity/avatar-runtime.js";
+import { avatarScript, lyricReel, lyricView } from "../src/activity/avatar-runtime.js";
 import { demoSong } from "../src/live2d/performance.js";
 
 const lines = [{ t: 1000, text: "第一句" }, { t: 4000, text: "第二句" }, { t: 30000, text: "第三句" }];
@@ -49,6 +49,18 @@ test("歌詞：相鄰幀的透明度不跳動，示範歌詞每句都顯示得�
     last = view;
   }
   for (const line of lyrics) assert.ok(seen.has(line.text), line.text);
+});
+
+test("多行歌詞滾動軌：略過空行並追蹤當前句與下一句索引", () => {
+  const marked = [{ t: 1000, text: "第一句" }, { t: 3000, text: "" }, { t: 5000, text: "第二句" }, { t: 9000, text: "第三句" }];
+  assert.deepEqual(lyricReel(marked, 0).texts, ["第一句", "第二句", "第三句"]);
+  assert.equal(lyricReel(marked, 0).singing, false);
+  assert.equal(lyricReel(marked, 0).nextIdx, 0);
+  assert.equal(lyricReel(marked, 2000).active, 0);
+  assert.equal(lyricReel(marked, 2000).singing, true);
+  assert.equal(lyricReel(marked, 5500).active, 1);
+  assert.equal(lyricReel(marked, 9500).active, 2);
+  assert.equal(runInNewContext(avatarScript() + "\nlyricReel([{t:0,text:'a'},{t:1000,text:'b'}], 1500).active"), 1);
 });
 
 test("歌詞：函式可嵌入頁面，且只以 textContent 寫入", () => {

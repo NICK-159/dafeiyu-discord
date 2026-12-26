@@ -365,6 +365,8 @@ export interface VoiceChatPipelineOptions {
   interruptWords?: readonly string[];
   now?: () => number;
   onOverlayEvent?: (event: OverlayUpdate) => void;
+  /** 選填：從本機快取解析點歌者顯示名稱，供舞台播放器呈現。 */
+  resolveMemberName?: (guildId: string, userId: string) => string | undefined;
   getGuildPersonaSection?: (guildId: string) => string | undefined;
   getActivityContext?: (guildId: string, channelId: string) => string | undefined;
   /** 取得同伺服器剛才文字頻道的近期對話與暫存貼圖脈絡（選填）。 */
@@ -604,11 +606,19 @@ export class VoiceChatPipeline {
 
   activityPlayer(guildId: string, viewer: string, channel: string, command?: StageCommand) {
     const state = this.guildStates.get(guildId);
-    const track = state?.activeTurn?.voiceSong ?? state?.queue?.currentTrack();
+    const voiceSong = state?.activeTurn?.voiceSong;
+    const track = voiceSong ?? state?.queue?.currentTrack();
     if (!track || track.channel !== channel) return;
     const bot = this.options.voice.getStatus(guildId);
     if (!bot?.connected || bot.channelId !== channel) return;
-    return stagePlayback(track, viewer, command);
+    if (command?.action === "skip") {
+      if (track.owner !== viewer || command.songId !== track.id) return { error: "只有目前這首歌的點歌者可以操作。" };
+      if (voiceSong) state!.abortController?.abort();
+      else state?.queue?.skipCurrent(viewer, channel, command.songId);
+      return;
+    }
+    const requester = this.options.resolveMemberName?.(guildId, track.owner);
+    return stagePlayback(track, viewer, command, requester);
   }
 
   async controlSong(guildId: string, userId: string, command: PlayerCommand) {

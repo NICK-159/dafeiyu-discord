@@ -63,6 +63,7 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
   .canvas-layer {
     position: fixed;
     inset: 0;
+    z-index: 2;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -106,6 +107,7 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
   .fallback-stage {
     position: fixed;
     inset: 0;
+    z-index: 3;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -171,11 +173,69 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     border-radius: 999px;
     border: 1px solid rgba(125, 211, 252, 0.25);
   }
+  /* 深海歌劇院：建築細線框、四角對位標記、巨型鏤空水印與直排題字（全皆不攔截點擊） */
+  #stage-watermark {
+    position: fixed;
+    left: 0;
+    right: 0;
+    top: 10%;
+    z-index: 1;
+    text-align: center;
+    font-family: "Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif;
+    font-size: clamp(92px, 19vw, 260px);
+    font-weight: 900;
+    line-height: 0.95;
+    letter-spacing: 0.14em;
+    color: transparent;
+    -webkit-text-stroke: 1.4px rgba(217, 182, 117, 0.24);
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 62%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 62%, transparent 100%);
+    white-space: nowrap;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  #stage-watermark:empty { display: none; }
+  .opera-frame {
+    position: fixed;
+    inset: 18px;
+    border: 1px solid rgba(217, 182, 117, 0.14);
+    pointer-events: none;
+    z-index: 16;
+  }
+  .opera-corner {
+    position: fixed;
+    width: 12px;
+    height: 12px;
+    border: 0 solid rgba(217, 182, 117, 0.62);
+    pointer-events: none;
+    z-index: 16;
+  }
+  .opera-corner.tl { top: 17px; left: 17px; border-top-width: 1.5px; border-left-width: 1.5px; }
+  .opera-corner.tr { top: 17px; right: 17px; border-top-width: 1.5px; border-right-width: 1.5px; }
+  .opera-corner.bl { bottom: 17px; left: 17px; border-bottom-width: 1.5px; border-left-width: 1.5px; }
+  .opera-corner.br { bottom: 17px; right: 17px; border-bottom-width: 1.5px; border-right-width: 1.5px; }
+  .opera-credit {
+    position: fixed;
+    right: 36px;
+    top: 66px;
+    z-index: 16;
+    writing-mode: vertical-rl;
+    font-family: "Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif;
+    font-size: 12px;
+    letter-spacing: 0.3em;
+    color: rgba(246, 242, 232, 0.42);
+    pointer-events: none;
+    display: none;
+    align-items: center;
+    gap: 12px;
+  }
+  .opera-credit b { color: rgba(217, 182, 117, 0.78); font-weight: 500; }
+  body.with-song .opera-credit { display: flex; }
   .topbar {
     position: fixed;
-    top: 14px;
-    left: 16px;
-    right: 16px;
+    top: 26px;
+    left: 34px;
+    right: 34px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -187,76 +247,122 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 8px;
+    gap: 10px;
   }
   .pill {
-    font-size: 13px;
-    font-weight: 600;
-    padding: 5px 12px;
-    border-radius: 999px;
-    background: rgba(11, 24, 44, 0.78);
-    border: 1px solid rgba(125, 211, 252, 0.35);
-    color: var(--text-sub);
-    backdrop-filter: blur(8px);
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0.04em;
+    padding: 3px 9px;
+    border-radius: 3px;
+    background: rgba(7, 13, 25, 0.56);
+    border: 1px solid rgba(246, 242, 232, 0.14);
+    color: rgba(226, 232, 240, 0.76);
   }
   .pill-btn {
     pointer-events: auto;
     cursor: pointer;
     font-family: inherit;
-    transition: background 150ms ease, border-color 150ms ease;
+    transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
   }
   .pill-btn:hover {
-    background: rgba(30, 58, 108, 0.88);
-    border-color: rgba(125, 211, 252, 0.75);
-    color: #fff;
+    background: rgba(217, 182, 117, 0.16);
+    border-color: rgba(217, 182, 117, 0.55);
+    color: #f6f2e8;
   }
-  .pill.live { border-color: rgba(74, 222, 128, 0.65); color: #bbf7d0; }
-  .pill.warn { border-color: rgba(251, 191, 36, 0.65); color: #fde68a; }
-  .pill.err { border-color: rgba(248, 113, 113, 0.75); color: #fecaca; }
+  .pill.live { border-color: rgba(110, 231, 168, 0.45); color: #bbf7d0; }
+  .pill.warn { border-color: rgba(251, 191, 36, 0.5); color: #fde68a; }
+  .pill.err { border-color: rgba(248, 113, 113, 0.65); color: #fecaca; }
   .subtitle-dock {
     position: fixed;
-    left: 20px;
-    right: 20px;
-    bottom: 20px;
+    left: 44px;
+    right: 44px;
+    bottom: 24px;
     display: flex;
-    justify-content: center;
+    justify-content: flex-start;
     pointer-events: none;
     z-index: 20;
     flex-direction: column;
-    align-items: center;
-    gap: 8px;
+    align-items: flex-start;
+    gap: 10px;
   }
+  /* Spotify 式向上滾動明體歌詞軌，開放反白選取與複製 */
   .lyrics {
-    width: 100%;
-    max-width: 960px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 4px;
-    text-align: center;
-    font-size: clamp(18px, calc(1.2vw + 1.8vh), 30px);
-    line-height: 1.35;
-    overflow-wrap: anywhere;
+    position: relative;
+    width: min(580px, 100%);
+    padding-left: 18px;
+    border-left: 1px solid rgba(217, 182, 117, 0.44);
+    user-select: text;
+    -webkit-user-select: text;
+    pointer-events: auto;
+  }
+  .lyrics::before {
+    content: "";
+    position: absolute;
+    left: -4px;
+    top: 56px;
+    width: 7px;
+    height: 7px;
+    background: #d9b675;
+    transform: rotate(45deg);
+    pointer-events: none;
   }
   .lyrics[hidden] { display: none; }
-  .lyric {
-    max-width: 100%;
-    padding: 3px 14px;
-    border-radius: 12px;
-    background: rgba(5, 12, 28, 0.68);
-    opacity: 0;
-    text-shadow: 0 1px 3px #000, 0 0 8px rgba(0, 0, 0, 0.7);
-  }
-  .lyric span {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
+  .lyric-clip {
+    position: relative;
+    height: 146px;
     overflow: hidden;
-    min-height: 1.35em;
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 18%, #000 84%, transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 18%, #000 84%, transparent 100%);
   }
-  .lyric-now { font-weight: 700; color: #fff; }
-  .lyric-next { font-size: 0.7em; color: #cfe8fb; }
-  .lyric-next span { -webkit-line-clamp: 1; }
+  .lyric-track {
+    display: flex;
+    flex-direction: column;
+    transition: transform 520ms cubic-bezier(.22, .85, .32, 1);
+    will-change: transform;
+  }
+  .lyric-row {
+    flex: none;
+    display: flex;
+    align-items: center;
+    height: 34px;
+    font-family: "Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif;
+    font-size: 16px;
+    letter-spacing: 0.05em;
+    color: rgba(226, 232, 240, 0.88);
+    text-shadow: 0 2px 10px rgba(3, 8, 18, 0.94), 0 1px 2px rgba(0, 0, 0, 0.92);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    opacity: 0.34;
+    cursor: text;
+    user-select: text;
+    -webkit-user-select: text;
+    transition: opacity 380ms ease, color 380ms ease, font-size 280ms ease;
+  }
+  .lyric-row.is-past { opacity: 0.28; }
+  .lyric-row.is-now {
+    height: 44px;
+    font-size: clamp(20px, 2.3vw, 29px);
+    font-weight: 600;
+    color: #fffaf0;
+    opacity: 1;
+  }
+  .lyric-row.is-next { opacity: 0.56; }
+  .lyric-row.is-far { opacity: 0.28; }
+  @media (prefers-reduced-motion: reduce) {
+    .lyric-track, .lyric-row { transition: none; }
+  }
+  @media (max-width: 860px) {
+    .opera-frame, .opera-corner, .opera-credit, body.with-song .opera-credit { display: none; }
+    .topbar { top: 12px; left: 12px; right: 12px; }
+    .subtitle-dock { left: 14px; right: 14px; }
+    .lyrics { width: 100%; padding-left: 14px; }
+    .lyric-clip { height: 124px; }
+    .lyric-row { height: 28px; font-size: 14px; }
+    .lyric-row.is-now { height: 38px; font-size: clamp(18px, 4.6vw, 24px); }
+    .lyrics::before { top: 44px; }
+  }
   /* 沒有對話時字幕卡不佔位，歌詞才能貼著底部 */
   .subtitle-dock.has-lyrics .subtitle-card:not(.visible) { display: none; }
   .subtitle-card {
@@ -338,6 +444,13 @@ ${playerStyle}
 <body>
   ${playerMarkup}
   ${microphoneMarkup}
+  <div id="stage-watermark" aria-hidden="true"></div>
+  <div class="opera-frame" aria-hidden="true"></div>
+  <i class="opera-corner tl" aria-hidden="true"></i>
+  <i class="opera-corner tr" aria-hidden="true"></i>
+  <i class="opera-corner bl" aria-hidden="true"></i>
+  <i class="opera-corner br" aria-hidden="true"></i>
+  <div class="opera-credit" aria-hidden="true"><b>大肥魚</b><span>深海歌劇院・實況翻唱</span></div>
   <div class="canvas-layer">
     <canvas id="stage-fx" aria-hidden="true"></canvas>
     <canvas id="live2d-canvas" hidden></canvas>
@@ -366,8 +479,9 @@ ${playerStyle}
 
   <div id="subtitle-dock" class="subtitle-dock">
     <div id="lyrics" class="lyrics" hidden>
-      <div id="lyric-now" class="lyric lyric-now"><span></span></div>
-      <div id="lyric-next" class="lyric lyric-next"><span></span></div>
+      <div class="lyric-clip">
+        <div id="lyric-track" class="lyric-track"></div>
+      </div>
     </div>
     <div id="subtitle-card" class="subtitle-card">
       <div class="sub-header">
@@ -411,8 +525,7 @@ ${playerStyle}
       subtitleDock: document.getElementById("subtitle-dock"),
       subtitleCard: document.getElementById("subtitle-card"),
       lyrics: document.getElementById("lyrics"),
-      lyricNow: document.getElementById("lyric-now"),
-      lyricNext: document.getElementById("lyric-next"),
+      lyricTrack: document.getElementById("lyric-track"),
       stateBadge: document.getElementById("state-badge"),
       heardLine: document.getElementById("heard-line"),
       replyLine: document.getElementById("reply-line"),
@@ -727,8 +840,10 @@ ${playerStyle}
     }
 
     const lyricMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    let lyricSource = null;
+    let lyricActiveIdx = -1;
 
-    // 每幀呼叫，只在內容改變時寫 DOM。歌詞是外部文字，只用 textContent。
+    // 每幀呼叫，只在內容或當前句改變時寫 DOM。歌詞是外部文字，只用 textContent。
     function renderLyrics(nowMs) {
       const lines = stageState.singing && !stageState.lyricsOff ? stageState.lipSync?.lyrics : null;
       const on = Boolean(lines?.length);
@@ -736,13 +851,41 @@ ${playerStyle}
         els.lyrics.hidden = !on;
         els.subtitleDock.classList.toggle("has-lyrics", on);
       }
-      if (!on) return;
-      const view = lyricView(lines, nowMs - stageState.lipSyncLocalStart, lyricMotion?.matches ? 0 : 200);
-      for (const [box, text, alpha] of [[els.lyricNow, view.now, view.nowAlpha], [els.lyricNext, view.next, view.nextAlpha]]) {
-        if (box.firstElementChild.textContent !== text) box.firstElementChild.textContent = text;
-        const opacity = alpha.toFixed(2);
-        if (box.style.opacity !== opacity) box.style.opacity = opacity;
+      if (!on) {
+        if (lyricSource !== null) {
+          lyricSource = null;
+          lyricActiveIdx = -1;
+          els.lyricTrack.textContent = "";
+        }
+        return;
       }
+      const reel = lyricReel(lines, nowMs - stageState.lipSyncLocalStart);
+      if (!reel.texts.length) return;
+      if (lyricSource !== lines) {
+        lyricSource = lines;
+        lyricActiveIdx = -1;
+        els.lyricTrack.textContent = "";
+        for (const text of reel.texts) {
+          const row = document.createElement("div");
+          row.className = "lyric-row";
+          row.textContent = text;
+          els.lyricTrack.appendChild(row);
+        }
+      }
+      const focusIdx = reel.singing ? reel.active : -1;
+      if (focusIdx === lyricActiveIdx) return;
+      lyricActiveIdx = focusIdx;
+      const children = els.lyricTrack.children;
+      const narrow = window.innerWidth <= 860;
+      const rowH = narrow ? 28 : 34;
+      const scrollIdx = reel.singing ? reel.active : Math.max(0, reel.nextIdx);
+      for (let i = 0; i < children.length; i++) {
+        const d = reel.singing ? i - reel.active : i - scrollIdx + 1;
+        children[i].className = "lyric-row " + (reel.singing && d === 0 ? "is-now" : d < 0 ? "is-past" : d === 1 ? "is-next" : "is-far");
+      }
+      const ty = -Math.max(0, (scrollIdx - 1) * rowH);
+      els.lyricTrack.style.transition = lyricMotion?.matches ? "none" : "";
+      els.lyricTrack.style.transform = "translateY(" + ty + "px)";
     }
 
     function computeBlinkValue(nowMs) {

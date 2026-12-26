@@ -103,11 +103,32 @@ export function lyricView(lines: { t: number; text: string; d?: number }[], ms: 
   return view;
 }
 
+/**
+ * Spotify 式多行滾動歌詞：回傳過濾空行後的歌詞序列與目前聚焦索引（-1 代表尚未開唱或間奏中）。
+ * 空字串行只用來標示前一句結束，不會佔據滾動列；ms 與 t 同一原點。
+ */
+export function lyricReel(lines: { t: number; text: string; d?: number }[], ms: number) {
+  const texts: string[] = [];
+  const starts: number[] = [];
+  let active = -1;
+  let nextIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const entry = lines[i]!;
+    if (!entry.text) continue;
+    const pos = texts.length;
+    texts.push(entry.text);
+    starts.push(entry.t);
+    if (entry.t <= ms) active = pos;
+    else if (nextIdx < 0) nextIdx = pos;
+  }
+  return { texts, active: active >= 0 ? active : 0, singing: active >= 0, nextIdx, starts };
+}
+
 // 只嵌入不依賴模組閉包的純函式，模型資料一律由驗證後的 JSON 回應提供。
 // 以 tsx 執行時，函式內具名的箭頭函式會被包上 __name 輔助函式，頁面沒有它，故補一個原樣回傳的版本。
 export function avatarScript() {
   return "const __name = fn => fn;\n" + [bindRig, applyPose, computeGesturePose, mixPose, sampleCurve, syncTimeline, buildPhrases, sampleCue,
     cheerPose, bowWeight, bowPose, stageTarget, easeStage, particleBudget, coverTone, allowCheer, curtainDue,
-    chorusSections, chorusAge,    planScenes, sceneAt, stepHeld, heldSample, joyCheer, lyricView]
+    chorusSections, chorusAge,    planScenes, sceneAt, stepHeld, heldSample, joyCheer, lyricView, lyricReel]
     .map(fn => "const " + fn.name + " = " + fn.toString() + ";").join("\n");
 }

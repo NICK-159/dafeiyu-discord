@@ -438,6 +438,11 @@ async function main(): Promise<void> {
         stagePlayerEnabled: config.activity.enabled,
         wakeWords: config.voice.wakeWords,
         ...(onVoiceOverlayEvent ? { onOverlayEvent: onVoiceOverlayEvent } : {}),
+        resolveMemberName: (guildId, userId) => {
+          const guild = client?.guilds.cache.get(guildId);
+          return guild?.members.cache.get(userId)?.displayName
+            ?? client?.users.cache.get(userId)?.displayName;
+        },
         getGuildPersonaSection: (guildId) => guildPersonaStore.getPromptSection(guildId),
         getActivityContext: (guildId, channelId) => {
           if (!discordConfig.activityAwarenessEnabled) return undefined;
