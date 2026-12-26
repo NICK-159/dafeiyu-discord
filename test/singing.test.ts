@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "node:test";import type { OverlayUpdate } from "../src/live2d/overlay.js";
 import { VoiceChatPipeline } from "../src/voice/voice-chat.js";
 import { FadeablePcmStream, type VoiceController } from "../src/voice/voice.js";
 import { GiantRvcRenderer, parseSearchResult, type SongRenderer } from "../src/voice/song-renderer.js";
 
 const song = { title: "ブレインロット", file: "test.wav" };
 
-function setup(renderer?: SongRenderer, wakeWords = ["大肥魚"], stage = false) {
+function setup(renderer?: SongRenderer, wakeWords = ["大肥魚"], stage = false, events: OverlayUpdate[] = []) {
   const played: Buffer[] = [];
   const lookups: string[] = [];
   let now = 1000;
@@ -23,6 +23,7 @@ function setup(renderer?: SongRenderer, wakeWords = ["大肥魚"], stage = false
   };
   const pipeline = new VoiceChatPipeline({
     voice, wakeWords, stagePlayerEnabled: stage, now: () => now, onLog() {},
+    onOverlayEvent: event => events.push(event),
     asr: { name: "mock", async transcribe() { return ""; } },
     tts: { name: "mock", speechLangTags: true, defaultVoice: "mock", async synthesizeToPcm48k(text) { return Buffer.from(text); } },
     replier: { async reply() { return "一般回覆。"; }, resetChannel() {} },
@@ -188,4 +189,35 @@ test("語音點歌僅在正式唱歌時顯示舞台控制，點歌者離開後�
   s.pipeline.songMemberLeft("g", "u", "c");
   await songTask;
   assert.equal(act("g", "u", "c"), undefined);
+});
+
+test("語音點歌準備階段顯示點歌者和歌名，開唱與中途停止後清掉", async () => {
+  for (const stop of [false, true]) {
+    const events: OverlayUpdate[] = [];
+    const s = setup({
+      local: () => song, async find() { return song; },
+      async render(_, signal, progress) {
+        progress?.("⑤ 混合伴奏與歌聲");
+        if (stop) {
+          s.pipeline.cancelGuild("g");
+          assert.ok(signal.aborted);
+        }
+        return Buffer.from("music");
+      },
+    }, [], true, events);
+    s.voice.getStatus = () => ({ guildId: "g", channelId: "c", channelName: "房", connected: true,
+      listening: false, playing: false, daveEnabled: true });
+    await s.speak("點歌，ブレインロット");
+    events.length = 0;
+    const task = s.speak("確認");
+    await task;
+    const preparing = events.find(event => event.replyText?.startsWith("準備中 5/7 混合伴奏與歌聲｜"))!;
+    assert.deepEqual([preparing.speaker, preparing.userText], ["u", "點了《ブレインロット》"]);
+    if (!stop) {
+      const playing = events.find(event => event.replyText === "♪ " + song.title)!;
+      assert.deepEqual([playing.speaker, playing.userText], ["", ""]);
+    } else {
+      assert.deepEqual([events.at(-1)!.state, events.at(-1)!.userText], ["idle", ""]);
+    }
+  }
 });

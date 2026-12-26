@@ -1,5 +1,23 @@
 export type SongProgress = (stage: string, readyAt?: number, retryAt?: number) => void;
 
+// 準備步驟的總數。步驟定義是 song-renderer.ts、song-youtube.ts 裡以圈號開頭的進度文字，增減步驟時要一起改這裡。
+export const songStepTotal = 7;
+
+// 把開頭的圈號步驟改成「第幾步/總步數」；沒有圈號的狀態原樣回傳。
+export function songStep(stage: string): string {
+  return stage.replace(/^([①-⑨])\s*/u, (_, mark: string) => mark.charCodeAt(0) - "①".charCodeAt(0) + 1 + "/" + songStepTotal + " ");
+}
+
+// 舞台字幕的回覆行。
+export function preparingText(stage: string, readyAt?: number, retryAt?: number, now = Date.now()): string {
+  return "準備中 " + songStep(stage) + "｜" + progressTime(readyAt, retryAt, now);
+}
+
+// 舞台字幕的聽到行：準備期間顯示誰點了哪首歌。拿不到顯示名稱時只放歌名，不顯示使用者 ID。
+export function songRequest(title: string, requester?: string): { speaker: string; userText: string } {
+  return requester ? { speaker: requester, userText: "點了《" + title + "》" } : { speaker: "", userText: "《" + title + "》" };
+}
+
 // 倒數只代表下次下載的時間，不當成整首轉唱的完成時間。
 export function progressTime(readyAt?: number, retryAt?: number, now = Date.now()): string {
   if (retryAt === undefined) return remainingTime(readyAt, now);

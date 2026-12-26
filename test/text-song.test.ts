@@ -5,7 +5,7 @@ import { MessageFlags, type VoiceBasedChannel, type Message } from "discord.js";
 import { handleSlashCommand, type SlashCommandInteraction } from "../src/discord/discord.js";
 import { confirmSong, mentionedSong, songInputError } from "../src/discord/song-request.js";
 import { VoiceChatPipeline } from "../src/voice/voice-chat.js";
-import { SongEstimate, SongTimings, remainingTime } from "../src/voice/song-eta.js";
+import { SongEstimate, SongTimings, remainingTime, preparingText, songRequest, songStep } from "../src/voice/song-eta.js";
 import { GiantRvcRenderer, workerProgress, youtubeVideoId, type SongRenderer } from "../src/voice/song-renderer.js";
 import { FadeablePcmStream, type VoiceController } from "../src/voice/voice.js";
 
@@ -188,6 +188,15 @@ test("剩餘時間包含換聲，依分軌速度修正，成功後校正下一�
   assert.match(remainingTime(undefined), /估算/);
 });
 
+test("準備步驟顯示成幾分之幾，舞台聽到行帶點歌者和歌名", () => {
+  assert.equal(songStep("① 轉換原曲音訊格式"), "1/7 轉換原曲音訊格式");
+  assert.equal(songStep("⑦ 查詢歌詞"), "7/7 查詢歌詞");
+  assert.equal(songStep("讀取已轉唱的快取"), "讀取已轉唱的快取");
+  assert.equal(preparingText("⑤ 混合伴奏與歌聲", 3000, undefined, 0), "準備中 5/7 混合伴奏與歌聲｜預估還要 3 秒");
+  assert.deepEqual(songRequest("曲名", "小明"), { speaker: "小明", userText: "點了《曲名》" });
+  assert.deepEqual(songRequest("曲名"), { speaker: "", userText: "《曲名》" });
+});
+
 test("合成中只編輯最新進度，失敗時指出步驟，結束後停止更新", async t => {
   t.mock.timers.enable({ apis: ["setInterval"] });
   const s = setup({ local: () => undefined, async find() { return song; },
@@ -200,7 +209,7 @@ test("合成中只編輯最新進度，失敗時指出步驟，結束後停止�
     },
   });
   await s.run();
-  assert.match(s.replies[1]!, /預估還要 .*秒.*已用.*\n.*分離 50%/);
+  assert.match(s.replies[1]!, /預估還要 .*秒.*已用.*\n2\/7 Giant 三軌分離 50%/);
   assert.match(s.replies.at(-1)!, /換聲.*失敗/);
   const count = s.replies.length;
   t.mock.timers.tick(6000);

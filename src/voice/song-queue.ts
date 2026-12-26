@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Song, SongRenderer } from "./song-renderer.js";
 import type { SongPlayback, VoiceController } from "./voice.js";
-import { progressTime } from "./song-eta.js";
+import { preparingText, progressTime, songStep } from "./song-eta.js";
 import { songMessage } from "./song-error.js";
 
 export interface SongView {
@@ -135,7 +135,9 @@ export class GuildSongQueue {
 
   constructor(private readonly guild: string, private readonly voice: VoiceController, private readonly renderer: SongRenderer,
     private readonly occupy: (user: string) => (() => void) | undefined,
-    private readonly show: (channel: string, state: "thinking" | "speaking", text: string) => void) {}
+    // request 只在準備階段帶入；沒帶時舞台要清掉「誰點了什麼」。
+    private readonly show: (channel: string, state: "thinking" | "speaking", text: string,
+      request?: { owner: string; title: string }) => void) {}
 
   private waitSeconds(ahead: number) {
     const head = this.items[0];
@@ -247,12 +249,14 @@ export class GuildSongQueue {
       const pcm = await this.renderer.render(item.song, signal, (step, eta, retryAt) => {
         if (signal.aborted) return;
         const retryChanged = item.retryAt !== retryAt;
-        item.status = step;
+        item.status = songStep(step);
         item.eta = eta;
         item.retryAt = retryAt;
         // 等待開始、結束時立即更新私人訊息，其餘倒數沿用三秒更新。
         if (retryChanged && item.panels.length) this.publish(item);
-        if (item === this.items[0]) this.show(item.channel, "thinking", step + "｜" + progressTime(eta, retryAt));
+        if (item === this.items[0]) {
+          this.show(item.channel, "thinking", preparingText(step, eta, retryAt), { owner: item.owner, title: item.song.title });
+        }
       });
       if (signal.aborted) return;
       clearInterval(item.timer);
