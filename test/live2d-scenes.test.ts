@@ -73,6 +73,10 @@ test("副歌段落：能量下降或遇到間奏就結束，間奏裡爬升的�
   assert.ok(Math.abs(one!.start - 30000) <= 1500 && Math.abs(one!.end - 70000) <= 1500, JSON.stringify(one));
   assert.equal(chorusAge([one!], one!.start + 500), 500);
   assert.equal(chorusAge([one!], one!.end), null);
+  for (const pose of choruses(track([[60, 0.6, true], [30, 0.95, true], [60, 0.6, true]]))) {
+    const around = sections(track([[60, 0.6, true], [30, 0.95, true], [60, 0.6, true]]));
+    assert.ok(around.some(s => pose.start >= s.start && pose.end <= s.end), "姿態落在副歌段落內");
+  }
   const climbed = sections(track([[30, 0.4, true], [15, 0.95, false], [30, 0.95, true]]));
   assert.equal(climbed.length, 1);
   assert.ok(climbed[0]!.start >= 44000 && climbed[0]!.start <= 46000, String(climbed[0]!.start));

@@ -41,11 +41,12 @@ test("舞台效果有限、有上限、相鄰幀平滑，副歌才推近", () =>
     if (section === "主歌") verseZoom = Math.max(verseZoom, look.zoom);
     if (section === "副歌") chorusZoom = Math.max(chorusZoom, look.zoom);
     const inter = song.sections[3]![0];
-    if (ms > inter + 4000 && ms < inter + 4500) interludeRate = Math.max(interludeRate, look.rate);
+    // 光點和鏡頭一起慢慢收
+    if (ms > inter + 5000 && ms < inter + 5500) interludeRate = Math.max(interludeRate, look.rate);
   });
   assert.ok(verseZoom < 1.01, "主歌不推近 " + verseZoom);
   assert.ok(chorusZoom > 1.1, "副歌推近 " + chorusZoom);
-  assert.ok(interludeRate < 0.2, "間奏沒有粒子 " + interludeRate);
+  assert.ok(interludeRate < 0.3, "間奏沒有粒子 " + interludeRate);
 });
 
 test("鏡頭：進副歌推最近後回穩、長音再近、間奏拉回，且不隨拍起伏", () => {
@@ -62,6 +63,16 @@ test("鏡頭：進副歌推最近後回穩、長音再近、間奏拉回，且�
   assert.equal(stageTarget(cue, true, true, 0).zoom, 1);
 });
 
+test("聚光、光點與鏡頭同進同出；主歌、前奏、間奏仍有淡光", () => {
+  const cue = { ...sampleCue(song, phrases, 20000), energy: 1, sustain: 0, phraseIn: 0, phraseOut: 0, rest: false, inPhrase: true };
+  const verse = stageTarget(cue, true, false, null), chorus = stageTarget(cue, true, false, 0);
+  assert.ok(verse.zoom === 1 && verse.spot === 0.54 && verse.rate === 0.5, "能量高但不在副歌段落 " + JSON.stringify(verse));
+  assert.ok(chorus.zoom > 1.1 && chorus.spot === 1 && chorus.rate > 9);
+  assert.equal(stageTarget({ ...cue, energy: 0.2 }, true, false, 0).spot, 1);
+  const gap = stageTarget({ ...cue, inPhrase: false, rest: true, phraseIn: 4000, phraseOut: 4000 }, true, false, null);
+  assert.ok(gap.spot === 0.54 && gap.rate === 0);
+});
+
 test("減少動態時只留色調；停止唱歌 1 秒內回到原狀", () => {
   play(true, (_, look) => {
     assert.deepEqual({ ...look, wash: 0 }, NEUTRAL);
@@ -69,7 +80,8 @@ test("減少動態時只留色調；停止唱歌 1 秒內回到原狀", () => {
   let look: StageLook = { zoom: 1.08, wash: 0.9, pulse: 0.8, spot: 1, rate: 9 };
   for (let i = 0; i < 60; i++) look = easeStage(look, stageTarget(null, false, false), 1 / 60, false);
   assert.ok(look.zoom - 1 < 0.001 && look.wash < 0.01 && look.pulse < 0.001 && look.spot < 0.01 && look.rate < 0.01);
-  assert.deepEqual(stageTarget(null, true, false), { ...NEUTRAL, wash: 0.4 }, "沒有表演提示時只有固定燈光");
+  assert.deepEqual(stageTarget(null, true, false), { ...NEUTRAL, wash: 0.4, spot: 0.54 }, "沒有表演提示時只有固定燈光");
+  assert.deepEqual(stageTarget(null, true, true), { ...NEUTRAL, wash: 0.4 }, "減少動態時不開聚光");
 });
 
 test("粒子有數量上限且滿額不累積；應援每秒三次", () => {

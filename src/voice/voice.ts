@@ -1,4 +1,5 @@
 import { vocalAt } from "./vocal-envelope.js";
+import { lyricsAt, type LyricLine } from "./song-lyrics.js";
 import { performanceAt, type SongPerformance } from "./song-performance.js";
 import { Readable } from "node:stream";
 import {
@@ -65,7 +66,7 @@ export interface VoiceHooks {
   onSpeechSegment?: (segment: VoiceSegment) => void | Promise<void>;
   onPlaybackStateChange?: (guildId: string, playing: boolean) => void;
   onPlaybackAudioStart?: (guildId: string, pcm48kStereo: Buffer, vocals?: Float32Array,
-    performance?: SongPerformance) => void;
+    performance?: SongPerformance, lyrics?: LyricLine[]) => void;
   onPlaybackAudioEnd?: (guildId: string) => void;
   onStopRequested?: (guildId: string) => void;
   onSessionClosed?: (guildId: string) => void;
@@ -617,7 +618,8 @@ export class DiscordVoiceManager implements VoiceController {
         session.activeStream = stream;
         resource = createAudioResource(stream, { inputType: StreamType.Raw, inlineVolume: !!controls });
         resource.volume?.setVolume(volume / 100);
-        hooks.onPlaybackAudioStart?.(guildId, audio, vocalAt(pcm, seconds), performanceAt(pcm, seconds));
+        hooks.onPlaybackAudioStart?.(guildId, audio, vocalAt(pcm, seconds), performanceAt(pcm, seconds),
+          lyricsAt(pcm, seconds));
         session.player.play(resource);
       };
       start(0);
@@ -640,7 +642,7 @@ export class DiscordVoiceManager implements VoiceController {
             if (!session.player.unpause()) return false;
             const position = this.position;
             hooks.onPlaybackAudioStart?.(guildId, part(position), vocalAt(pcm, position),
-              performanceAt(pcm, position));
+              performanceAt(pcm, position), lyricsAt(pcm, position));
           }
           return true;
         },

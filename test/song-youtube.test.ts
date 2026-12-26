@@ -65,6 +65,8 @@ async function fixture(t: TestContext) {
   const settings = {
     giantPython: dir, giantYaml: config, giantWeights: config, giantImports: [], rvcPython: dir,
     rvcRoot: dir, rvcIndex: config, songs: [], youtube: true,
+    // 快取命中時會查歌詞，測試不可真的連網。
+    lyrics: false,
   };
   await writeFile(config, JSON.stringify(settings));
   // 腳本放在暫存目錄，測試可以改動內容而不碰到真正的轉唱腳本。

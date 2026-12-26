@@ -70,6 +70,8 @@ body.with-song .subtitle-dock {bottom:calc(var(--song-space) + 8px);left:16px;ri
 body.with-song .subtitle-card {padding:10px 16px;max-height:calc((100vh - var(--song-space)) * .44);overflow-y:auto;pointer-events:auto}
 body.with-song .subtitle-card:not(.visible) {pointer-events:none}
 body.with-song .reply-line {font-size:clamp(16px,2.2vw,24px)}
+/* 唱歌中有人對話時，字幕卡讓出高度給歌詞，兩者疊起來才不會蓋到臉 */
+body.with-song .has-lyrics .subtitle-card {max-height:calc((100vh - var(--song-space)) * .28)}
 body.with-song .fallback-stage {bottom:var(--song-space);padding-bottom:min(14vh,100px)}
 body.with-song .avatar-orb {width:min(36vw, 30vh, 202px);height:min(36vw, 30vh, 202px); flex:none}
 @media (max-width:600px) {

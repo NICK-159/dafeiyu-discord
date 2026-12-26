@@ -22,7 +22,8 @@ export const previewScript = `
         '<label><input type="checkbox" class="sound" checked>聲音</label>' +
         '<label><input type="checkbox" class="effects" checked>舞台效果</label>' +
         '<label><input type="checkbox" class="scenes" checked>編排</label>' +
-        '<label><input type="checkbox" class="vowels" checked>母音嘴型</label></div>' +
+        '<label><input type="checkbox" class="vowels" checked>母音嘴型</label>' +
+        '<label><input type="checkbox" class="lyric-toggle" checked>歌詞</label></div>' +
         '<label>燈光色<select class="tint" aria-label="燈光色"></select></label>' +
         '<div class="info" hidden></div>' +
         '<label>設定片段<textarea aria-label="設定片段" readonly rows="5"></textarea></label>' +
@@ -345,6 +346,8 @@ export const previewScript = `
       };
       const vowels = panel.querySelector(".vowels");
       vowels.onchange = () => { stageState.vowelOff = !vowels.checked; };
+      const lyricToggle = panel.querySelector(".lyric-toggle");
+      lyricToggle.onchange = () => { stageState.lyricsOff = !lyricToggle.checked; };
       legacy.onchange = () => {
         applyEffects();
         if (demoActive()) stageState.lipSync = { ...stageState.lipSync, vocal: !legacy.checked };

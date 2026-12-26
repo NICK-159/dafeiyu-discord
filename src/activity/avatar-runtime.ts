@@ -62,11 +62,52 @@ export function syncTimeline(state: Timeline, gesture: ActivityGestureEvent | nu
   }
 }
 
+/**
+ * 此刻該顯示哪一句歌詞與下一句預告，透明度 0 到 1。lines 依 t 遞增，ms 與 t 同一原點。
+ * 只有開始時間沒有結束時間，所以依字數估一句唱多久，之後超過 2 秒的空檔才淡出；
+ * 空字串的行視為「這句到此為止」。fade 為 0 表示直接切換。
+ */
+export function lyricView(lines: { t: number; text: string }[], ms: number, fade = 200) {
+  const LEAD = 2000;
+  const view = { now: "", next: "", nowAlpha: 0, nextAlpha: 0 };
+  let lo = 0, hi = lines.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (lines[mid]!.t <= ms) lo = mid + 1; else hi = mid;
+  }
+  const i = lo - 1;
+  let j = lo;
+  while (j < lines.length && !lines[j]!.text) j++;
+  const coming = lines[j];
+  const ramp = (from: number, to: number) => !fade ? 1 : Math.min(1, Math.max(0, Math.min(ms - from, to - ms) / fade));
+  const line = lines[i];
+  if (line?.text) {
+    const boundary = lines[i + 1]?.t ?? Infinity;
+    const hold = Math.min(10000, Math.max(5000, 2000 + 400 * line.text.length));
+    const joined = Number.isFinite(boundary) && boundary - line.t <= hold + LEAD;
+    const end = joined ? boundary : line.t + hold;
+    if (ms < end) {
+      view.now = line.text;
+      view.nowAlpha = ramp(line.t, end);
+      if (joined && j === i + 1 && coming) {
+        view.next = coming.text;
+        view.nextAlpha = ramp(line.t, end);
+      }
+      return view;
+    }
+  }
+  if (coming && coming.t - ms <= LEAD) {
+    view.next = coming.text;
+    view.nextAlpha = ramp(coming.t - LEAD, coming.t);
+  }
+  return view;
+}
+
 // 只嵌入不依賴模組閉包的純函式，模型資料一律由驗證後的 JSON 回應提供。
 // 以 tsx 執行時，函式內具名的箭頭函式會被包上 __name 輔助函式，頁面沒有它，故補一個原樣回傳的版本。
 export function avatarScript() {
   return "const __name = fn => fn;\n" + [bindRig, applyPose, computeGesturePose, mixPose, sampleCurve, syncTimeline, buildPhrases, sampleCue,
     cheerPose, bowWeight, bowPose, stageTarget, easeStage, particleBudget, coverTone, allowCheer, curtainDue,
-    chorusSections, chorusAge,    planScenes, sceneAt, stepHeld, heldSample, joyCheer]
+    chorusSections, chorusAge,    planScenes, sceneAt, stepHeld, heldSample, joyCheer, lyricView]
     .map(fn => "const " + fn.name + " = " + fn.toString() + ";").join("\n");
 }

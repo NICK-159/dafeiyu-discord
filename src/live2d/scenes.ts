@@ -12,7 +12,7 @@ export interface HeldPose { slot: SceneSlot; leaving: boolean; at: number; fadeA
 export interface Joy { recent: number[]; until: number; }
 
 /** 一段副歌：能量明顯上升後維持在這首歌偏高處的區間。score 越大，轉折越明顯。 */
-export interface ChorusSection { start: number; end: number; until: number; score: number; }
+export interface ChorusSection { start: number; end: number; score: number; }
 
 /** 找出副歌段落，鏡頭與高昂姿態共用。實際歌曲的能量多半偏高且各首不同，固定門檻會把大半首都算進去，
  * 所以高低跟著這首歌自己的分佈走，並且只從能量上升的轉折處起算。 */
@@ -67,12 +67,13 @@ export function chorusSections(lipSync: CueSource, phrases: number[]): ChorusSec
       end = phrases[k + 1]! + 300;
     }
     end = Math.min(end, duration - 1500);
-    const until = end;
+    const limit = end;
     // 爬升中的前幾秒還沒到位，不當成掉下來
     for (let j = rise.i + span(3000); j * step < end; j++) {
       if (mean(j, j + span(2000)) < rise.floor) { end = j * step; break; }
     }
-    if (end - start >= 7000) sections.push({ start, end, until, score: rise.score });
+    // 能量很快就掉的副歌仍維持約 9 秒，但不超出這一段歌聲；姿態要抬得完，鏡頭和燈光也跟著留住
+    if (end - start >= 7000) sections.push({ start, end: Math.max(end, Math.min(start + 9000, limit)), score: rise.score });
   }
   sections.sort((a, b) => a.start - b.start);
   for (let i = 1; i < sections.length; i++) sections[i - 1]!.end = Math.min(sections[i - 1]!.end, sections[i]!.start);
@@ -110,8 +111,7 @@ export function planScenes(lipSync: CueSource, phrases: number[]): Scene[] {
     if (chorus.length >= 4) break;
     const start = beats.find(beat => beat >= section.start);
     if (start === undefined || chorus.some(s => start >= s.start && start < s.end + 8000)) continue;
-    // 能量很快就掉的副歌仍抬滿約 8 秒，但不超出這一段歌聲
-    let limit = Math.min(Math.max(section.end, start + 8500), section.until, start + 16000, start + budget);
+    let limit = Math.min(section.end, start + 16000, start + budget);
     for (const other of chorus) if (other.start > start) limit = Math.min(limit, other.start - 8000);
     let end = start;
     for (let i = beats.length - 1; i >= 0; i--) {

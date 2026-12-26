@@ -222,7 +222,43 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     justify-content: center;
     pointer-events: none;
     z-index: 20;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
   }
+  .lyrics {
+    width: 100%;
+    max-width: 960px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    text-align: center;
+    font-size: clamp(18px, calc(1.2vw + 1.8vh), 30px);
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+  .lyrics[hidden] { display: none; }
+  .lyric {
+    max-width: 100%;
+    padding: 3px 14px;
+    border-radius: 12px;
+    background: rgba(5, 12, 28, 0.68);
+    opacity: 0;
+    text-shadow: 0 1px 3px #000, 0 0 8px rgba(0, 0, 0, 0.7);
+  }
+  .lyric span {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    min-height: 1.35em;
+  }
+  .lyric-now { font-weight: 700; color: #fff; }
+  .lyric-next { font-size: 0.7em; color: #cfe8fb; }
+  .lyric-next span { -webkit-line-clamp: 1; }
+  /* 沒有對話時字幕卡不佔位，歌詞才能貼著底部 */
+  .subtitle-dock.has-lyrics .subtitle-card:not(.visible) { display: none; }
   .subtitle-card {
     width: 100%;
     max-width: 960px;
@@ -328,7 +364,11 @@ ${playerStyle}
     <div id="expr-pills" class="pill-row"></div>
   </div>
 
-  <div class="subtitle-dock">
+  <div id="subtitle-dock" class="subtitle-dock">
+    <div id="lyrics" class="lyrics" hidden>
+      <div id="lyric-now" class="lyric lyric-now"><span></span></div>
+      <div id="lyric-next" class="lyric lyric-next"><span></span></div>
+    </div>
     <div id="subtitle-card" class="subtitle-card">
       <div class="sub-header">
         <span>大肥魚</span>
@@ -368,7 +408,11 @@ ${playerStyle}
       modePill: document.getElementById("mode-pill"),
       viewToggle: document.getElementById("view-toggle"),
       exprPills: document.getElementById("expr-pills"),
+      subtitleDock: document.getElementById("subtitle-dock"),
       subtitleCard: document.getElementById("subtitle-card"),
+      lyrics: document.getElementById("lyrics"),
+      lyricNow: document.getElementById("lyric-now"),
+      lyricNext: document.getElementById("lyric-next"),
       stateBadge: document.getElementById("state-badge"),
       heardLine: document.getElementById("heard-line"),
       replyLine: document.getElementById("reply-line"),
@@ -399,6 +443,7 @@ ${playerStyle}
       bowAt: 0,
       fxOff: false,
       vowelOff: false,
+      lyricsOff: false,
       activeGesture: null,
       blinkState: { nextAt: performance.now() + 2800, startedAt: 0 },
       live2dModel: null,
@@ -681,6 +726,25 @@ ${playerStyle}
       stageState.chorus = stageState.phrases ? chorusSections(ls, stageState.phrases) : [];
     }
 
+    const lyricMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+
+    // 每幀呼叫，只在內容改變時寫 DOM。歌詞是外部文字，只用 textContent。
+    function renderLyrics(nowMs) {
+      const lines = stageState.singing && !stageState.lyricsOff ? stageState.lipSync?.lyrics : null;
+      const on = Boolean(lines?.length);
+      if (els.lyrics.hidden === on) {
+        els.lyrics.hidden = !on;
+        els.subtitleDock.classList.toggle("has-lyrics", on);
+      }
+      if (!on) return;
+      const view = lyricView(lines, nowMs - stageState.lipSyncLocalStart, lyricMotion?.matches ? 0 : 200);
+      for (const [box, text, alpha] of [[els.lyricNow, view.now, view.nowAlpha], [els.lyricNext, view.next, view.nextAlpha]]) {
+        if (box.firstElementChild.textContent !== text) box.firstElementChild.textContent = text;
+        const opacity = alpha.toFixed(2);
+        if (box.style.opacity !== opacity) box.style.opacity = opacity;
+      }
+    }
+
     function computeBlinkValue(nowMs) {
       const b = stageState.blinkState;
       if (b.startedAt === 0 && nowMs >= b.nextAt) {
@@ -948,6 +1012,7 @@ ${playerStyle}
 
       microphone.light(stageState.smoothedMouth);
       stageEffects.frame(nowMs);
+      renderLyrics(nowMs);
       if (!stageState.live2dReady) {
         const tSec = nowMs / 1000;
         const floatY = Math.sin(tSec * 2.1) * 6;

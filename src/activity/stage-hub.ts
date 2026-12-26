@@ -8,6 +8,7 @@ import {
 } from "../live2d/vts.js";
 import { PCM_BYTES_PER_SECOND } from "../voice/voice.js";
 import type { SongPerformance } from "../voice/song-performance.js";
+import type { LyricLine } from "../voice/song-lyrics.js";
 import type { ActivityModelCatalog } from "./model-catalog.js";
 
 const DEFAULT_LIPSYNC_FRAME_MS = VOCAL_FRAME_MS; // 20Hz 時間軸嘴型包
@@ -34,6 +35,8 @@ export interface ActivityLipSyncPayload {
   vocal?: boolean;
   /** 有表演譜時才有，時間原點與 values 相同。 */
   performance?: SongPerformance;
+  /** 查到同步歌詞時才有，時間原點與 values 相同，依 t 遞增。 */
+  lyrics?: LyricLine[];
 }
 
 export interface RoomStageSnapshot {
@@ -126,7 +129,7 @@ function createIdleSnapshot(guildId: string, channelId: string, updatedAt: numbe
 
 function cloneLipSync(lipSync: ActivityLipSyncPayload, includeAudio = true): ActivityLipSyncPayload {
   // 整首歌的時間軸只在開始播放與補發快照時送，一般狀態更新不重送。
-  const { performance, ...rest } = lipSync;
+  const { performance, lyrics, ...rest } = lipSync;
   const copy: ActivityLipSyncPayload = { ...rest, values: includeAudio ? [...lipSync.values] : [] };
   if (performance && includeAudio) {
     copy.performance = { ...performance, pitch: [...performance.pitch],
@@ -134,6 +137,7 @@ function cloneLipSync(lipSync: ActivityLipSyncPayload, includeAudio = true): Act
     if (performance.spread) copy.performance.spread = [...performance.spread];
     if (performance.open) copy.performance.open = [...performance.open];
   }
+  if (lyrics && includeAudio) copy.lyrics = lyrics.map(line => ({ ...line }));
   return copy;
 }
 
@@ -352,7 +356,8 @@ export class ActivityStageHub {
   }
 
   /** 依該句 48kHz PCM 產生嘴型時間軸包並推播給指定語音房。 */
-  startLipSync(guildId: string, pcm48kStereo: Buffer, vocals?: Float32Array, performance?: SongPerformance): void {
+  startLipSync(guildId: string, pcm48kStereo: Buffer, vocals?: Float32Array, performance?: SongPerformance,
+    lyrics?: LyricLine[]): void {
     const values = vocals ? Array.from(vocals, rms => mouthFromLevel(rms, this.lipSyncGain))
       : computeMouthEnvelopeFromPcm(pcm48kStereo, this.lipSyncGain, DEFAULT_LIPSYNC_FRAME_MS);
     if (values.length === 0) return;
@@ -368,6 +373,7 @@ export class ActivityStageHub {
       payload.vocal = true;
       // 表演譜只跟著人聲時間軸走；沒有人聲強度時舞台無從對齊。
       if (performance) payload.performance = performance;
+      if (lyrics?.length) payload.lyrics = lyrics;
     }
     room.snapshot = {
       ...room.snapshot,

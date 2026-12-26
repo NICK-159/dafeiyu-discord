@@ -199,20 +199,23 @@ export function stageTarget(cue: SingingCue | null, singing: boolean, reduced: b
   const look = { zoom: 1, wash: 0, pulse: 0, spot: 0, rate: 0 };
   if (!singing) return look;
   look.wash = 0.4;
+  // 聚光唱歌時一直淡淡亮著，封面色才不會只有副歌看得到
+  const BASE_SPOT = 0.54;
+  look.spot = reduced ? 0 : BASE_SPOT;
   if (!cue) return look;
   const ease = (v: number) => { const x = Math.min(1, Math.max(0, v)); return x * x * (3 - 2 * x); };
   const energy = Math.min(1, Math.max(0, cue.energy));
   const gap = ease((Math.min(cue.phraseIn, cue.phraseOut) - 1800) / 1200);
   look.wash = 0.3 + 0.6 * energy * (1 - 0.4 * gap);
   if (reduced) return look;
-  // 實際歌曲的段落能量多半偏高，門檻放在上段才分得出副歌
-  const chorus = ease((energy - 0.75) / 0.18) * (1 - gap);
-  // 鏡頭只認副歌段落，跟著能量高低推拉的話，偏滿的歌會整首都貼著臉。進副歌推最近，之後緩緩回穩
+  // 鏡頭、聚光、光點都只認副歌段落，才會同進同出；跟著能量高低走的話，偏滿的歌會整首都在高潮
+  const chorus = chorusAge === null ? 0 : 1 - gap;
+  // 進副歌推最近，之後緩緩回穩
   const push = chorusAge === null ? 0 : 0.095 + 0.03 * (1 - ease(chorusAge / 10000));
   const near = Math.min(1.14, 1 + push + 0.02 * Math.min(1, Math.max(0, cue.sustain)));
   // 間奏退得比原位遠一點，下一段推近才有落差
   look.zoom = near + (0.97 - near) * gap;
-  look.spot = chorus;
+  look.spot = BASE_SPOT + (1 - BASE_SPOT) * chorus;
   const singingNow = cue.inPhrase || cue.phraseIn < 500;
   look.rate = cue.rest ? 0 : (singingNow ? 0.5 : 0) + 9 * chorus;
   const beat = cue.beat;
@@ -237,13 +240,14 @@ export function easeStage(now: StageLook, goal: StageLook, dt: number, singing: 
     const next = from + (to - from) * (1 - Math.exp(-step / tau));
     return Math.abs(next - to) < 0.0005 ? to : next;
   };
+  // 鏡頭、聚光、光點用同一組時間，看起來才是同一件事。進得快才有衝勁，退得慢一點才不暈
+  const paced = (from: number, to: number) => move(from, to, !singing ? 0.17 : to > from ? 0.8 : 1.5);
   return {
-    // 推近要快才有衝勁，退回慢一點才不暈
-    zoom: move(now.zoom, goal.zoom, !singing ? 0.17 : goal.zoom > now.zoom ? 0.8 : 1.5),
+    zoom: paced(now.zoom, goal.zoom),
     wash: move(now.wash, goal.wash, singing ? 1.2 : 0.17),
     pulse: move(now.pulse, goal.pulse, 0.04),
-    spot: move(now.spot, goal.spot, singing ? 1 : 0.17),
-    rate: move(now.rate, goal.rate, singing ? 0.8 : 0.1),
+    spot: paced(now.spot, goal.spot),
+    rate: singing ? paced(now.rate, goal.rate) : move(now.rate, goal.rate, 0.1),
   };
 }
 
@@ -300,7 +304,8 @@ export function curtainDue(endAt: number, present: boolean, singing: boolean, no
 }
 
 /** 本機預覽與測試用的合成歌曲：前奏、主歌、副歌、間奏、副歌，預設每分鐘 100 拍。各種速度都約 45 秒。間奏要夠長，才看得到道具編排。 */
-export function demoSong(bpm = 100): CueSource & { performance: SongPerformance; durationMs: number; sections: [number, string][] } {
+export function demoSong(bpm = 100): CueSource & { performance: SongPerformance; durationMs: number; sections: [number, string][];
+  lyrics: { t: number; text: string }[] } {
   const frameMs = 50, beatMs = 60000 / bpm, energyMs = 500;
   // 快歌的旋律以兩拍當一拍唱，句尾的換氣才夠長
   const unit = beatMs < 440 ? 2 : 1;
@@ -320,6 +325,10 @@ export function demoSong(bpm = 100): CueSource & { performance: SongPerformance;
   // 逐音輪替的 [spread, open]：あ、い、う、え、お
   const vowels = [[0, 1], [1, 0.2], [-1, 0.15], [0.7, 0.55], [-0.8, 0.65]];
   let sung = 0;
+  // 示範歌詞：中日文與一句長句，檢查字型和換行
+  const words = ["晨光輕輕灑在海面上", "小魚排隊游過窗前", "きょうも いい風が吹いている", "把昨天的煩惱摺成紙船，讓它順著水流慢慢漂到很遠很遠的地方去",
+    "ゆっくり歩いて帰ろう", "一起唱吧 不用害羞", "あしたもここで会えるかな"];
+  const lyrics: { t: number; text: string }[] = [];
   const energy: number[] = [];
   const sections: [number, string][] = [];
   let at = 0;
@@ -328,6 +337,7 @@ export function demoSong(bpm = 100): CueSource & { performance: SongPerformance;
     for (let bar = 0; bar * 4 * unit < beats && label !== "前奏" && label !== "間奏"; bar++) {
       const line = label === "主歌" ? verse : bar % 2 ? hookB : hookA;
       let cursor = at + bar * 4 * unit * beatMs;
+      lyrics.push({ t: Math.round(cursor), text: words[lyrics.length % words.length]! });
       for (const [units, midi] of line) {
         const length = units! * unit * beatMs;
         const first = Math.round(cursor / frameMs), size = Math.round(length / frameMs);
@@ -349,7 +359,7 @@ export function demoSong(bpm = 100): CueSource & { performance: SongPerformance;
   const beats: number[] = [];
   for (let i = 0; i <= totalBeats; i++) beats.push(Math.round(i * beatMs * 10) / 10);
   return {
-    frameMs, values, vocal: true, durationMs, sections,
+    frameMs, values, vocal: true, durationMs, sections, lyrics,
     performance: { frameMs, pitch, spread, open, pitchLow: 58, pitchHigh: 69, energyMs, energy, beats },
   };
 }
