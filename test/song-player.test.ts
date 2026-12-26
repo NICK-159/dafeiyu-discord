@@ -4,6 +4,7 @@ import { setImmediate } from "node:timers/promises";
 import { MessageFlags, type ButtonInteraction, type VoiceBasedChannel } from "discord.js";
 import { handleSlashCommand } from "../src/discord/discord.js";
 import { handlePlayerComponent, playerMessage, playerValue, privatePanel } from "../src/discord/song-player.js";
+import type { OverlayUpdate } from "../src/live2d/overlay.js";
 import { SongError } from "../src/voice/song-error.js";
 import { SongYouTube } from "../src/voice/song-youtube.js";
 import type { SongRenderer } from "../src/voice/song-renderer.js";
@@ -11,7 +12,7 @@ import { VoiceChatPipeline } from "../src/voice/voice-chat.js";
 import type { SongPanel, SongView, PlayerCommand } from "../src/voice/song-queue.js";
 import type { SongPlayback, VoiceController } from "../src/voice/voice.js";
 
-function fixture(render?: SongRenderer["render"]) {
+function fixture(render?: SongRenderer["render"], overlay: Partial<ConstructorParameters<typeof VoiceChatPipeline>[0]> = {}) {
   const prepared: string[] = [];
   const plays: { guild: string; player: SongPlayback; finish: (ok: boolean) => void }[] = [];
   const messages = new Map<string, SongView[]>();
@@ -35,7 +36,7 @@ function fixture(render?: SongRenderer["render"]) {
   };
   const replier = { async reply() { throw Error("不應叫用 LLM"); }, resetChannel() {} };
   const pipeline = new VoiceChatPipeline({
-    asr: null, tts: null, voice, replier, onLog() {},
+    asr: null, tts: null, voice, replier, onLog() {}, ...overlay,
     singing: {
       local: () => undefined,
       async find(title) { return { title, file: title + ".wav" }; },
@@ -453,6 +454,36 @@ test("私人 /sing 與 /player 依同一個重試期限倒數，取消後不再�
   t.mock.timers.tick(120000);
   assert.equal(s.messages.get("A")!.length, edits);
   assert.equal(calls, 2);
+});
+
+test("佇列準備階段的舞台字幕顯示點歌者、歌名和步驟，開唱與停止後清掉", async t => {
+  const events: OverlayUpdate[] = [];
+  const gate = Promise.withResolvers<Buffer>();
+  const s = fixture(async (song, _, progress) => {
+    progress?.("⑤ 混合伴奏與歌聲");
+    return song.title === "A" ? Buffer.alloc(192000 * 30) : gate.promise;
+  }, {
+    onOverlayEvent: event => events.push(event),
+    resolveMemberName: (_, userId) => userId === "u" ? "小明" : undefined,
+  });
+  t.after(() => s.pipeline.cancelGuild("g"));
+  const a = s.slash("u", "A");
+  await setImmediate();
+  const preparing = events.find(event => event.state === "thinking")!;
+  assert.equal(preparing.speaker, "小明");
+  assert.equal(preparing.userText, "點了《A》");
+  assert.match(preparing.replyText!, /^準備中 5\/7 混合伴奏與歌聲｜/);
+  const playing = events.find(event => event.state === "speaking")!;
+  assert.deepEqual([playing.speaker, playing.userText, playing.replyText], ["", "", "♪ A"]);
+
+  // 拿不到顯示名稱時只放歌名；停止時不能殘留。
+  const b = s.slash("v", "B");
+  s.plays[0]!.finish(true);
+  await a;
+  await setImmediate();
+  s.pipeline.cancelGuild("g");
+  await b;
+  assert.deepEqual([events.at(-1)!.state, events.at(-1)!.speaker, events.at(-1)!.userText], ["idle", "", ""]);
 });
 
 test("舞台跳過僅限原點歌者與正確歌曲 ID，並前進至下一首", async t => {

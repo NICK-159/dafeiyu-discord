@@ -142,6 +142,7 @@ const key = (name: string) => name.normalize("NFKC").toLowerCase().replace(/[\s\
 
 // 子程序的其他輸出可能含路徑或第三方訊息，僅接受這幾個固定的進度事件。
 export function workerProgress(line: string): string | undefined {
+  // 圈號是步驟編號；總步數在 song-eta.ts 的 songStepTotal。
   if (line === "DFY:octave") return "④ 依聲線音域調整八度，RVC C 換聲中";
   if (line === "DFY:single") return "② 顯存不足，本首改用單段分軌";
   if (line === "DFY:activity") return "③ 偵測人聲活動";
