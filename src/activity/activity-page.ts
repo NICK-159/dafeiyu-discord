@@ -166,33 +166,82 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     transition: transform 45ms linear;
   }
   .fallback-hint {
-    font-size: 13px;
-    color: rgba(186, 230, 253, 0.75);
-    background: rgba(15, 23, 42, 0.55);
-    padding: 6px 14px;
-    border-radius: 999px;
-    border: 1px solid rgba(125, 211, 252, 0.25);
+    font-size: 12px;
+    letter-spacing: 0.14em;
+    color: rgba(246, 242, 232, 0.78);
+    background: rgba(7, 13, 25, 0.62);
+    padding: 5px 14px;
+    border-radius: 2px;
+    border: 1px solid rgba(217, 182, 117, 0.26);
+  }
+  /* 舞台最底層：極淡柔焦微動封面氛圍（預留日後擴充影片底圖） */
+  #stage-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    overflow: hidden;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 1.1s ease;
+  }
+  #stage-backdrop.active { opacity: 1; }
+  #stage-backdrop::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(to bottom, rgba(6, 15, 29, 0.54) 0%, rgba(6, 15, 29, 0.24) 48%, rgba(6, 15, 29, 0.66) 100%);
+  }
+  #stage-backdrop img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    opacity: 0.26;
+    filter: blur(7px) saturate(0.88) brightness(0.8);
+    transform: scale(1.06);
+    animation: backdrop-drift 28s ease-in-out infinite alternate;
+    will-change: transform;
+  }
+  #stage-backdrop.paused img { animation-play-state: paused; }
+  @keyframes backdrop-drift {
+    from { transform: scale(1.08) translate3d(0, 0, 0); }
+    to { transform: scale(1.15) translate3d(0, -1.2%, 0); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #stage-backdrop { transition: none; }
+    #stage-backdrop img { animation: none; }
   }
   /* 深海歌劇院：建築細線框、四角對位標記、巨型鏤空水印與直排題字（全皆不攔截點擊） */
   #stage-watermark {
     position: fixed;
-    left: 0;
-    right: 0;
-    top: 10%;
+    left: 5%;
+    right: 5%;
+    top: 9%;
     z-index: 1;
     text-align: center;
     font-family: "Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif;
-    font-size: clamp(92px, 19vw, 260px);
+    font-size: clamp(76px, 18.5vw, 250px);
     font-weight: 900;
-    line-height: 0.95;
+    line-height: 1;
     letter-spacing: 0.14em;
     color: transparent;
-    -webkit-text-stroke: 1.4px rgba(217, 182, 117, 0.24);
-    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 62%, transparent 100%);
-    mask-image: linear-gradient(to bottom, #000 0%, #000 62%, transparent 100%);
+    -webkit-text-stroke: 1.4px rgba(217, 182, 117, 0.34);
+    filter: drop-shadow(0 2px 10px rgba(4, 10, 22, 0.72));
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 66%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 66%, transparent 100%);
     white-space: nowrap;
     overflow: hidden;
     pointer-events: none;
+  }
+  #stage-watermark.multiline {
+    white-space: normal;
+    word-break: break-word;
+    text-wrap: balance;
+    line-height: 1.08;
+    letter-spacing: 0.06em;
+    -webkit-text-stroke-width: 1.2px;
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 76%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 76%, transparent 100%);
   }
   #stage-watermark:empty { display: none; }
   .opera-frame {
@@ -201,6 +250,7 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     border: 1px solid rgba(217, 182, 117, 0.14);
     pointer-events: none;
     z-index: 16;
+    display: none;
   }
   .opera-corner {
     position: fixed;
@@ -209,7 +259,10 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     border: 0 solid rgba(217, 182, 117, 0.62);
     pointer-events: none;
     z-index: 16;
+    display: none;
   }
+  body.with-song .opera-frame,
+  body.with-song .opera-corner { display: block; }
   .opera-corner.tl { top: 17px; left: 17px; border-top-width: 1.5px; border-left-width: 1.5px; }
   .opera-corner.tr { top: 17px; right: 17px; border-top-width: 1.5px; border-right-width: 1.5px; }
   .opera-corner.bl { bottom: 17px; left: 17px; border-bottom-width: 1.5px; border-left-width: 1.5px; }
@@ -354,7 +407,9 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     .lyric-track, .lyric-row { transition: none; }
   }
   @media (max-width: 860px) {
-    .opera-frame, .opera-corner, .opera-credit, body.with-song .opera-credit { display: none; }
+    #stage-watermark { left: 4%; right: 4%; top: 8%; }
+    .opera-frame, .opera-corner, .opera-credit,
+    body.with-song .opera-frame, body.with-song .opera-corner, body.with-song .opera-credit { display: none; }
     .topbar { top: 12px; left: 12px; right: 12px; }
     .subtitle-dock { left: 14px; right: 14px; }
     .lyrics { width: 100%; padding-left: 14px; }
@@ -362,58 +417,92 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     .lyric-row { height: 28px; font-size: 14px; }
     .lyric-row.is-now { height: 38px; font-size: clamp(18px, 4.6vw, 24px); }
     .lyrics::before { top: 44px; }
+    .subtitle-card { width: 100%; padding: 10px 14px 12px 16px; }
   }
   /* 沒有對話時字幕卡不佔位，歌詞才能貼著底部 */
   .subtitle-dock.has-lyrics .subtitle-card:not(.visible) { display: none; }
   .subtitle-card {
-    width: 100%;
-    max-width: 960px;
-    padding: 16px 22px;
-    border-radius: 18px;
-    background: var(--card-bg);
-    border: 1.5px solid var(--card-border);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
-    backdrop-filter: blur(10px);
+    position: relative;
+    width: min(680px, 100%);
+    padding: 12px 18px 14px 20px;
+    border-radius: 2px;
+    background: linear-gradient(90deg, rgba(7, 15, 29, 0.84) 0%, rgba(7, 15, 29, 0.64) 72%, rgba(7, 15, 29, 0.28) 100%);
+    border: 1px solid rgba(217, 182, 117, 0.15);
+    border-left: 1.5px solid rgba(217, 182, 117, 0.56);
     opacity: 0;
-    transform: translateY(10px);
+    transform: translateY(8px);
+    pointer-events: none;
+    user-select: text;
+    -webkit-user-select: text;
     transition: opacity 220ms ease, transform 220ms ease;
   }
   .subtitle-card.visible {
     opacity: 1;
     transform: translateY(0);
+    pointer-events: auto;
   }
   .sub-header {
     display: flex;
     align-items: center;
     gap: 10px;
     margin-bottom: 6px;
-    font-size: 16px;
-    font-weight: 700;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    color: rgba(217, 182, 117, 0.92);
   }
   .state-badge {
-    font-size: 13px;
-    padding: 2px 10px;
-    border-radius: 999px;
-    background: #38bdf8;
-    color: #082f49;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    padding: 2px 8px;
+    border-radius: 2px;
+    background: rgba(7, 13, 25, 0.68);
+    border: 1px solid rgba(217, 182, 117, 0.34);
+    color: rgba(246, 242, 232, 0.86);
   }
-  .state-badge[data-state="thinking"] { background: #fbbf24; color: #451a03; }
-  .state-badge[data-state="listening"] { background: #4ade80; color: #052e16; }
-  .state-badge[data-state="idle"] { background: #94a3b8; color: #0f172a; }
+  .state-badge::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #e8c98a;
+    flex: none;
+  }
+  .state-badge[data-state="thinking"] { border-color: rgba(246, 196, 83, 0.42); color: #fde68a; }
+  .state-badge[data-state="thinking"]::before { background: #f6c453; animation: badge-pulse 1.2s ease-in-out infinite; }
+  .state-badge[data-state="listening"] { border-color: rgba(110, 231, 168, 0.42); color: #bbf7d0; }
+  .state-badge[data-state="listening"]::before { background: #6ee7a8; }
+  .state-badge[data-state="idle"] { border-color: rgba(246, 242, 232, 0.16); color: rgba(206, 217, 232, 0.68); }
+  .state-badge[data-state="idle"]::before { background: #94a3b8; }
+  @keyframes badge-pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) {
+    .state-badge[data-state="thinking"]::before { animation: none; }
+  }
   .heard-line {
-    font-size: 15px;
-    color: var(--text-sub);
-    margin-bottom: 6px;
-    line-height: 1.4;
+    font-size: 13.5px;
+    color: rgba(206, 217, 232, 0.74);
+    letter-spacing: 0.03em;
+    margin-bottom: 7px;
+    padding-left: 10px;
+    border-left: 1px solid rgba(206, 217, 232, 0.24);
+    line-height: 1.45;
     white-space: pre-line;
+    cursor: text;
   }
   .reply-line {
-    font-size: clamp(20px, 2.8vw, 30px);
-    font-weight: 700;
-    line-height: 1.45;
-    color: #ffffff;
-    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+    font-family: "Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif;
+    font-size: clamp(19px, 2.3vw, 27px);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    line-height: 1.48;
+    color: #fffaf0;
+    text-shadow: 0 2px 10px rgba(3, 8, 18, 0.92), 0 1px 2px rgba(0, 0, 0, 0.9);
     word-break: break-word;
+    cursor: text;
   }
   .error-banner {
     position: fixed;
@@ -422,20 +511,29 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     align-items: center;
     justify-content: center;
     padding: 24px;
-    background: rgba(7, 20, 38, 0.88);
+    background: rgba(5, 12, 24, 0.88);
     z-index: 40;
   }
   .error-banner.visible { display: flex; }
   .error-box {
     max-width: 520px;
     padding: 22px 26px;
-    border-radius: 16px;
-    background: #0f172a;
-    border: 1.5px solid rgba(248, 113, 113, 0.6);
+    border-radius: 2px;
+    background: rgba(7, 15, 29, 0.94);
+    border: 1px solid rgba(248, 113, 113, 0.36);
+    border-top: 2px solid rgba(248, 113, 113, 0.78);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
     line-height: 1.6;
   }
-  .error-title { font-size: 18px; font-weight: 700; margin-bottom: 8px; color: #fecaca; }
-  .error-detail { font-size: 14px; color: #e2e8f0; }
+  .error-title {
+    font-family: "Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif;
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    margin-bottom: 8px;
+    color: #fecaca;
+  }
+  .error-detail { font-size: 13.5px; color: rgba(226, 232, 240, 0.86); }
 ${microphoneStyle}
 ${playerStyle}
   ${options.allowDevPreview ? previewStyle : ""}
@@ -444,6 +542,7 @@ ${playerStyle}
 <body>
   ${playerMarkup}
   ${microphoneMarkup}
+  <div id="stage-backdrop" aria-hidden="true"><img id="stage-backdrop-img" alt="" /></div>
   <div id="stage-watermark" aria-hidden="true"></div>
   <div class="opera-frame" aria-hidden="true"></div>
   <i class="opera-corner tl" aria-hidden="true"></i>
@@ -741,7 +840,9 @@ ${playerStyle}
         els.replyLine.textContent = "";
       }
 
-      const hasContent = Boolean(room.replyText || room.userText || st !== "idle");
+      const isIdleSongTitle = st === "idle" && !room.userText &&
+        typeof room.replyText === "string" && room.replyText.startsWith("♪ ");
+      const hasContent = Boolean(!isIdleSongTitle && (room.replyText || room.userText || st !== "idle"));
       if (hasContent) {
         els.subtitleCard.classList.add("visible");
         if (st === "idle") {
