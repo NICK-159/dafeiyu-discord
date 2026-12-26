@@ -72,33 +72,58 @@ test("歌詞：函式可嵌入頁面，且只以 textContent 寫入", () => {
   assert.ok(render.includes("textContent") && !render.includes("innerHTML"));
 });
 
-test("滾動軌：聚焦句固定在第二列", () => {
-  assert.equal(lyricTrackOffset(0, 34), 34);
-  assert.equal(lyricTrackOffset(1, 34), 0);
-  assert.equal(lyricTrackOffset(3, 34), -68);
-  assert.equal(runInNewContext(avatarScript() + "\nlyricTrackOffset(0, 28)"), 28);
+test("滾動軌：聚焦列頂端固定在指定位置", () => {
+  assert.equal(lyricTrackOffset(34, 0), 34);
+  assert.equal(lyricTrackOffset(34, 34), 0);
+  assert.equal(lyricTrackOffset(34, 136), -102);
+  assert.equal(runInNewContext(avatarScript() + "\nlyricTrackOffset(28, 0)"), 28);
 });
 
-test("滾動軌：尚未開唱就排到固定列，開唱第一句時位置不動", () => {
+test("滾動軌：上方列不等高時聚焦句位置不變，尚未開唱到第一句不動，resize 重新量測", () => {
   const html = renderActivityHtml({ clientId: "1", fadeMs: 4000, hasOfficialSdkVendor: false,
     hasLive2dVendor: true, hasModel: true, allowDevPreview: true });
   const code = html.slice(html.indexOf("const lyricMotion"), html.indexOf("function computeBlinkValue"));
-  const track = { children: [] as { className: string }[], style: { transform: "", transition: "" },
+  type Row = { className: string; readonly offsetTop: number };
+  const win = { innerWidth: 1280, onResize: () => {},
+    addEventListener(type: string, fn: () => void) { if (type === "resize") this.onResize = fn; } };
+  let wrapped = 68; // 非當前列換行後的高度；偶數索引的列換行
+  const track = { children: [] as Row[], style: { transform: "", transition: "" },
     set textContent(_: string) { this.children.length = 0; },
-    appendChild(row: { className: string }) { this.children.push(row); } };
+    appendChild(row: { className: string }) {
+      const index = this.children.length;
+      const height = (i: number) => this.children[i]!.className.includes("is-now") ? 44 : i % 2 ? 34 : wrapped;
+      Object.defineProperty(row, "offsetTop", { get: () => {
+        let top = 0;
+        for (let i = 0; i < index; i++) top += height(i);
+        return top;
+      } });
+      this.children.push(row as Row);
+    } };
   const context = {
-    window: { innerWidth: 1280 },
+    window: win,
     document: { createElement: () => ({ className: "", textContent: "" }) },
     els: { lyrics: { hidden: true }, subtitleDock: { classList: { toggle() {} } }, lyricTrack: track },
     stageState: { singing: true, lyricsOff: false, lipSync: { lyrics: lines }, lipSyncLocalStart: 0 },
   };
   const render = runInNewContext(avatarScript() + "\n" + code + "\nrenderLyrics", context) as (ms: number) => void;
+  const topOf = (index: number) => track.children[index]!.offsetTop + Number(/-?[\d.]+/.exec(track.style.transform)![0]);
   render(0);
-  assert.equal(track.style.transform, "translateY(34px)");
+  assert.equal(topOf(0), 34);
   assert.equal(track.children[0]!.className, "lyric-row is-next");
+  const before = track.style.transform;
   render(1500);
-  assert.equal(track.style.transform, "translateY(34px)");
+  assert.equal(track.style.transform, before);
   assert.equal(track.children[0]!.className, "lyric-row is-now");
   render(4500);
-  assert.equal(track.style.transform, "translateY(0px)");
+  assert.equal(topOf(1), 34);
+  render(31000);
+  assert.equal(topOf(2), 34);
+  assert.equal(track.style.transition, "");
+
+  wrapped = 100;
+  win.innerWidth = 800;
+  win.onResize();
+  render(31000);
+  assert.equal(topOf(2), 28);
+  assert.equal(track.style.transition, "none", "resize 重排不滑動");
 });

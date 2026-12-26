@@ -358,18 +358,26 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     background: #d9b675;
     transform: rotate(45deg);
     pointer-events: none;
+    /* 疊在 .lyric-clip 的底色之上，菱形才不會被蓋掉半邊 */
+    z-index: 1;
   }
   .lyrics[hidden] { display: none; }
   .lyric-clip {
     position: relative;
     height: 146px;
     overflow: hidden;
+    /* 往右淡出的襯底，貼齊左側金線；上下柔邊由下方 mask 一併處理 */
+    margin-left: -18px;
+    padding-left: 18px;
+    background: linear-gradient(90deg, rgba(7, 15, 29, 0.74) 0%, rgba(7, 15, 29, 0.56) 48%, rgba(7, 15, 29, 0.24) 80%, rgba(7, 15, 29, 0) 100%);
     -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 18%, #000 84%, transparent 100%);
     mask-image: linear-gradient(to bottom, transparent 0%, #000 18%, #000 84%, transparent 100%);
   }
   .lyric-track {
     display: flex;
     flex-direction: column;
+    /* 讓各列的 offsetTop 以滾動軌為原點 */
+    position: relative;
     transition: transform 520ms cubic-bezier(.22, .85, .32, 1);
     will-change: transform;
   }
@@ -379,36 +387,32 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     align-self: flex-start;
     max-width: 100%;
     pointer-events: auto;
-    /* 非當前句固定單行：block 才能讓省略號生效，高度須等於 lyricTrackOffset 用的 rowH */
-    display: block;
-    height: 34px;
-    line-height: 34px;
+    /* 每一句都換行完整顯示；單行時在最小列高內垂直置中 */
+    display: flex;
+    align-items: center;
+    min-height: 34px;
+    padding: 6px 0;
+    line-height: 22px;
     font-family: "Noto Serif TC", "Songti TC", "PMingLiU", Georgia, serif;
-    font-size: 16px;
+    font-size: 15px;
     letter-spacing: 0.05em;
     color: rgba(226, 232, 240, 0.88);
     text-shadow: 0 2px 10px rgba(3, 8, 18, 0.94), 0 1px 2px rgba(0, 0, 0, 0.92);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    white-space: normal;
+    overflow-wrap: anywhere;
     opacity: 0.34;
     cursor: text;
     user-select: text;
     -webkit-user-select: text;
-    transition: opacity 380ms ease, color 380ms ease, font-size 280ms ease;
+    /* 字級不可做過渡：換句後要立刻量到最終的列高 */
+    transition: opacity 380ms ease, color 380ms ease;
   }
   .lyric-row.is-past { opacity: 0.28; }
-  /* 當前句換行完整顯示；上方列高固定，多出的行只往下推 */
   .lyric-row.is-now {
-    display: flex;
-    align-items: center;
-    height: auto;
     min-height: 44px;
+    padding: 0;
     line-height: 1.3;
-    white-space: normal;
-    overflow: visible;
-    overflow-wrap: anywhere;
-    font-size: clamp(20px, 2.3vw, 29px);
+    font-size: clamp(18px, 2vw, 25px);
     font-weight: 600;
     color: #fffaf0;
     opacity: 1;
@@ -425,9 +429,9 @@ export function renderActivityHtml(options: ActivityPageRenderOptions): string {
     .topbar { top: 12px; left: 12px; right: 12px; }
     .subtitle-dock { left: 14px; right: 14px; }
     .lyrics { padding-left: 14px; }
-    .lyric-clip { height: 124px; }
-    .lyric-row { height: 28px; line-height: 28px; font-size: 14px; }
-    .lyric-row.is-now { height: auto; min-height: 38px; line-height: 1.3; font-size: clamp(18px, 4.6vw, 24px); }
+    .lyric-clip { height: 124px; margin-left: -14px; padding-left: 14px; }
+    .lyric-row { min-height: 28px; padding: 5px 0; line-height: 18px; font-size: 13px; }
+    .lyric-row.is-now { min-height: 38px; padding: 0; line-height: 1.3; font-size: clamp(16px, 4.2vw, 21px); }
     .lyrics::before { top: 44px; }
     .subtitle-card { padding: 10px 14px 12px 16px; }
   }
@@ -954,6 +958,8 @@ ${playerStyle}
     const lyricMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
     let lyricSource = null;
     let lyricActiveIdx = null; // null 代表這首歌還沒排版過（-1 是尚未開唱）
+    // 寬度改變會讓換行數改變：下一幀當成第一次排版重量，直接就位不滑動。只用系統字型，不必等字型載入。
+    window.addEventListener("resize", () => { lyricActiveIdx = null; });
 
     // 每幀呼叫，只在內容或當前句改變時寫 DOM。歌詞是外部文字，只用 textContent。
     function renderLyrics(nowMs) {
@@ -996,7 +1002,8 @@ ${playerStyle}
         const d = reel.singing ? i - reel.active : i - scrollIdx + 1;
         children[i].className = "lyric-row " + (reel.singing && d === 0 ? "is-now" : d < 0 ? "is-past" : d === 1 ? "is-next" : "is-far");
       }
-      const ty = lyricTrackOffset(scrollIdx, rowH);
+      // 各列高度隨換行數而定，class 全部更新完才能量聚焦列的位置
+      const ty = lyricTrackOffset(rowH, children[scrollIdx].offsetTop);
       // 新歌第一次排版直接就位，不從上一首的位置滑過來
       els.lyricTrack.style.transition = firstLayout || lyricMotion?.matches ? "none" : "";
       els.lyricTrack.style.transform = "translateY(" + ty + "px)";

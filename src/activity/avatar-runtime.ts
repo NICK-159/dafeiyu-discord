@@ -124,9 +124,9 @@ export function lyricReel(lines: { t: number; text: string; d?: number }[], ms: 
   return { texts, active: active >= 0 ? active : 0, singing: active >= 0, nextIdx, starts };
 }
 
-/** 滾動軌位移：聚焦句永遠停在距裁切框頂端一列（rowH）處，第一句也一樣。 */
-export function lyricTrackOffset(scrollIdx: number, rowH: number) {
-  return (1 - scrollIdx) * rowH;
+/** 滾動軌位移：讓聚焦列（頂端在軌內 rowTop 處）停在距裁切框頂端 anchor 的固定位置。 */
+export function lyricTrackOffset(anchor: number, rowTop: number) {
+  return anchor - rowTop;
 }
 
 // 只嵌入不依賴模組閉包的純函式，模型資料一律由驗證後的 JSON 回應提供。
