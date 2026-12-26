@@ -91,14 +91,22 @@ export class SongYouTube {
     if (query) alias.run(queryKey(query), song.videoId, now);
   }
 
-  request<T>(kind: "lookup" | "download", signal: AbortSignal, execute: () => Promise<T>, progress?: SongProgress) {
+  /** 冷卻中。不重要的請求先看這個，就不必進佇列。 */
+  cooling(): boolean {
+    if (!this.db && !existsSync(this.file)) return false;
+    return Number(this.open().prepare("SELECT resume FROM limits WHERE singleton=1").get()!.resume) > this.now();
+  }
+
+  request<T>(kind: "lookup" | "download" | "subtitle", signal: AbortSignal, execute: () => Promise<T>, progress?: SongProgress) {
     const download = kind === "download";
+    // 字幕也是向 YouTube 取檔案，和下載共用間隔；但它可有可無，失敗一律不重試。
+    const spaced = download || kind === "subtitle";
     return this.queue.run(signal, async () => {
       const db = this.open();
       const limits = db.prepare("SELECT * FROM limits WHERE singleton=1").get()!;
       const resume = Number(limits.resume);
       if (resume > this.now()) throw new SongError("cooldown", resume);
-      let next = download ? Number(limits.nextDownload) : 0;
+      let next = spaced ? Number(limits.nextDownload) : 0;
       for (let attempt = 0; ; attempt++) {
         const stage = "① 下載 YouTube 原曲" + (attempt ? "（重試 " + attempt + "/" + downloadRetrySeconds.length + "）" : "");
         const delay = next - this.now();
@@ -131,7 +139,7 @@ export class SongYouTube {
             throw new SongError(error.kind, until);
           }
           const transient = error.kind === "network" || error.kind === "timeout" || (download && error.kind === "interrupted");
-          if (!transient) throw error;
+          if (!transient || kind === "subtitle") throw error;
           if (download) {
             const base = downloadRetrySeconds[attempt];
             if (base === undefined) throw error;
@@ -145,7 +153,7 @@ export class SongYouTube {
           const finished = this.now();
           next = finished + retryDelay;
           // 取消只結束該首的退避，後續歌曲仍須遵守共用下載間隔。
-          if (download && db.isOpen) db.prepare("UPDATE limits SET nextDownload=? WHERE singleton=1").run(finished + gap);
+          if (spaced && db.isOpen) db.prepare("UPDATE limits SET nextDownload=? WHERE singleton=1").run(finished + gap);
         }
       }
     });

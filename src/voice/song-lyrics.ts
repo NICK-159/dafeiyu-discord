@@ -2,22 +2,28 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { toTraditionalTaiwan } from "../core/traditional.js";
 import { VOCAL_FRAME_MS } from "./vocal-envelope.js";
 
-/** 一句歌詞。t 為這句開始的時間，距時間原點的毫秒數；切片後的第一句可能早於原點而為負數。 */
-export interface LyricLine { t: number; text: string }
+/**
+ * 一句歌詞。t 為這句開始的時間，距時間原點的毫秒數；切片後的第一句可能早於原點而為負數。
+ * d 為顯示長度（毫秒），只有字幕來源知道；沒有時由舞台依字數估計。
+ */
+export interface LyricLine { t: number; text: string; d?: number }
 
-const MAX_LINES = 400, MAX_TEXT = 200;
+const MAX_LINES = 400, MAX_TEXT = 200, MAX_SHOWN_MS = 600000;
+const copy = ({ t, text, d }: LyricLine): LyricLine => d === undefined ? { t, text } : { t, text, d };
+
 /** 與播放緩衝區同壽命。 */
 const tracks = new WeakMap<Buffer, LyricLine[]>();
 
 export function validLyrics(lines: unknown): lines is LyricLine[] {
   return Array.isArray(lines) && lines.length > 0 && lines.length <= MAX_LINES && lines.every((line, i) =>
     Number.isInteger(line?.t) && (i === 0 || (line.t >= 0 && line.t > lines[i - 1].t)) &&
-    typeof line.text === "string" && line.text.length > 0 && [...line.text].length <= MAX_TEXT);
+    typeof line.text === "string" && line.text.length > 0 && [...line.text].length <= MAX_TEXT &&
+    (line.d === undefined || (Number.isInteger(line.d) && line.d > 0 && line.d <= MAX_SHOWN_MS)));
 }
 
 export function attachLyrics(pcm: Buffer, lines: LyricLine[]): boolean {
   if (!validLyrics(lines)) return false;
-  tracks.set(pcm, lines.map(({ t, text }) => ({ t, text })));
+  tracks.set(pcm, lines.map(copy));
   return true;
 }
 
@@ -32,14 +38,14 @@ export function lyricsAt(pcm: Buffer, seconds: number): LyricLine[] | undefined 
   const offset = Math.floor(Math.max(0, seconds * 1000) / VOCAL_FRAME_MS) * VOCAL_FRAME_MS;
   const next = lines.findIndex(line => line.t > offset);
   const current = Math.max(0, (next < 0 ? lines.length : next) - 1);
-  return lines.slice(current).map(({ t, text }) => ({ t: t - offset, text }));
+  return lines.slice(current).map(line => ({ ...line, t: line.t - offset }));
 }
 
 const TIME_TAG = /^\s*\[(\d{1,3}):([0-5]?\d)(?:[.:](\d{1,3}))?\]/;
-const CREDIT = /^\s*(?:(?:作?[詞词]|作?曲|[編编]曲|[製制]作人?|混音|母[帶带]|和[聲声]|[錄录]音|吉他|[貝贝]斯|鼓|[監监][製制]|出品|[發发]行|[統统][籌筹]|OP|SP)(?:\s*[\/&、]\s*(?:作?[詞词]|作?曲|[編编]曲))*|(?:lyrics?|music|composer|arranger|producer)(?:\s+by)?)\s*[:：]/i;
-const KANA = /[\u{3041}-\u{30fa}\u{31f0}-\u{31ff}\u{ff66}-\u{ff9f}]/u;
+export const CREDIT = /^\s*(?:(?:作?[詞词]|作?曲|[編编]曲|[製制]作人?|混音|母[帶带]|和[聲声]|[錄录]音|吉他|[貝贝]斯|鼓|[監监][製制]|出品|[發发]行|[統统][籌筹]|OP|SP)(?:\s*[\/&、]\s*(?:作?[詞词]|作?曲|[編编]曲))*|(?:lyrics?|music|composer|arranger|producer)(?:\s+by)?)\s*[:：]/i;
+export const KANA = /[\u{3041}-\u{30fa}\u{31f0}-\u{31ff}\u{ff66}-\u{ff9f}]/u;
 
-function cleanText(text: string) {
+export function cleanText(text: string) {
   const plain = text
     // 逐字時間標記與 HTML 樣式的標籤。
     .replace(/<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>/g, "").replace(/<\/?[a-zA-Z][^<>]*>/g, "")
@@ -65,9 +71,13 @@ export function parseLrc(lrc: string): LyricLine[] {
   // 同一時間的多行多半是翻譯，只留第一行。
   found.sort((a, b) => a.t - b.t);
   const lines = found.filter((line, i) => i === 0 || line.t !== found[i - 1]!.t).slice(0, MAX_LINES);
-  // 只要有假名就當日文歌：漢字行本身沒有假名，逐行判斷會把它轉掉。
+  return localize(lines);
+}
+
+/** 簡體轉臺灣繁體。只要有假名就當日文歌：漢字行本身沒有假名，逐行判斷會把它轉掉。 */
+export function localize(lines: LyricLine[]): LyricLine[] {
   if (lines.some(line => KANA.test(line.text))) return lines;
-  return lines.map(line => ({ t: line.t, text: cleanText(toTraditionalTaiwan(line.text)) }));
+  return lines.map(line => ({ ...line, text: cleanText(toTraditionalTaiwan(line.text)) }));
 }
 
 export interface LyricsQuery { track?: string; artist?: string; q?: string }
@@ -146,7 +156,7 @@ export interface Alignment { offsetMs: number; confidence: number }
 
 const SEARCH_FRAMES = 20000 / VOCAL_FRAME_MS;
 // 少於這個句數時，任何位移都可能碰巧對上。
-const MIN_LINES = 8;
+export const MIN_LINES = 8;
 const MIN_CONFIDENCE = 0.25, MIN_HITS = 0.35, MIN_HALF_HITS = 0.25;
 
 /** 人聲由靜到響的位置（樂句起點），major 為長間奏之後的起點。 */
@@ -211,10 +221,11 @@ export function scoreOffsets(times: number[], levels: Float32Array) {
 
 /**
  * 在 ±20 秒內找整體位移，讓歌詞起點最貼近人聲樂句起點。對不上時回傳 undefined。
+ * limitMs 給時間本來就對著這份音訊的來源（影片字幕）：只在這個範圍內取位移，可信度仍與全部位移比較。
  * 分數由三項組成：句首落在樂句起點、長間奏後的起點有歌詞、句首之後確實有人聲。
  * 任意位移都能拿到一些分數，因此可信度是最佳分數高出中位數（碰運氣水準）多少。
  */
-export function alignLyrics(times: number[], levels: Float32Array): Alignment | undefined {
+export function alignLyrics(times: number[], levels: Float32Array, limitMs?: number): Alignment | undefined {
   if (times.length < MIN_LINES || !levels.length) return;
   const scored = scoreOffsets(times, levels);
   if (!scored) return;
@@ -223,8 +234,13 @@ export function alignLyrics(times: number[], levels: Float32Array): Alignment | 
   let best = 0, near = SEARCH_FRAMES;
   for (let i = 1; i < scores.length; i++) if (scores[i]! > scores[best]!) best = i;
   // 規律的曲子平移一整句也會高分。影片版多半只差一點前奏，分數相近時取靠近原位的。
-  for (let i = SEARCH_FRAMES - 30; i <= SEARCH_FRAMES + 30; i++) if (scores[i]! > scores[near]!) near = i;
-  if (scores[near]! >= scores[best]! - 0.03) best = near;
+  const reach = limitMs === undefined ? 30 : Math.floor(limitMs / VOCAL_FRAME_MS);
+  for (let i = SEARCH_FRAMES - reach; i <= SEARCH_FRAMES + reach; i++) if (scores[i]! > scores[near]!) near = i;
+  if (limitMs !== undefined) {
+    // 別處明顯更吻合，代表範圍內的分數只是碰巧。
+    if (scores[near]! < scores[best]! - 0.05) return;
+    best = near;
+  } else if (scores[near]! >= scores[best]! - 0.03) best = near;
   else {
     // 遠處的位移必須明顯勝過其他位置，兩個差不多高的峰代表分不出來。
     const rival = scores.reduce((max, score, i) => Math.abs(i - best) > 30 && score > max ? score : max, 0);
@@ -299,18 +315,29 @@ export async function findLyrics(title: string, seconds: number, levels: Float32
 /** 查不到的紀錄在這段期間內不重查。 */
 export const LYRICS_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
 
+export interface LyricsRecord {
+  lines?: LyricLine[];
+  /** 查詢時間。 */
+  checkedAt?: number;
+  /** 影片字幕已有定論（用了、沒有或不合格），期限內不再向 YouTube 要。 */
+  subtitlesChecked?: boolean;
+}
+
 /** 快取檔內容。回傳 undefined 代表需要查詢。 */
-export function readLyricsRecord(json: string, now = Date.now()): { lines?: LyricLine[] } | undefined {
+export function readLyricsRecord(json: string, now = Date.now()): LyricsRecord | undefined {
   try {
     const data = JSON.parse(json);
     if (data?.version !== 1) return;
     if (validLyrics(data.lines)) return { lines: data.lines };
-    if (data.lines === undefined && now - data.checkedAt < LYRICS_RETRY_MS) return {};
+    if (data.lines === undefined && now - data.checkedAt < LYRICS_RETRY_MS) {
+      return { checkedAt: data.checkedAt, subtitlesChecked: data.subtitlesChecked === true };
+    }
   } catch {
     return;
   }
 }
 
-export function lyricsRecord(found: FoundLyrics | undefined, now = Date.now()) {
-  return JSON.stringify({ version: 1, source: "lrclib", checkedAt: now, ...found });
+export function lyricsRecord(found: Omit<FoundLyrics, "id"> & { id?: number } | undefined, now = Date.now(),
+  { source = "lrclib", subtitlesChecked }: { source?: "lrclib" | "youtube"; subtitlesChecked?: boolean } = {}) {
+  return JSON.stringify({ version: 1, source, checkedAt: now, subtitlesChecked, ...found });
 }

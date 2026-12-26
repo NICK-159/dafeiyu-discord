@@ -134,7 +134,7 @@ test("查詢：位移遠超過版本長度差時不採用；沒有音量軌只�
 
 test("快取紀錄：查不到的期限內不重查，損壞的重查", () => {
   const miss = lyricsRecord(undefined, 1000);
-  assert.deepEqual(readLyricsRecord(miss, 1000 + LYRICS_RETRY_MS - 1), {});
+  assert.deepEqual(readLyricsRecord(miss, 1000 + LYRICS_RETRY_MS - 1), { checkedAt: 1000, subtitlesChecked: false });
   assert.equal(readLyricsRecord(miss, 1000 + LYRICS_RETRY_MS), undefined);
   const lines = [{ t: 0, text: "a" }];
   assert.deepEqual(readLyricsRecord(lyricsRecord({ id: 1, offsetMs: 0, confidence: 1, lines }, 0), 1e15), { lines });
@@ -168,7 +168,7 @@ test("舞台嘴型包帶歌詞副本，一般狀態更新不重送，講話時�
   hub.subscribe("g", message => messages.push(message), "c");
   messages.length = 0;
   const pcm = Buffer.alloc(SECOND);
-  const lines: LyricLine[] = [{ t: -100, text: "a" }, { t: 500, text: "b" }];
+  const lines: LyricLine[] = [{ t: -100, text: "a", d: 400 }, { t: 500, text: "b" }];
   hub.startLipSync("g", pcm, new Float32Array(20), undefined, lines);
   const [start] = messages;
   assert.ok(start?.type === "lipsync_start");

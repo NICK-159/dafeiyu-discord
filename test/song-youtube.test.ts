@@ -870,3 +870,35 @@ test("下載重試中途遇到驗證、限流或 403，立即停止後續重試"
     else await assert.rejects(next, { kind: "cooldown" });
   }
 });
+
+test("下載原曲時順便留下影片資訊，字幕請求失敗不影響音訊與轉唱", { skip: ffmpegMissing }, async t => {
+  const { config, db, settings, scripts } = await fixture(t);
+  await writeFile(config, JSON.stringify({ ...settings, rvcPython: process.execPath, lyrics: true }));
+  const calls: string[][] = [];
+  const renderer = new GiantRvcRenderer(config, async args => {
+    calls.push(args);
+    if (args.includes("--load-info-json")) {
+      const info = JSON.parse(await readFile(args[args.indexOf("--load-info-json") + 1]!, "utf8"));
+      // 留著網址的話，yt-dlp 失敗時會自己重新解析影片。
+      assert.equal("webpage_url" in info || "original_url" in info, false);
+      throw new SongError("limited");
+    }
+    const output = args[args.indexOf("-o") + 1]!;
+    await writeFile(output, mixWav(19200));
+    await writeFile(output + ".info.json", JSON.stringify({
+      language: "zh", subtitles: { "zh-TW": [{ ext: "vtt" }] }, webpage_url: url, original_url: url,
+    }));
+    return "";
+  }, scripts, undefined, async () => Response.json([]));
+  try {
+    assert.equal((await renderer.render(song, signal)).length, 3840);
+    await renderer["lyricsTail"];
+    await Promise.all(renderer["lyricsJobs"].values());
+    assert.equal(calls.length, 2, "一次下載、一次字幕，沒有另外解析影片");
+    assert.ok(calls[0]!.includes("--write-info-json") && !calls[0]!.includes("--write-subs"));
+    assert.equal(calls[1]![calls[1]!.indexOf("--sub-langs") + 1], "zh-TW");
+    const requests = new SongYouTube(db);
+    assert.equal(requests.cooling(), true, "字幕遇到限流一樣進入共用冷卻");
+    requests.close();
+  } finally { renderer.close(); }
+});

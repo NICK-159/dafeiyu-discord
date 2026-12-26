@@ -1,6 +1,7 @@
 import { attachVocalEnvelope, vocalAt } from "./vocal-envelope.js";
 import { attachPerformance, parsePerformance } from "./song-performance.js";
-import { findLyrics, attachLyrics, readLyricsRecord, lyricsRecord, LyricsBusy } from "./song-lyrics.js";
+import { findLyrics, attachLyrics, readLyricsRecord, lyricsRecord, LyricsBusy, type LyricsRecord } from "./song-lyrics.js";
+import { pickSubtitle, subtitleLyrics } from "./song-subtitles.js";
 import { createSongThumbnailLoader } from "./song-thumbnail.js";
 import { SongJobs, SongQueue } from "./song-jobs.js";
 import { SongYouTube, queryKey } from "./song-youtube.js";
@@ -226,6 +227,19 @@ async function cachedMix(file: string) {
 
 /** 只憑快取成品補算表演譜。rms 缺少時腳本不給音高。 */
 export type MixAnalyzer = (mix: string, rms: string | undefined, out: string, signal: AbortSignal) => Promise<unknown>;
+
+/** 一條可抓的人工字幕；null 代表已知沒有合適的。info 是 yt-dlp 的影片資訊 JSON。 */
+type Subtitle = { lang: string; info: string } | null;
+
+function subtitleFrom(json: string, title: string): Subtitle {
+  const info = JSON.parse(json);
+  const lang = pickSubtitle(info, title);
+  if (!lang) return null;
+  // 留著網址時，yt-dlp 抓字幕失敗會自行重新解析影片，等於繞過冷卻重試。
+  delete info.webpage_url;
+  delete info.original_url;
+  return { lang, info: JSON.stringify(info) };
+}
 
 export class GiantRvcRenderer implements SongRenderer {
   readonly thumbnail: ReturnType<typeof createSongThumbnailLoader>;
@@ -467,56 +481,109 @@ export class GiantRvcRenderer implements SongRenderer {
    * 掛上快取的歌詞；沒有紀錄時排入背景查詢。
    * 查詢本身包在物件裡回傳，await 本函式時才不會連查詢一起等。
    */
-  private async loadLyrics(output: string, song: Song, pcm: Buffer, signal: AbortSignal): Promise<{ lookup?: Promise<void> }> {
+  private async loadLyrics(output: string, song: Song, pcm: Buffer, signal: AbortSignal,
+    subtitle?: Subtitle): Promise<{ lookup?: Promise<void> }> {
     if (!(this.settings.lyrics ?? this.settings.youtube === true)) return {};
     const saved = await readFile(output + ".lyrics.json", "utf8").catch(() => undefined);
     signal.throwIfAborted();
     const record = saved === undefined ? undefined : readLyricsRecord(saved);
-    if (record) {
-      if (record.lines) attachLyrics(pcm, record.lines);
+    if (record?.lines) {
+      attachLyrics(pcm, record.lines);
       return {};
     }
+    if (record && (record.subtitlesChecked || !this.subtitlesAllowed(song))) return {};
     // 只有影片 ID、沒有歌名時查不到東西，也不該把 ID 送出去。
     if (song.title.startsWith("已轉唱歌曲 ")) return {};
     // 音量軌是獨立的小陣列，排隊期間不必為此留住整首歌。
-    return { lookup: this.lookupLyrics(output, song.title, pcm.length / (48000 * 4), vocalAt(pcm, 0)) };
+    return { lookup: this.lookupLyrics(output, song, pcm.length / (48000 * 4), vocalAt(pcm, 0), record, subtitle) };
   }
 
-  private lookupLyrics(output: string, title: string, seconds: number, levels?: Float32Array): Promise<void> {
+  private subtitlesAllowed(song: Song): song is Extract<Song, { videoId: string }> {
+    return "videoId" in song && this.settings.youtube === true && (this.settings.lyrics ?? true);
+  }
+
+  private async saveLyrics(output: string, record: string): Promise<void> {
+    const temp = output + ".lyrics.tmp";
+    try {
+      await writeFile(temp, record);
+      await rename(temp, output + ".lyrics.json");
+    } finally {
+      await rm(temp, { force: true });
+    }
+  }
+
+  /** 先查歌詞庫，沒有可用結果且歌曲來自 YouTube 時改用影片字幕。miss 是先前查無的紀錄。 */
+  private lookupLyrics(output: string, song: Song, seconds: number, levels?: Float32Array,
+    miss?: LyricsRecord, subtitle?: Subtitle): Promise<void> {
     const known = this.lyricsJobs.get(output);
     if (known) return known;
-    const job = this.lyricsTail.then(async () => {
-      const signal = this.shutdown.signal;
+    const signal = this.shutdown.signal;
+    // 只有歌詞庫查詢串接：字幕要排 YouTube 佇列，可能等很久，不能卡住其他歌。
+    const library = this.lyricsTail.then(async () => {
       if (signal.aborted) return;
+      if (miss) return { checkedAt: miss.checkedAt! };
       if (Date.now() < this.lyricsPausedUntil) {
         this.lyricsJobs.delete(output);
         return;
       }
-      const temp = output + ".lyrics.tmp";
-      try {
-        const found = await findLyrics(title, seconds, levels, signal, this.lyricsFetch);
-        signal.throwIfAborted();
-        await writeFile(temp, lyricsRecord(found));
-        await rename(temp, output + ".lyrics.json");
-        this.lyricsJobs.delete(output);
-      } catch (error) {
-        // 其他失敗留在表中，本次程序內不再重試；限流則等期限過後再查。
-        if (error instanceof LyricsBusy) {
-          this.lyricsPausedUntil = Date.now() + error.retryMs;
-          this.lyricsJobs.delete(output);
-        }
-      } finally {
-        await rm(temp, { force: true });
-      }
-    }).catch(() => undefined);
+      const found = await findLyrics(song.title, seconds, levels, signal, this.lyricsFetch);
+      signal.throwIfAborted();
+      const checkedAt = Date.now();
+      await this.saveLyrics(output, lyricsRecord(found, checkedAt));
+      return found ? undefined : { checkedAt };
+    });
+    const job = library.then(async result => {
+      if (result && this.subtitlesAllowed(song)) await this.useSubtitles(output, song, seconds, levels, result.checkedAt, subtitle);
+      else this.lyricsJobs.delete(output);
+    }).catch(error => {
+      // 其他失敗留在表中，本次程序內不再重試；限流與冷卻則等期限過後再查。
+      if (error instanceof LyricsBusy) this.lyricsPausedUntil = Date.now() + error.retryMs;
+      else if (!(error instanceof SongError && ["cooldown", "verification", "limited"].includes(error.kind))) return;
+      this.lyricsJobs.delete(output);
+    });
     this.lyricsJobs.set(output, job);
-    this.lyricsTail = job;
+    this.lyricsTail = library.then(() => undefined, () => undefined);
     return job;
   }
 
+  private async useSubtitles(output: string, song: Extract<Song, { videoId: string }>, seconds: number,
+    levels: Float32Array | undefined, checkedAt: number, subtitle?: Subtitle): Promise<void> {
+    const signal = this.shutdown.signal;
+    let found: ReturnType<typeof subtitleLyrics>;
+    if (subtitle !== null) {
+      // 冷卻中不排隊，下次播放再試。
+      if (this.youtube.cooling()) {
+        this.lyricsJobs.delete(output);
+        return;
+      }
+      const dir = await mkdtemp(path.join(this.cache, "lyrics-"));
+      try {
+        const source = path.join(dir, "source");
+        found = await this.youtube.request("subtitle", signal, async () => {
+          if (!subtitle) {
+            await this.ytDlp(["--skip-download", "--write-info-json", "-o", source, "--", videoUrl(song.videoId)], signal, 30000);
+            subtitle = subtitleFrom(await readFile(source + ".info.json", "utf8"), song.title);
+          }
+          if (!subtitle) return;
+          await writeFile(source + ".sub.json", subtitle.info);
+          await this.ytDlp(["--load-info-json", source + ".sub.json", "--skip-download", "--write-subs",
+            "--sub-langs", subtitle.lang.replace(/[^\w-]/g, "\\$&"), "--sub-format", "vtt", "-o", source], signal, 30000);
+          const vtt = await readFile(source + "." + subtitle.lang + ".vtt", "utf8");
+          return subtitleLyrics(vtt, subtitle.lang, seconds, levels);
+        });
+      } finally {
+        await rm(dir, { recursive: true, force: true, maxRetries: 4 });
+      }
+    }
+    signal.throwIfAborted();
+    await this.saveLyrics(output, lyricsRecord(found, checkedAt, { source: found ? "youtube" : "lrclib", subtitlesChecked: true }));
+    this.lyricsJobs.delete(output);
+  }
+
   /** 剛轉唱完還沒開唱，稍等一下讓第一次播放就有歌詞；太慢就讓它在背景完成。 */
-  private async firstLyrics(output: string, song: Song, pcm: Buffer, signal: AbortSignal, waitMs = 10000): Promise<void> {
-    const { lookup } = await this.loadLyrics(output, song, pcm, signal);
+  private async firstLyrics(output: string, song: Song, pcm: Buffer, signal: AbortSignal, waitMs = 10000,
+    subtitle?: Subtitle): Promise<void> {
+    const { lookup } = await this.loadLyrics(output, song, pcm, signal, subtitle);
     if (!lookup) return;
     const done = new AbortController();
     await Promise.race([lookup, sleep(waitMs, undefined, { signal: AbortSignal.any([signal, done.signal]) })
@@ -603,6 +670,7 @@ export class GiantRvcRenderer implements SongRenderer {
     try {
       let source: string;
       let downloaded = false;
+      let subtitle: Subtitle | undefined;
       if ("file" in song) {
         source = song.file;
       } else {
@@ -612,9 +680,11 @@ export class GiantRvcRenderer implements SongRenderer {
           progress("① 讀取已保存的原曲");
         } else {
           if (!this.settings.youtube) throw new SongError("unavailable");
+          // 順便存下影片資訊（不多發請求），需要字幕時不必再解析一次影片。
+          const wantInfo = this.subtitlesAllowed(song);
           await this.youtube.request("download", signal, async () => {
             const output = await this.ytDlp(["--max-filesize", "80M", "--match-filter",
-              "!is_live", "-f", "bestaudio/best", "-o", source,
+              "!is_live", "-f", "bestaudio/best", ...(wantInfo ? ["--write-info-json"] : []), "-o", source,
               "--", videoUrl(song.videoId)], signal, 120000);
             signal.throwIfAborted();
             const file = await stat(source).catch(error => {
@@ -623,6 +693,11 @@ export class GiantRvcRenderer implements SongRenderer {
             if (!file?.isFile() || file.size === 0) throw skippedDownload(output);
           }, progress);
           downloaded = true;
+          // 讀不到或壞掉就當作不知道，之後需要字幕時再解析；不能影響轉唱。
+          if (wantInfo) {
+            subtitle = await readFile(source + ".info.json", "utf8")
+              .then(json => subtitleFrom(json, song.title)).catch(() => undefined);
+          }
         }
       }
       progress("① 轉換原曲音訊格式");
@@ -653,7 +728,7 @@ export class GiantRvcRenderer implements SongRenderer {
         else await rm(output + ".perf", { force: true }).catch(() => undefined);
         await rename(mix, output);
         await this.saveDiagnostics(job, output, song);
-        await this.firstLyrics(output, song, pcm, signal);
+        await this.firstLyrics(output, song, pcm, signal, undefined, subtitle);
       }
       estimate.finish();
       return pcm;

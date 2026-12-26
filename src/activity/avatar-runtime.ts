@@ -64,10 +64,10 @@ export function syncTimeline(state: Timeline, gesture: ActivityGestureEvent | nu
 
 /**
  * 此刻該顯示哪一句歌詞與下一句預告，透明度 0 到 1。lines 依 t 遞增，ms 與 t 同一原點。
- * 只有開始時間沒有結束時間，所以依字數估一句唱多久，之後超過 2 秒的空檔才淡出；
+ * 有 d 就用它當顯示長度；只有開始時間時依字數估一句唱多久。之後超過 2 秒的空檔才淡出；
  * 空字串的行視為「這句到此為止」。fade 為 0 表示直接切換。
  */
-export function lyricView(lines: { t: number; text: string }[], ms: number, fade = 200) {
+export function lyricView(lines: { t: number; text: string; d?: number }[], ms: number, fade = 200) {
   const LEAD = 2000;
   const view = { now: "", next: "", nowAlpha: 0, nextAlpha: 0 };
   let lo = 0, hi = lines.length;
@@ -83,7 +83,7 @@ export function lyricView(lines: { t: number; text: string }[], ms: number, fade
   const line = lines[i];
   if (line?.text) {
     const boundary = lines[i + 1]?.t ?? Infinity;
-    const hold = Math.min(10000, Math.max(5000, 2000 + 400 * line.text.length));
+    const hold = line.d ?? Math.min(10000, Math.max(5000, 2000 + 400 * line.text.length));
     const joined = Number.isFinite(boundary) && boundary - line.t <= hold + LEAD;
     const end = joined ? boundary : line.t + hold;
     if (ms < end) {
