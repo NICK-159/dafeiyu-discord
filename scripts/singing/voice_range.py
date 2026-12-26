@@ -70,15 +70,21 @@ def _plan(pitch, result, info):
         return
     notes = pitch[np.concatenate(longs)]
     # 全曲八度：整首先落進舒適區。移動本身有成本，兩可時維持原八度。
-    k0 = int(min(OCTAVES, key=lambda k: (_cost(notes * 2. ** k, SOFT_LO).mean() + .75 * abs(k), abs(k))))
+    # 若原曲高音端（p90）升八度會超過硬上限（常見於男女對唱或寬音域歌），
+    # 就不把整首初值設成 +1，避免把高音段一起推爆而反覆尖刺折回。
+    candidates = [k for k in OCTAVES if k <= 0 or np.percentile(notes, 90) * 2 <= CEIL]
+    k0 = int(min(candidates, key=lambda k: (_cost(notes * 2. ** k, SOFT_LO).mean() + .75 * abs(k), abs(k))))
     # 樂句例外：只為界外的音換八度，150 Hz 以上的低音不計成本。
     seconds = np.array([len(p) for p in longs]) / 100
     median = np.array([np.median(pitch[p]) for p in longs])
+    # 混音或密集和聲可能讓男女聲併成同一樂句，若句內已有明顯比例的高音（p85），
+    # 升八度會把高音推破舒適區上限並觸發句內尖刺折回。
+    upper = np.array([np.percentile(pitch[p], 85) for p in longs])
     unit = np.array([[_cost(pitch[p] * 2. ** k, FLOOR).sum() / 100 for k in OCTAVES] for p in longs])
     unit += .15 * np.abs(OCTAVES - k0) * seconds[:, None]
-    # 樂句的中位音不可被移出可用音域。
+    # 樂句的中位音不可被移出可用音域；含明顯高音的樂句也不可升破舒適區上限。
     unit[median * .5 < FLOOR, 0] = np.inf
-    unit[median * 2 > CEIL, 2] = np.inf
+    unit[(median * 2 > CEIL) | (upper * 2 > SOFT_HI), 2] = np.inf
     best, back = unit[0], []
     change = OCTAVES[None, :] - OCTAVES[:, None]
     for i in range(1, len(longs)):
