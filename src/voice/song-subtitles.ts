@@ -1,11 +1,7 @@
-/** YouTube 上傳者提供的字幕轉成逐句歌詞。LRCLIB 查不到時的備援。 */
-import {
-  CREDIT, KANA, MIN_LINES, alignLyrics, cleanText, localize, overlapScores, validLyrics, type LyricLine,
-} from "./song-lyrics.js";
-import { VOCAL_FRAME_MS } from "./vocal-envelope.js";
+/** YouTube 上傳者提供的字幕轉成逐句歌詞。原文字幕優先於歌詞庫，其他語言的字幕在歌詞庫查不到時備用。 */
+import { CREDIT, KANA, cleanText, localize, validLyrics, type LyricLine } from "./song-lyrics.js";
 
 const HAN = /\p{sc=Han}/u;
-const LATIN = /\p{sc=Latin}/u;
 // 同一語言有多個變體時依此順序；未列出的排在後面。
 const ZH = ["zh-tw", "zh-hant", "zh-hk", "zh", "zh-hant-tw", "zh-cn", "zh-hans", "yue"];
 
@@ -15,7 +11,7 @@ const base = (lang: string) => {
 };
 
 /**
- * 原文應該是哪種語言。字幕常附多種翻譯，猜不準就回傳 undefined，不顯示比顯示翻譯好。
+ * 原文應該是哪種語言。字幕常附多種翻譯，猜不準就回傳 undefined，全部字幕都排在歌詞庫之後。
  * japanese 表示頻道或影片說明是日文；langs 是上傳者提供了哪些語言。
  */
 export function lyricsLanguage(title: string, marked: unknown,
@@ -36,23 +32,38 @@ export function lyricsLanguage(title: string, marked: unknown,
 /** 說明欄只夾幾個假名（歌手名、引用）不算日文影片。 */
 const JAPANESE_KANA = 30;
 
-/** 從影片資訊挑一條人工字幕。自動字幕放在 automatic_captions，這裡完全不看。 */
-export function pickSubtitle(info: unknown, title: string): string | undefined {
+/** 字幕不是原文時的語言偏好，未列出的依語言代碼排序。 */
+const FALLBACK = ["zh", "en", "ja"];
+
+export interface SubtitlePicks {
+  /** 原文語言的人工字幕，優先於歌詞庫。 */
+  original?: string;
+  /** 其他語言裡最優先的一條，歌詞庫查不到時才用。 */
+  other?: string;
+}
+
+/** 從影片資訊挑人工字幕。自動字幕放在 automatic_captions，這裡完全不看。 */
+export function pickSubtitle(info: unknown, title: string): SubtitlePicks {
   const { subtitles, language, channel, description } = (info ?? {}) as Record<string, unknown>;
-  if (!subtitles || typeof subtitles !== "object") return;
+  if (!subtitles || typeof subtitles !== "object") return {};
   // live_chat 不是字幕。
   const entries = Object.entries(subtitles as Record<string, unknown>).filter(([lang]) => lang !== "live_chat");
   const japanese = (typeof channel === "string" && KANA.test(channel)) ||
     (typeof description === "string" && [...description].filter(char => KANA.test(char)).length >= JAPANESE_KANA);
   const wanted = lyricsLanguage(title, language, { japanese, langs: entries.map(([lang]) => base(lang)) });
-  const rank = (lang: string) => {
-    const at = wanted === "zh" ? ZH.indexOf(lang.toLowerCase()) : lang.toLowerCase() === wanted ? 0 : -1;
-    return at < 0 ? ZH.length : at;
+  const position = (list: string[], value: string) => {
+    const at = list.indexOf(value);
+    return at < 0 ? list.length : at;
   };
-  return entries
-    .filter(([lang, formats]) => base(lang) === wanted &&
-      Array.isArray(formats) && formats.some(format => format?.ext === "vtt"))
-    .map(([lang]) => lang).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))[0];
+  const usable = entries
+    .filter(([, formats]) => Array.isArray(formats) && formats.some(format => format?.ext === "vtt"))
+    .map(([lang]) => lang)
+    .sort((a, b) => position(FALLBACK, base(a)) - position(FALLBACK, base(b)) ||
+      position(ZH, a.toLowerCase()) - position(ZH, b.toLowerCase()) || a.localeCompare(b));
+  return {
+    original: usable.find(lang => base(lang) === wanted),
+    other: usable.find(lang => base(lang) !== wanted),
+  };
 }
 
 const CUE = /^\s*(?:(\d+):)?([0-5]?\d):([0-5]\d)\.(\d{3})\s+-->\s+(?:(\d+):)?([0-5]?\d):([0-5]\d)\.(\d{3})/;
@@ -112,54 +123,14 @@ export function parseVtt(vtt: string): LyricLine[] {
   return localize(lines);
 }
 
-/** 字幕掛錯語言標籤時，文字本身會對不上。 */
-function inLanguage(lines: LyricLine[], lang: string) {
-  const share = (pattern: RegExp) => lines.filter(line => pattern.test(line.text)).length / lines.length;
-  switch (base(lang)) {
-    case "ja": return share(KANA) >= 0.3;
-    case "zh": return share(HAN) >= 0.5 && share(KANA) < 0.1;
-    case "en": return share(LATIN) >= 0.8;
-    default: return true;
-  }
-}
-
-/** 字幕時間本來就對著這支影片，只容許這麼小的修正。 */
-const MAX_SHIFT_MS = 1500;
-/**
- * 顯示區間與人聲的相關係數下限，以及可落後最佳位移多少。以實際影片量測：正確的字幕在 0.41 以上且峰值就在原位，
- * 配到別首歌或整體錯開 3 秒以上的幾乎都過不了。
- */
-const MIN_OVERLAP = 0.35, OVERLAP_SLACK = 0.03;
-
-/**
- * 字幕顯示的時段是否就是有人唱的時段。連續唱、饒舌的歌沒有清楚的樂句起點，句首對齊認不出正確的字幕，
- * 但字幕另有結束時間，可以整段比對；整體平移後反而更吻合，代表時間不屬於這份音訊。
- */
-function followsVocals(lines: LyricLine[], levels: Float32Array) {
-  const scores = overlapScores(lines.map(({ t, d }) =>
-    [Math.round(t / VOCAL_FRAME_MS), Math.round((t + d!) / VOCAL_FRAME_MS)]), levels);
-  const zero = (scores.length - 1) / 2, reach = MAX_SHIFT_MS / VOCAL_FRAME_MS;
-  const near = Math.max(...scores.subarray(zero - reach, zero + reach + 1));
-  return near >= MIN_OVERLAP && near >= Math.max(...scores) - OVERLAP_SLACK;
-}
+/** 少於這個句數的多半只是標題或宣傳字樣。 */
+const MIN_CUES = 4;
 
 export interface SubtitleLyrics { offsetMs: number; confidence: number; lines: LyricLine[] }
 
-/**
- * 字幕不一定是歌詞（旁白、註解、製作名單），要和人聲對得上才採用。
- * 沒有人聲音量檔時無從檢查，時間又本來就屬於這支影片，原樣採用。
- */
-export function subtitleLyrics(vtt: string, lang: string, seconds: number, levels?: Float32Array): SubtitleLyrics | undefined {
-  const parsed = parseVtt(vtt);
-  if (parsed.length < MIN_LINES || !inLanguage(parsed, lang)) return;
-  // 句首對得上時順便得到小幅修正；對不上再看整段時間，此時照字幕原本的時間。
-  // 歌詞不用句號；整段敘述句是上傳者的旁白或訪談，時間再吻合也不是歌詞。
-  if (parsed.filter(line => line.text.includes("。")).length > parsed.length * 0.1) return;
-  const alignment = !levels ? { offsetMs: 0, confidence: 0 }
-    : alignLyrics(parsed.map(line => line.t), levels, MAX_SHIFT_MS) ??
-      (followsVocals(parsed, levels) ? { offsetMs: 0, confidence: 0 } : undefined);
-  if (!alignment) return;
-  const lines = parsed.map(line => ({ ...line, t: line.t + alignment.offsetMs, d: Math.min(line.d!, 600000) }))
-    .filter(line => line.t >= 0 && line.t < seconds * 1000).slice(0, 400);
-  if (validLyrics(lines)) return { ...alignment, lines };
+/** 上傳者放的字幕直接採用，時間本來就屬於這支影片，原樣照用。 */
+export function subtitleLyrics(vtt: string, seconds: number): SubtitleLyrics | undefined {
+  const lines = parseVtt(vtt).map(line => ({ ...line, d: Math.min(line.d!, 600000) }))
+    .filter(line => line.t < seconds * 1000).slice(0, 400);
+  if (lines.length >= MIN_CUES && validLyrics(lines)) return { offsetMs: 0, confidence: 0, lines };
 }

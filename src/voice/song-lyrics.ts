@@ -566,16 +566,21 @@ export interface LyricsRecord {
   lines?: LyricLine[];
   /** 查詢時間。 */
   checkedAt?: number;
-  /** 影片字幕已有定論（用了、沒有或不合格），不再向 YouTube 要。 */
+  /** 影片字幕已有定論（用了、用不上或沒有），不再向 YouTube 要。 */
   subtitlesChecked?: boolean;
 }
+
+/** 字幕採用規則的版本。放寬規則時加一，舊規則下查無歌詞的歌才會再看一次字幕。 */
+export const SUBTITLE_RULES = 2;
 
 /** 快取檔內容。回傳 undefined 代表需要查詢。 */
 export function readLyricsRecord(json: string, now = Date.now()): LyricsRecord | undefined {
   try {
     const data = JSON.parse(json);
     if (data?.version !== 1) return;
-    const subtitlesChecked = data.source === "youtube" || data.subtitlesChecked === true;
+    // 已經有歌詞的紀錄沿用舊結論，不為此多發請求。
+    const subtitlesChecked = data.source === "youtube" ||
+      data.subtitlesChecked === true && (data.subtitleRules === SUBTITLE_RULES || validLyrics(data.lines));
     if (validLyrics(data.lines)) return { lines: data.lines, checkedAt: data.checkedAt, subtitlesChecked };
     if (data.lines === undefined && now - data.checkedAt < LYRICS_RETRY_MS) {
       return { checkedAt: data.checkedAt, subtitlesChecked };
@@ -587,5 +592,6 @@ export function readLyricsRecord(json: string, now = Date.now()): LyricsRecord |
 
 export function lyricsRecord(found: Omit<FoundLyrics, "id"> & { id?: number } | undefined, now = Date.now(),
   { source = "lrclib", subtitlesChecked }: { source?: "lrclib" | "youtube"; subtitlesChecked?: boolean } = {}) {
-  return JSON.stringify({ version: 1, source, checkedAt: now, subtitlesChecked, ...found });
+  const subtitleRules = subtitlesChecked ? SUBTITLE_RULES : undefined;
+  return JSON.stringify({ version: 1, source, checkedAt: now, subtitlesChecked, subtitleRules, ...found });
 }
