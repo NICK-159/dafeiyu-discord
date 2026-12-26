@@ -16,12 +16,14 @@ export const playerStyle = `
 }
 #song-player .sleeve-group {display:flex; align-items:center; gap:30px; min-width:0}
 #song-player .sleeve {position:relative; width:56px; height:56px; flex:none}
+#song-player .sleeve.wide {width:84px; height:48px}
 #song-player .sleeve-disc {
   position:absolute; left:22px; top:3px; width:50px; height:50px; border-radius:50%;
   background:radial-gradient(circle at 50% 50%, #d9b675 0 11%, #1a2232 11.5% 13.5%, #070a10 14% 100%);
   box-shadow:inset 0 0 0 1px #ffffff14, 0 4px 12px #000000a6;
   animation:song-spin 11s linear infinite;
 }
+#song-player .sleeve.wide .sleeve-disc {left:54px; top:2px; width:44px; height:44px}
 #song-player .sleeve-disc::before {
   content:""; position:absolute; inset:0; border-radius:50%;
   background:
@@ -41,7 +43,7 @@ export const playerStyle = `
   border:1px solid rgba(217,182,117,0.44); background:#0c1c34;
   box-shadow:0 8px 20px #00000090;
 }
-#song-player .cover.wide {width:84px; aspect-ratio:16/9; height:auto}
+#song-player .cover.wide {width:84px; height:48px}
 #song-player .cover svg, #song-player .cover img {display:block; width:100%; height:100%; object-fit:cover}
 #song-player .cover img {position:absolute; inset:0}
 #song-player .s-meta {min-width:0; display:flex; flex-direction:column; gap:3px}
@@ -172,9 +174,10 @@ body.with-song .avatar-orb {width:min(36vw, 30vh, 202px); height:min(36vw, 30vh,
   }
   #song-player .sleeve-group {grid-row:1; grid-column:1; gap:14px}
   #song-player .sleeve {width:44px; height:44px}
+  #song-player .sleeve.wide {width:68px; height:38px}
   #song-player .sleeve-disc {display:none}
   #song-player .cover {width:44px; height:44px}
-  #song-player .cover.wide {width:68px; height:auto}
+  #song-player .cover.wide {width:68px; height:38px}
   #song-player .d-vol-box {grid-row:1; grid-column:2; width:156px; height:48px; padding:0 10px}
   #song-player .deck-center {grid-row:2; grid-column:1 / -1; height:72px; padding:6px 12px 9px}
   #song-player .d-listener-tag span {max-width:132px}
@@ -283,8 +286,39 @@ export const playerScript = `
       const dock = document.getElementById("song-player");
       const template = document.getElementById("song-template");
       const watermark = document.getElementById("stage-watermark");
+      const backdrop = document.getElementById("stage-backdrop");
+      const backdropImg = document.getElementById("stage-backdrop-img");
       const clock = t => [Math.floor(t / 60), Math.floor(t % 60)].map(n => String(n).padStart(2, "0")).join(":");
       let current = null;
+      function fitWatermark() {
+        if (!watermark || !watermark.textContent) return;
+        const vw = window.innerWidth || 1280;
+        const maxPx = Math.min(250, Math.max(64, vw * 0.185));
+        const minSinglePx = Math.max(40, vw * 0.052);
+        watermark.classList.remove("multiline");
+        watermark.style.fontSize = maxPx + "px";
+        const avail = watermark.clientWidth || vw * 0.9;
+        if (watermark.scrollWidth <= avail) return;
+        const fitted = maxPx * (avail / watermark.scrollWidth) * 0.96;
+        if (fitted >= minSinglePx) {
+          watermark.style.fontSize = fitted.toFixed(1) + "px";
+          return;
+        }
+        watermark.classList.add("multiline");
+        let size = Math.min(maxPx * 0.65, Math.max(30, minSinglePx * 1.15));
+        watermark.style.fontSize = size.toFixed(1) + "px";
+        const maxHeight = Math.min(window.innerHeight * 0.34, size * 2.55);
+        for (let i = 0; i < 10 && size > 24 && (watermark.scrollHeight > maxHeight || watermark.scrollWidth > avail); i++) {
+          size *= 0.86;
+          watermark.style.fontSize = size.toFixed(1) + "px";
+        }
+      }
+      window.addEventListener("resize", fitWatermark);
+      function clearBackdrop() {
+        if (!backdrop) return;
+        backdrop.classList.remove("active", "paused");
+        if (backdropImg) backdropImg.removeAttribute("src");
+      }
       function resize() {
         const height = dock.offsetHeight;
         if (height === stageState.songHeight) return;
@@ -298,10 +332,22 @@ export const playerScript = `
         if (!current) return;
         clearInterval(current.timer);
         current = null;
+        if (els.subtitleCard.classList.contains("song-only")) {
+          els.subtitleCard.classList.remove("visible");
+          if (stageState.fadeTimer) {
+            clearTimeout(stageState.fadeTimer);
+            stageState.fadeTimer = null;
+          }
+        }
         els.subtitleCard.classList.remove("song-only");
         dock.hidden = true;
         dock.replaceChildren();
-        if (watermark) watermark.textContent = "";
+        if (watermark) {
+          watermark.textContent = "";
+          watermark.classList.remove("multiline");
+          watermark.style.fontSize = "";
+        }
+        clearBackdrop();
         microphone.hide();
         document.body.classList.remove("with-song");
         resize();
@@ -309,6 +355,7 @@ export const playerScript = `
 
       // 每首歌使用自己的 DOM 及歌曲 ID。上一首拖曳到一半時換歌，放開也不會改到新歌。
       function mount(songId, videoId) {
+        clearBackdrop();
         dock.replaceChildren(template.content.cloneNode(true));
         const byId = name => document.getElementById("song-" + name);
         const deck = dock.querySelector(".deck");
@@ -317,6 +364,7 @@ export const playerScript = `
         const volumeRow = byId("volume-row");
         const cover = byId("cover");
         cover.classList.toggle("wide", !!videoId);
+        cover.closest(".sleeve")?.classList.toggle("wide", !!videoId);
         deck.classList.toggle("listener", !songId);
         const dragging = new Set();
         let state, sampledAt;
@@ -387,14 +435,20 @@ export const playerScript = `
           error(text) { if (songId) feedback.textContent = text; },
           update(msg) {
             if (msg.cover && videoId) {
+              const src = "data:image/jpeg;base64," + msg.cover;
               const image = new Image();
               image.alt = "";
               image.onload = () => cover.appendChild(image);
-              image.src = "data:image/jpeg;base64," + msg.cover;
+              image.src = src;
+              if (backdrop && backdropImg) {
+                backdropImg.onload = () => backdrop.classList.add("active");
+                backdropImg.src = src;
+              }
             }
             state = msg;
             sampledAt = performance.now();
             deck.classList.toggle("paused", msg.paused);
+            if (backdrop) backdrop.classList.toggle("paused", !!msg.paused);
             const statusText = msg.paused ? "已暫停" : "播放中";
             const requester = typeof msg.requester === "string" && msg.requester.trim() ? msg.requester.trim() : "";
             byId("state").textContent = requester ? "點歌：" + requester + " · " + statusText : statusText;
@@ -403,8 +457,12 @@ export const playerScript = `
             byId("title").textContent = msg.title;
             byId("title").title = msg.title;
             if (watermark) {
-              const shortTitle = String(msg.title || "").split(/\\s*[—–\\-|｜（(]/)[0].trim().slice(0, 8);
-              if (watermark.textContent !== shortTitle) watermark.textContent = shortTitle;
+              const rawTitle = String(msg.title || "").trim();
+              const mainTitle = rawTitle.split(/\\s*[—–|｜（(\\[【]|\\s+-\\s+/)[0].trim() || rawTitle;
+              if (watermark.textContent !== mainTitle) {
+                watermark.textContent = mainTitle;
+                fitWatermark();
+              }
             }
             byId("length").textContent = clock(Math.round(msg.duration));
             if (songId) {
