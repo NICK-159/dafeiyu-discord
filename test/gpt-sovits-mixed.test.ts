@@ -337,17 +337,20 @@ test("一次念完回傳空的 PCM 時退回分段合成", async () => {
 
 test("一次念完進行中被取消：不退回分段、不再送任何請求，之後的句子照常", async () => {
   let release: (() => void) | undefined;
+  // 等推論真的開始才取消；固定等幾毫秒在 CPU 忙碌時，請求可能還沒送到 worker
+  const started = Promise.withResolvers<void>();
   const { provider, calls, logs } = makeProvider(config(), async (payload, signal) => {
     if (!Array.isArray(payload.spans)) return;
     // 模擬推論進行中：等到被取消才結束（與真實 worker 相同，取消後以 AbortError 結束）
     await new Promise<void>((resolve, reject) => {
       release = resolve;
+      started.resolve();
       signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
     });
   });
   const ac = new AbortController();
   const pending = provider.synthesizeToPcm48k(MIXED_JA, { signal: ac.signal });
-  await new Promise((r) => setTimeout(r, 15));
+  await started.promise;
   assert.equal(calls.length, 1);
   ac.abort();
   await assert.rejects(pending, (err: unknown) => err instanceof Error && err.name === "AbortError");

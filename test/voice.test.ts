@@ -1416,7 +1416,8 @@ test("VoiceChatPipeline 另一人持續講話超過聚合上限時，先回已�
   assert.equal(llmCalls.length, 0);
 
   // 超過 40ms 上限後，即使另一個人還在講話也應自動先回 NICK
-  await new Promise((r) => setTimeout(r, 80));
+  // 輪詢而非固定等待：機器忙碌時上限計時器會晚到。activeCount 保持 1，確認是靠上限放行
+  for (let i = 0; i < 1000 && llmCalls.length === 0; i++) await new Promise((r) => setTimeout(r, 5));
   activeCount = 0;
   assert.equal(llmCalls.length, 1);
   assert.match(llmCalls[0] ?? "", /我先問完了/);

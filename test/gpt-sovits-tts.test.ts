@@ -276,6 +276,8 @@ test("GptSovitsTtsProvider 重用常駐 worker，逐段帶明確語言依序送�
   const timeouts: number[] = [];
   let releaseHold: (() => void) | undefined;
   let holdNext = false;
+  // 等第一句真的卡在 worker 裡才排下一句；固定等幾毫秒在 CPU 忙碌時會太早
+  const held = Promise.withResolvers<void>();
 
   const provider = new GptSovitsTtsProvider({
     config: { ...SAMPLE_GSV_CONFIG, maxPending: 2, seed: 7, speed: 1.1, targetRms: 0.08 },
@@ -296,6 +298,7 @@ test("GptSovitsTtsProvider 重用常駐 worker，逐段帶明確語言依序送�
             holdNext = false;
             await new Promise<void>((resolve, reject) => {
               releaseHold = resolve;
+              held.resolve();
               signal?.addEventListener(
                 "abort",
                 () => reject(new DOMException("aborted", "AbortError")),
@@ -366,7 +369,7 @@ test("GptSovitsTtsProvider 重用常駐 worker，逐段帶明確語言依序送�
   const ac1 = new AbortController();
   const ac2 = new AbortController();
   const p1 = provider.synthesizeToPcm48k("第一句卡住中", { signal: ac1.signal });
-  await new Promise((r) => setTimeout(r, 15));
+  await held.promise;
   const p2 = provider.synthesizeToPcm48k("第二句排隊中", { signal: ac2.signal });
   // 超過 maxPending=2 時拒絕
   await assert.rejects(() => provider.synthesizeToPcm48k("第三句超限"), TtsQueueFullError);

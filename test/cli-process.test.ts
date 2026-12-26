@@ -36,7 +36,8 @@ test("CLI 在管線結束後仍完成多輪回覆，且不對已關閉的 readli
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (data) => { stdout += data; });
     child.stderr.setEncoding("utf8").on("data", (data) => { stderr += data; });
-    const timer = setTimeout(() => child.kill(), 10000);
+    // 只防卡死、不量啟動速度：子程序要用 tsx 載入整個程式，機器忙碌時實測會超過 10 秒
+    const timer = setTimeout(() => child.kill(), 60_000);
     try {
       const closed = once(child, "close");
       child.stdin.end("你好\n再問一次\n/exit\n");
